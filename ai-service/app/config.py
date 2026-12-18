@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     service_token: SecretStr | None = None
 
     client_port: int = 5173
+    client_origin: str = "http://localhost:5173"
     server_port: int = 4000
     ai_service_port: int = 8000
 

@@ -1,0 +1,64 @@
+import time
+from dataclasses import dataclass
+
+
+def _diff_ms(start: float | None, end: float | None) -> float | None:
+    if start is None or end is None:
+        return None
+    return round(max(0.0, (end - start) * 1000.0), 2)
+
+
+@dataclass
+class TurnTimer:
+    """Monotonic timestamps and stage durations (in ms) for one interview turn."""
+
+    end_of_speech: float | None = None
+    stt_final: float | None = None
+    llm_first_token: float | None = None
+    first_audio_sent: float | None = None
+
+    def mark_end_of_speech(self, ts: float | None = None) -> None:
+        """Record monotonic timestamp when end_of_speech is received."""
+        self.end_of_speech = time.monotonic() if ts is None else ts
+
+    def mark_stt_final(self, ts: float | None = None) -> None:
+        """Record monotonic timestamp when STT final transcript arrives."""
+        self.stt_final = time.monotonic() if ts is None else ts
+
+    def mark_llm_first_token(self, ts: float | None = None) -> None:
+        """Record monotonic timestamp when first LLM token arrives."""
+        self.llm_first_token = time.monotonic() if ts is None else ts
+
+    def mark_first_audio_sent(self, ts: float | None = None) -> None:
+        """Record monotonic timestamp when first output audio frame is sent."""
+        self.first_audio_sent = time.monotonic() if ts is None else ts
+
+    @property
+    def stt_ms(self) -> float | None:
+        """Return STT stage duration in ms, or None if marks are missing."""
+        return _diff_ms(self.end_of_speech, self.stt_final)
+
+    @property
+    def llm_ms(self) -> float | None:
+        """Return LLM TTFT stage duration in ms, or None if marks are missing."""
+        return _diff_ms(self.stt_final, self.llm_first_token)
+
+    @property
+    def tts_ms(self) -> float | None:
+        """Return TTS TTFB stage duration in ms, or None if marks are missing."""
+        return _diff_ms(self.llm_first_token, self.first_audio_sent)
+
+    @property
+    def total_ms(self) -> float | None:
+        """Return end-of-speech to first-audio-sent latency in ms, or None if missing."""
+        return _diff_ms(self.end_of_speech, self.first_audio_sent)
+
+    def to_latency_payload(self) -> dict[str, str | float | None]:
+        """Build the JSON-serializable server latency message."""
+        return {
+            "type": "latency",
+            "stt_ms": self.stt_ms,
+            "llm_ms": self.llm_ms,
+            "tts_ms": self.tts_ms,
+            "total_ms": self.total_ms,
+        }
