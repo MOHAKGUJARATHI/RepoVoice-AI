@@ -14,5 +14,6 @@ coverage/
 *.log
 recordings/
 tmp_clones/
+probe_results/
 .DS_Store
 .idea/
