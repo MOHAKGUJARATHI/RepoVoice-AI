@@ -2,7 +2,7 @@
 
 | Task | Description | Status | PR |
 | --- | --- | --- | --- |
-| T0.1 | ai-service scaffold | todo | |
+| T0.1 | ai-service scaffold | done | |
 | T0.2 | server scaffold | todo | |
 | T0.3 | client scaffold | todo | |
 | T0.4 | provider latency probe | todo | |
@@ -11,4 +11,4 @@
 | T1.3 | upload UI + RepoConfirmCard | todo | |
 
 ## Log
-- (add dated entries here)
+- 2026-12-18: T0.1 ai-service scaffold done (FastAPI /health, pydantic-settings config, ruff, pyright strict, pytest).
