@@ -79,13 +79,25 @@ class RepoCandidate(BaseModel):
     page: int
 
 
-class FilteredLink(BaseModel):
-    """Extracted URL rejected or filtered out during resume scanning."""
+class FilteredUrlLink(BaseModel):
+    """Extracted http(s) URL rejected or filtered out during resume scanning."""
 
     url: str
     reason: str
     source: LinkSource
     page: int
+
+
+class FilteredSchemeLink(BaseModel):
+    """Non-http(s) URI filtered out without exposing its potentially sensitive payload."""
+
+    scheme: str
+    reason: Literal["unsupported_scheme"] = "unsupported_scheme"
+    source: LinkSource
+    page: int
+
+
+FilteredLink = FilteredUrlLink | FilteredSchemeLink
 
 
 class ScanResult(BaseModel):
@@ -102,11 +114,20 @@ def _clean_raw_url(raw_url: str) -> str:
     return raw_url.strip().rstrip(_TRAILING_PUNCT)
 
 
-def _classify_url(raw_url: str) -> tuple[str | None, str | None]:
-    """Normalize a GitHub repository URL or return a filter reason."""
+def _classify_url(
+    raw_url: str,
+    source: LinkSource,
+    page_num: int,
+) -> tuple[str | None, FilteredLink | None]:
+    """Normalize a GitHub repository URL or return a filtered link record."""
     cleaned = _clean_raw_url(raw_url)
     if not cleaned:
-        return None, "empty_url"
+        return None, FilteredUrlLink(
+            url="",
+            reason="empty_url",
+            source=source,
+            page=page_num,
+        )
 
     candidate = cleaned
     if "://" not in candidate and candidate.lower().startswith(
@@ -117,31 +138,57 @@ def _classify_url(raw_url: str) -> tuple[str | None, str | None]:
     parsed = urlsplit(candidate)
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
-        return None, "unsupported_scheme"
+        return None, FilteredSchemeLink(
+            scheme=scheme or "unknown",
+            source=source,
+            page=page_num,
+        )
 
     if parsed.username is not None or parsed.password is not None:
-        return None, "credentials_in_url"
+        return None, FilteredUrlLink(
+            url=cleaned,
+            reason="credentials_in_url",
+            source=source,
+            page=page_num,
+        )
 
     netloc = parsed.netloc.lower()
     host = (parsed.hostname or "").lower()
 
     if netloc not in {"github.com", "www.github.com"}:
         if host == "linkedin.com" or host.endswith(".linkedin.com"):
-            return None, "linkedin_url"
-        if "github" in host:
-            return None, "disallowed_github_host"
-        return None, "non_github_host"
+            reason = "linkedin_url"
+        elif "github" in host:
+            reason = "disallowed_github_host"
+        else:
+            reason = "non_github_host"
+        return None, FilteredUrlLink(url=cleaned, reason=reason, source=source, page=page_num)
 
     parts = [part for part in parsed.path.split("/") if part]
     if not parts:
-        return None, "bare_github_root"
+        return None, FilteredUrlLink(
+            url=cleaned,
+            reason="bare_github_root",
+            source=source,
+            page=page_num,
+        )
 
     owner = parts[0]
     if owner.lower() in RESERVED_GITHUB_OWNERS:
-        return None, "reserved_github_path"
+        return None, FilteredUrlLink(
+            url=cleaned,
+            reason="reserved_github_path",
+            source=source,
+            page=page_num,
+        )
 
     if len(parts) < 2:
-        return None, "bare_profile_link"
+        return None, FilteredUrlLink(
+            url=cleaned,
+            reason="bare_profile_link",
+            source=source,
+            page=page_num,
+        )
 
     repo = parts[1]
     if repo.lower().endswith(".git"):
@@ -154,7 +201,12 @@ def _classify_url(raw_url: str) -> tuple[str | None, str | None]:
         or not _GITHUB_OWNER_RE.match(owner)
         or not _GITHUB_REPO_RE.match(repo)
     ):
-        return None, "invalid_repo_path"
+        return None, FilteredUrlLink(
+            url=cleaned,
+            reason="invalid_repo_path",
+            source=source,
+            page=page_num,
+        )
 
     return f"https://github.com/{owner}/{repo}", None
 
@@ -183,6 +235,7 @@ def scan_resume(pdf_bytes: bytes) -> ScanResult:
         repo_candidates: list[RepoCandidate] = []
         filtered_out: list[FilteredLink] = []
         seen_repos: set[str] = set()
+        seen_filtered: set[tuple[str, str, str]] = set()
 
         for page_idx in range(page_count):
             page_num = page_idx + 1
@@ -201,7 +254,7 @@ def scan_resume(pdf_bytes: bytes) -> ScanResult:
                 raw_entries.append((match.group(0), "text"))
 
             for raw_url, source in raw_entries:
-                normalized, reason = _classify_url(raw_url)
+                normalized, filtered = _classify_url(raw_url, source, page_num)
                 if normalized is not None:
                     dedupe_key = normalized.lower()
                     if dedupe_key not in seen_repos:
@@ -209,15 +262,14 @@ def scan_resume(pdf_bytes: bytes) -> ScanResult:
                         repo_candidates.append(
                             RepoCandidate(url=normalized, source=source, page=page_num)
                         )
-                elif reason is not None:
-                    filtered_out.append(
-                        FilteredLink(
-                            url=_clean_raw_url(raw_url),
-                            reason=reason,
-                            source=source,
-                            page=page_num,
-                        )
-                    )
+                elif filtered is not None:
+                    if isinstance(filtered, FilteredSchemeLink):
+                        filtered_key = ("scheme", filtered.scheme, filtered.reason)
+                    else:
+                        filtered_key = ("url", filtered.url.lower(), filtered.reason)
+                    if filtered_key not in seen_filtered:
+                        seen_filtered.add(filtered_key)
+                        filtered_out.append(filtered)
     finally:
         doc.close()
 

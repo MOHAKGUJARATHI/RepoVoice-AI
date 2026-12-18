@@ -11,6 +11,8 @@ from pytest import LogCaptureFixture, MonkeyPatch
 from app.config import Settings, get_settings
 from app.ingest.resume_parser import (
     MAX_PDF_BYTES,
+    FilteredSchemeLink,
+    FilteredUrlLink,
     InvalidPdfError,
     ResumeTooLargeError,
     TooManyPagesError,
@@ -111,7 +113,11 @@ def test_bare_profile_reserved_linkedin_and_portfolio_filtered() -> None:
     result = scan_resume(pdf)
 
     assert result.repo_candidates == []
-    reasons = {item.url: item.reason for item in result.filtered_out}
+    reasons = {
+        item.url: item.reason
+        for item in result.filtered_out
+        if isinstance(item, FilteredUrlLink)
+    }
     assert reasons["https://github.com/alice"] == "bare_profile_link"
     assert reasons["https://github.com/orgs/acme"] == "reserved_github_path"
     assert reasons["https://github.com/topics/fastapi"] == "reserved_github_path"
@@ -304,5 +310,126 @@ def test_scan_resume_endpoint_auth_and_response(monkeypatch: MonkeyPatch) -> Non
             headers={"X-Service-Token": "correct-secret-token"},
         )
         assert resp_bad_pdf.status_code == 400
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_non_http_schemes_omit_url_payload_and_are_not_logged(
+    caplog: LogCaptureFixture,
+) -> None:
+    """tel: and mailto: links emit scheme+reason only (no value), and PII is never logged."""
+    phone = "+1-555-0199"
+    email = "jane.doe@example.com"
+    pdf = _make_pdf(
+        [
+            (
+                [f"Contact: {email} / {phone}"],
+                [
+                    ("Email", f"mailto:{email}"),
+                    ("Call", f"tel:{phone}"),
+                ],
+            )
+        ]
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        result = scan_resume(pdf)
+
+    assert len(result.filtered_out) == 2
+    assert all(isinstance(item, FilteredSchemeLink) for item in result.filtered_out)
+    dumped = [item.model_dump() for item in result.filtered_out]
+    assert dumped == [
+        {"scheme": "mailto", "reason": "unsupported_scheme", "source": "annotation", "page": 1},
+        {"scheme": "tel", "reason": "unsupported_scheme", "source": "annotation", "page": 1},
+    ]
+    for record in caplog.records:
+        msg = record.getMessage()
+        assert email not in msg
+        assert phone not in msg
+        assert "Contact:" not in msg
+
+
+def test_filtered_out_dedupes_identical_url_or_scheme_and_reason() -> None:
+    """Duplicate filtered links (same url+reason or scheme+reason) appear once keeping first."""
+    pdf = _make_pdf(
+        [
+            (
+                [
+                    "Profile: https://github.com/alice",
+                    "Again: https://github.com/ALICE",
+                ],
+                [
+                    ("GitHub Profile", "https://github.com/alice"),
+                    ("Email 1", "mailto:one@example.com"),
+                    ("Email 2", "mailto:two@example.com"),
+                ],
+            )
+        ]
+    )
+
+    result = scan_resume(pdf)
+    assert len(result.filtered_out) == 2
+    assert result.filtered_out[0] == FilteredUrlLink(
+        url="https://github.com/alice",
+        reason="bare_profile_link",
+        source="annotation",
+        page=1,
+    )
+    assert result.filtered_out[1] == FilteredSchemeLink(
+        scheme="mailto",
+        reason="unsupported_scheme",
+        source="annotation",
+        page=1,
+    )
+
+
+def test_endpoint_redacts_non_http_schemes_and_logs_no_pii(
+    caplog: LogCaptureFixture,
+) -> None:
+    """POST /scan-resume serializes non-http schemes without payload and logs no PII."""
+    client = cast(httpx.Client, TestClient(app))
+    phone = "+1-555-0142"
+    email = "applicant@example.org"
+    resume_phrase = "Built distributed cache service"
+    pdf = _make_pdf(
+        [
+            (
+                [resume_phrase, "https://github.com/alice/cache-svc"],
+                [("Mail", f"mailto:{email}"), ("Phone", f"tel:{phone}")],
+            )
+        ]
+    )
+
+    try:
+        app.dependency_overrides[get_settings] = lambda: Settings(
+            service_token=SecretStr("test-token")
+        )
+        with caplog.at_level(logging.DEBUG):
+            resp = client.post(
+                "/scan-resume",
+                files={"file": ("resume.pdf", pdf, "application/pdf")},
+                headers={"X-Service-Token": "test-token"},
+            )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["filtered_out"] == [
+            {
+                "scheme": "mailto",
+                "reason": "unsupported_scheme",
+                "source": "annotation",
+                "page": 1,
+            },
+            {
+                "scheme": "tel",
+                "reason": "unsupported_scheme",
+                "source": "annotation",
+                "page": 1,
+            },
+        ]
+        for record in caplog.records:
+            msg = record.getMessage()
+            assert email not in msg
+            assert phone not in msg
+            assert resume_phrase not in msg
     finally:
         app.dependency_overrides.clear()
