@@ -1,7 +1,7 @@
 import hmac
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile, status
+from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile, WebSocket, status
 from pydantic import BaseModel
 
 from app.config import Settings, get_settings
@@ -12,6 +12,7 @@ from app.ingest.resume_parser import (
     ResumeValidationError,
     scan_resume,
 )
+from app.voice.ws_handler import handle_interview_ws
 
 
 class HealthResponse(BaseModel):
@@ -83,3 +84,13 @@ async def scan_resume_endpoint(
         page_count=result.page_count,
         char_count=result.char_count,
     )
+
+
+@app.websocket("/ws/interview/{session_id}")
+async def interview_ws_endpoint(
+    websocket: WebSocket,
+    session_id: str,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> None:
+    """Handle live voice WebSocket session for a given interview session_id."""
+    await handle_interview_ws(websocket=websocket, session_id=session_id, settings=settings)
