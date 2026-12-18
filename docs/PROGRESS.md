@@ -6,7 +6,7 @@
 | T0.2 | server scaffold | done | |
 | T0.3 | client scaffold | done | |
 | T0.4 | provider latency probe | done | |
-| T1.1 | resume link scanner | todo | |
+| T1.1 | resume link scanner | done | |
 | T1.2 | Express auth + upload | todo | |
 | T1.3 | upload UI + RepoConfirmCard | todo | |
 
@@ -22,3 +22,4 @@
 | gemini | fallback_llm_ttft | 2456.9 | 1881.7 | 4067.6 | 283.8 | model=gemini-3.5-flash-lite, thinkingLevel=MINIMAL |
 | deepgram | tts_ttfb | 616.6 | 358.5 | 369.6 | 650.0 | encoding=linear16, sample_rate=16000, container=none |
 | deepgram | stt_final | 315.1 | 383.2 | 434.3 | 1407.8 | encoding=linear16, sample_rate=16000, channels=1, chunk=20ms |
+- 2026-12-18: T1.1 resume link scanner done (PyMuPDF annotation+text scanner, strict host/profile/reserved filtering, X-Service-Token /scan-resume, 20 pytest tests).
