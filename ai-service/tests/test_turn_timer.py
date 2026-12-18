@@ -1,0 +1,46 @@
+from app.voice.turn_timer import TurnTimer
+
+
+def test_turn_timer_computes_all_stages_in_ms() -> None:
+    """All four timestamps yield exact per-stage and total millisecond durations."""
+    timer = TurnTimer()
+    timer.mark_end_of_speech(10.000)
+    timer.mark_stt_final(10.350)
+    timer.mark_llm_first_token(10.800)
+    timer.mark_first_audio_sent(11.125)
+
+    assert timer.stt_ms == 350.0
+    assert timer.llm_ms == 450.0
+    assert timer.tts_ms == 325.0
+    assert timer.total_ms == 1125.0
+    assert timer.to_latency_payload() == {
+        "type": "latency",
+        "stt_ms": 350.0,
+        "llm_ms": 450.0,
+        "tts_ms": 325.0,
+        "total_ms": 1125.0,
+    }
+
+
+def test_turn_timer_missing_marks_return_none() -> None:
+    """Missing timestamps never raise and yield None for incomplete stages."""
+    empty_timer = TurnTimer()
+    assert empty_timer.stt_ms is None
+    assert empty_timer.llm_ms is None
+    assert empty_timer.tts_ms is None
+    assert empty_timer.total_ms is None
+    assert empty_timer.to_latency_payload() == {
+        "type": "latency",
+        "stt_ms": None,
+        "llm_ms": None,
+        "tts_ms": None,
+        "total_ms": None,
+    }
+
+    loopback_timer = TurnTimer()
+    loopback_timer.mark_end_of_speech(20.000)
+    loopback_timer.mark_first_audio_sent(20.015)
+    assert loopback_timer.stt_ms is None
+    assert loopback_timer.llm_ms is None
+    assert loopback_timer.tts_ms is None
+    assert loopback_timer.total_ms == 15.0
