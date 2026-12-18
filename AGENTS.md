@@ -20,6 +20,7 @@ They are the source of truth. Do not contradict them.
 3. One PR per task. Mohak squash-merges. Do not merge yourself.
 4. Every PR updates docs/PROGRESS.md. Any design deviation goes in docs/DECISIONS.md.
 5. End every task with raw command output for each verification step. No summaries instead of output.
+6. End every task with a PR title (conventional-commit style) and a PR description with Summary, Changes, Verification, Notes sections.
 
 ## Commands
 - ai-service: `uv run ruff check .` | `uv run pyright` | `uv run pytest -q`
