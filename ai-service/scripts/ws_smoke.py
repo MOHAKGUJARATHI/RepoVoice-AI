@@ -53,7 +53,11 @@ async def run_smoke() -> None:
         raise RuntimeError("SERVICE_TOKEN is required in environment/.env to run ws_smoke.py")
 
     session_id = "smoke-session"
-    token = mint_ws_token(session_id=session_id, secret=secret, ttl_seconds=60)
+    token = mint_ws_token(
+        session_id=session_id,
+        secret=secret,
+        ttl_seconds=settings.ws_token_ttl_seconds,
+    )
     ws_url = f"ws://127.0.0.1:{settings.ai_service_port}/ws/interview/{session_id}?token={token}"
 
     frames = generate_sine_pcm_frames()

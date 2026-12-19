@@ -1,6 +1,6 @@
 import pytest
 
-from app.voice.ws_auth import mint_ws_token, verify_ws_token
+from app.voice.ws_auth import UsedTokenStore, mint_ws_token, verify_ws_token
 
 
 def test_mint_and_verify_valid_token() -> None:
@@ -60,3 +60,34 @@ def test_mint_validates_inputs() -> None:
         mint_ws_token("bad.session", "secret", 60)
     with pytest.raises(ValueError):
         mint_ws_token("sess-1", "", 60)
+
+
+def test_single_use_token_rejects_reuse_and_allows_fresh_token() -> None:
+    """Consumed token cannot be reused, while a fresh token for the same session succeeds."""
+    store = UsedTokenStore()
+    t1 = mint_ws_token("sess-1", "secret", ttl_seconds=60, now=1000.0)
+    t2 = mint_ws_token("sess-1", "secret", ttl_seconds=60, now=1001.0)
+
+    assert verify_ws_token(t1, "sess-1", "secret", now=1005.0, used_tokens=store) is True
+    assert verify_ws_token(t1, "sess-1", "secret", now=1006.0, used_tokens=store) is False
+    assert verify_ws_token(t2, "sess-1", "secret", now=1006.0, used_tokens=store) is True
+    assert len(store) == 2
+
+
+def test_used_token_store_prunes_expired_entries() -> None:
+    """Expired token entries are cleaned up on prune/next consume."""
+    store = UsedTokenStore()
+    short_tok = mint_ws_token("sess-1", "secret", ttl_seconds=10, now=1000.0)
+    long_tok = mint_ws_token("sess-1", "secret", ttl_seconds=60, now=1000.0)
+
+    assert verify_ws_token(short_tok, "sess-1", "secret", now=1001.0, used_tokens=store) is True
+    assert verify_ws_token(long_tok, "sess-1", "secret", now=1001.0, used_tokens=store) is True
+    assert len(store) == 2
+
+    removed = store.prune(now=1010.0)
+    assert removed == 1
+    assert len(store) == 1
+
+    removed_all = store.prune(now=1060.0)
+    assert removed_all == 1
+    assert len(store) == 0

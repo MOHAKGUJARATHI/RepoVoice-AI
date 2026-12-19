@@ -12,7 +12,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from app.config import Settings, get_settings
 from app.main import app
-from app.voice.ws_auth import mint_ws_token
+from app.voice.ws_auth import default_used_tokens, mint_ws_token
 from app.voice.ws_handler import (
     MAX_BINARY_FRAME_BYTES,
     MAX_TEXT_FRAME_BYTES,
@@ -41,6 +41,7 @@ def _ws_client(target_app: FastAPI) -> _WsTestClient:
 
 def _setup_settings(secret: str | None = TEST_SECRET, origin: str = VALID_ORIGIN) -> None:
     default_session_registry.clear()
+    default_used_tokens.clear()
     app.dependency_overrides[get_settings] = lambda: Settings(
         service_token=SecretStr(secret) if secret is not None else None,
         client_origin=origin,
@@ -196,9 +197,10 @@ def test_ws_rejects_second_concurrent_connection_for_same_session() -> None:
             ):
                 pass
 
-        # After the first connection closes, reconnecting to the same session succeeds.
+        # After the first connection closes, reconnecting with a fresh token succeeds.
+        fresh_token = mint_ws_token("sess-dup", TEST_SECRET, 61)
         with client.websocket_connect(
-            f"/ws/interview/sess-dup?token={token}",
+            f"/ws/interview/sess-dup?token={fresh_token}",
             headers={"origin": VALID_ORIGIN},
         ) as ws2:
             ws2.send_json({"type": "start"})
@@ -207,6 +209,45 @@ def test_ws_rejects_second_concurrent_connection_for_same_session() -> None:
     finally:
         app.dependency_overrides.clear()
         default_session_registry.clear()
+        default_used_tokens.clear()
+
+
+def test_ws_rejects_reused_token_and_allows_fresh_token() -> None:
+    """Reusing a consumed WS token closes with 1008; a fresh token works."""
+    client = _ws_client(app)
+    token1 = mint_ws_token("sess-once", TEST_SECRET, 60)
+    token2 = mint_ws_token("sess-once", TEST_SECRET, 61)
+
+    try:
+        _setup_settings()
+        with client.websocket_connect(
+            f"/ws/interview/sess-once?token={token1}",
+            headers={"origin": VALID_ORIGIN},
+        ) as ws:
+            ws.send_json({"type": "start"})
+            assert ws.receive_json() == {"type": "status", "state": "listening"}
+            ws.send_json({"type": "end"})
+
+        with (
+            pytest.raises((WebSocketDisconnect, WebSocketDenialResponse)),
+            client.websocket_connect(
+                f"/ws/interview/sess-once?token={token1}",
+                headers={"origin": VALID_ORIGIN},
+            ),
+        ):
+            pass
+
+        with client.websocket_connect(
+            f"/ws/interview/sess-once?token={token2}",
+            headers={"origin": VALID_ORIGIN},
+        ) as ws2:
+            ws2.send_json({"type": "start"})
+            assert ws2.receive_json() == {"type": "status", "state": "listening"}
+            ws2.send_json({"type": "end"})
+    finally:
+        app.dependency_overrides.clear()
+        default_session_registry.clear()
+        default_used_tokens.clear()
 
 
 def test_ws_idle_timeout_and_buffer_cap() -> None:
