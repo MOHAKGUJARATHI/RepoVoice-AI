@@ -10,7 +10,7 @@
 | T1.2 | Express auth + upload | todo | |
 | T1.3 | upload UI + RepoConfirmCard | todo | |
 | T2.1 | voice WS skeleton | done | |
-| T2.2 | streaming STT integration | todo | |
+| T2.2 | streaming STT integration | done | |
 | T2.3 | hardcoded graph + live LLM turn | todo | |
 | T2.4 | streaming TTS integration | todo | |
 | T2.5 | client VAD + echo handling | todo | |
@@ -29,3 +29,4 @@
 | deepgram | stt_final | 315.1 | 383.2 | 434.3 | 1407.8 | encoding=linear16, sample_rate=16000, channels=1, chunk=20ms |
 - 2026-12-18: T1.1 resume link scanner done (PyMuPDF annotation+text scanner, strict host/profile/reserved filtering, X-Service-Token /scan-resume, 20 pytest tests).
 - 2026-12-18: T2.1 voice WS skeleton done (/ws/interview/{session_id}, HMAC WS auth, Origin check, TurnTimer, PCM loopback, ws_smoke.py, 42 pytest tests).
+- 2026-12-19: T2.2 streaming Deepgram STT done (DeepgramSttSession, UtteranceAssembler, signed stt_ms, ws_handler injection, stt_smoke.py, 54 pytest tests).
