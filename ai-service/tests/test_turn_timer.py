@@ -44,3 +44,12 @@ def test_turn_timer_missing_marks_return_none() -> None:
     assert loopback_timer.llm_ms is None
     assert loopback_timer.tts_ms is None
     assert loopback_timer.total_ms == 15.0
+
+
+def test_turn_timer_stt_ms_is_signed_and_unclamped() -> None:
+    """stt_ms preserves negative values when end_of_speech is marked after stt_final."""
+    timer = TurnTimer()
+    timer.mark_stt_final(10.000)
+    timer.mark_end_of_speech(10.125)
+    assert timer.stt_ms == -125.0
+    assert timer.to_latency_payload()["stt_ms"] == -125.0
