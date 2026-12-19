@@ -87,7 +87,7 @@ def test_clause_chunker_enforces_word_cap_and_strips_markdown() -> None:
     """Markdown, bullets, and double quotes are stripped while contractions stay intact."""
     chunker = ClauseChunker(max_words=8)
     raw = '- **Don\'t** parse `"JSON"` first, because *it\'s* gonna break signatures really fast.'
-    chunks = chunker.feed(raw)
+    chunks = chunker.feed(raw) + chunker.flush()
     combined = " ".join(chunks)
     assert "*" not in combined
     assert "`" not in combined
@@ -96,4 +96,39 @@ def test_clause_chunker_enforces_word_cap_and_strips_markdown() -> None:
     assert chunker.reached_limit is True
     assert chunker.words_emitted == 8
     assert chunker.feed("extra words ignored") == []
+    assert chunker.flush() == []
+
+
+def test_clause_chunker_does_not_split_inside_dotted_identifiers_or_versions() -> None:
+    """Dots inside express.json, orders.ts, e.g., and v1.2 never act as sentence boundaries."""
+    chunker = ClauseChunker(max_words=35)
+    text = (
+        "Why call express.json inside orders.ts for v1.2 routes, "
+        "e.g., before raw HMAC checks run? That breaks signatures."
+    )
+    chunks = chunker.feed(text) + chunker.flush()
+    combined = " ".join(chunks)
+    assert "express.json" in combined
+    assert "orders.ts" in combined
+    assert "v1.2" in combined
+    assert "e.g.," in combined
+    assert not any(c.endswith("express.") for c in chunks)
+    assert not any(c.endswith("orders.") for c in chunks)
+    assert not any(c.endswith("v1.") for c in chunks)
+
+
+def test_clause_chunker_keeps_dotted_identifier_split_across_stream_chunks() -> None:
+    """Dot arriving at end of a chunk waits for the next token before deciding boundary."""
+    chunker = ClauseChunker(max_words=35)
+    assert chunker.feed("I see you parse JSON with express.") == []
+    # Dot followed by 'json' is an identifier, not a sentence boundary.
+    assert chunker.feed("json inside orders.") == []
+    assert chunker.feed("ts for v1.") == []
+    assert chunker.feed("2 webhooks.") == []
+    # Dot followed by whitespace IS a real sentence boundary.
+    chunks = chunker.feed(" Next question?")
+    assert chunks == [
+        "I see you parse JSON with express.json inside orders.ts for v1.2 webhooks.",
+        "Next question?",
+    ]
     assert chunker.flush() == []

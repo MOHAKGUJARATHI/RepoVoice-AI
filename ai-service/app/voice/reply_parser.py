@@ -13,8 +13,9 @@ VALID_STATES: tuple[ReplyState, ...] = (
 _MAX_STATE_PREFIX_CHARS = 20
 _FIRST_CLAUSE_MIN_WORDS = 6
 _FIRST_CLAUSE_FALLBACK_WORDS = 14
-_FIRST_CLAUSE_BOUNDARY_RE = re.compile(r"[,.?!;—]")
-_SENTENCE_BOUNDARY_RE = re.compile(r"[.?!]")
+# A "." only counts as a sentence boundary when followed by whitespace (end-of-stream is flushed).
+_FIRST_CLAUSE_BOUNDARY_RE = re.compile(r"\.(?=\s)|[,?!;—]")
+_SENTENCE_BOUNDARY_RE = re.compile(r"\.(?=\s)|[?!]")
 _LEADING_BULLET_RE = re.compile(r"^\s*(?:[-*•]+|\d+\.)\s+", re.MULTILINE)
 _MARKDOWN_AND_QUOTES_RE = re.compile(r"[*`#~\"“”]+")
 _MULTI_SPACE_RE = re.compile(r"\s+")
