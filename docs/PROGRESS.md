@@ -11,7 +11,7 @@
 | T1.3 | upload UI + RepoConfirmCard | todo | |
 | T2.1 | voice WS skeleton | done | |
 | T2.2 | streaming STT integration | done | |
-| T2.3 | hardcoded graph + live LLM turn | todo | |
+| T2.3 | hardcoded graph + live LLM turn | done | |
 | T2.4 | streaming TTS integration | todo | |
 | T2.5 | client VAD + echo handling | todo | |
 
@@ -30,3 +30,4 @@
 - 2026-12-18: T1.1 resume link scanner done (PyMuPDF annotation+text scanner, strict host/profile/reserved filtering, X-Service-Token /scan-resume, 20 pytest tests).
 - 2026-12-18: T2.1 voice WS skeleton done (/ws/interview/{session_id}, HMAC WS auth, Origin check, TurnTimer, PCM loopback, ws_smoke.py, 42 pytest tests).
 - 2026-12-19: T2.2 streaming Deepgram STT done (DeepgramSttSession, UtteranceAssembler, signed stt_ms, ws_handler injection, stt_smoke.py, 54 pytest tests).
+- 2026-12-19: T2.3 streaming LLM reply done (shared Groq/Gemini providers, LlmChain failover+cooldown, ReplyParser, ClauseChunker, prompts with untrusted delimiters, ws_handler wiring, llm_smoke.py, 88 pytest tests; live stt_ms=313.0ms, llm_ms=547.0ms).
