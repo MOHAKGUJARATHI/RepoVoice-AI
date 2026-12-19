@@ -18,7 +18,7 @@ from app.voice.stt_stream import (
     UtteranceComplete,
 )
 from app.voice.turn_timer import TurnTimer
-from app.voice.ws_auth import verify_ws_token
+from app.voice.ws_auth import UsedTokenStore, default_used_tokens, verify_ws_token
 
 logger = logging.getLogger(__name__)
 
@@ -208,6 +208,7 @@ async def handle_interview_ws(
     registry: SessionRegistry = default_session_registry,
     limits: WsLimits = default_ws_limits,
     stt_factory: SttSessionFactory | None = None,
+    used_tokens: UsedTokenStore = default_used_tokens,
 ) -> None:
     """Authenticate and serve one interview voice WebSocket session."""
     secret = (
@@ -233,8 +234,13 @@ async def handle_interview_ws(
         await websocket.close(code=1008)
         return
 
-    if not verify_ws_token(token=token, session_id=session_id, secret=secret):
-        logger.info("ws_rejected session_id=%s reason=bad_token", session_id)
+    if not verify_ws_token(
+        token=token,
+        session_id=session_id,
+        secret=secret,
+        used_tokens=used_tokens,
+    ):
+        logger.info("ws_rejected session_id=%s reason=bad_or_reused_token", session_id)
         await websocket.close(code=1008)
         return
 

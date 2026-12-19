@@ -138,7 +138,11 @@ async def run_smoke(*, send_end_of_speech: bool = True) -> None:
     ]
 
     session_id = "stt-smoke-session"
-    token = mint_ws_token(session_id=session_id, secret=secret, ttl_seconds=60)
+    token = mint_ws_token(
+        session_id=session_id,
+        secret=secret,
+        ttl_seconds=settings.ws_token_ttl_seconds,
+    )
     ws_url = f"ws://127.0.0.1:{settings.ai_service_port}/ws/interview/{session_id}?token={token}"
 
     mode_label = "end_of_speech+finalize" if send_end_of_speech else "no-end-of-speech"
