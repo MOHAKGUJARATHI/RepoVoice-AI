@@ -15,6 +15,7 @@ from app.voice.llm_client import LlmChain, LlmUnavailableError, build_llm_chain_
 from app.voice.prompts import build_messages  # noqa: E402
 from app.voice.reply_parser import ClauseChunker, ReplyParser  # noqa: E402
 from app.voice.sample_node import SAMPLE_WEBHOOK_NODE  # noqa: E402
+from app.voice.speakable import to_speakable  # noqa: E402
 
 SAMPLE_CANDIDATE_ANSWER = (
     "I parse the JSON body first with express.json and then run HMAC verification on the result."
@@ -59,9 +60,12 @@ async def run_smoke(*, model_index: int | None, simulate_429: bool) -> None:
                 text = parser.feed(delta)
                 if text:
                     for chunk in chunker.feed(text):
+                        speakable = to_speakable(chunk)
+                        if not speakable:
+                            continue
                         if first_chunk_ms is None:
                             first_chunk_ms = round((time.monotonic() - t_start) * 1000.0, 1)
-                        chunks.append(chunk)
+                        chunks.append(speakable)
                 if chunker.reached_limit:
                     await stream.aclose()
                     break
@@ -69,13 +73,19 @@ async def run_smoke(*, model_index: int | None, simulate_429: bool) -> None:
                 tail = parser.flush()
                 if tail:
                     for chunk in chunker.feed(tail):
+                        speakable = to_speakable(chunk)
+                        if not speakable:
+                            continue
                         if first_chunk_ms is None:
                             first_chunk_ms = round((time.monotonic() - t_start) * 1000.0, 1)
-                        chunks.append(chunk)
+                        chunks.append(speakable)
                 for chunk in chunker.flush():
+                    speakable = to_speakable(chunk)
+                    if not speakable:
+                        continue
                     if first_chunk_ms is None:
                         first_chunk_ms = round((time.monotonic() - t_start) * 1000.0, 1)
-                    chunks.append(chunk)
+                    chunks.append(speakable)
         finally:
             await stream.aclose()
 
