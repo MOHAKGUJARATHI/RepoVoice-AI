@@ -53,19 +53,29 @@ async def run_smoke(*, model_index: int | None, simulate_429: bool) -> None:
         parser = ReplyParser(suggested_state="CLARIFY")
         chunker = ClauseChunker(max_words=settings.llm_max_reply_words)
         chunks: list[str] = []
+        first_chunk_ms: float | None = None
         try:
             async for delta in stream.chunks():
                 text = parser.feed(delta)
                 if text:
-                    chunks.extend(chunker.feed(text))
+                    for chunk in chunker.feed(text):
+                        if first_chunk_ms is None:
+                            first_chunk_ms = round((time.monotonic() - t_start) * 1000.0, 1)
+                        chunks.append(chunk)
                 if chunker.reached_limit:
                     await stream.aclose()
                     break
             if not chunker.reached_limit:
                 tail = parser.flush()
                 if tail:
-                    chunks.extend(chunker.feed(tail))
-                chunks.extend(chunker.flush())
+                    for chunk in chunker.feed(tail):
+                        if first_chunk_ms is None:
+                            first_chunk_ms = round((time.monotonic() - t_start) * 1000.0, 1)
+                        chunks.append(chunk)
+                for chunk in chunker.flush():
+                    if first_chunk_ms is None:
+                        first_chunk_ms = round((time.monotonic() - t_start) * 1000.0, 1)
+                    chunks.append(chunk)
         finally:
             await stream.aclose()
 
@@ -74,7 +84,9 @@ async def run_smoke(*, model_index: int | None, simulate_429: bool) -> None:
         print(f"state: {parser.state or 'CLARIFY'}")
         for idx, chunk in enumerate(chunks, start=1):
             print(f"chunk[{idx}]: {chunk}")
+        print(f"full_reply: {' '.join(chunks)}")
         print(f"first_token_ms: {stream.first_token_ms}")
+        print(f"first_chunk_ms: {first_chunk_ms}")
         print(f"total_ms: {total_ms}")
     finally:
         await chain.aclose()

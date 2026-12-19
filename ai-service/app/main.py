@@ -1,7 +1,7 @@
 import hmac
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile, WebSocket, status
 from pydantic import BaseModel
@@ -25,6 +25,7 @@ class HealthResponse(BaseModel):
 
     status: str
     service: str
+    voice_mode: Literal["loopback", "stt"]
 
 
 class ScanResumeResponse(BaseModel):
@@ -73,10 +74,14 @@ app = FastAPI(title="RepoVoice AI Service", lifespan=_lifespan)
 
 
 @app.get("/health", response_model=HealthResponse)
-async def health() -> HealthResponse:
-    """Return service liveness status."""
-    _ = get_settings()
-    return HealthResponse(status="ok", service="ai-service")
+async def health(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> HealthResponse:
+    """Return service liveness status and active voice mode."""
+    voice_mode: Literal["loopback", "stt"] = (
+        "stt" if get_stt_factory(settings) is not None else "loopback"
+    )
+    return HealthResponse(status="ok", service="ai-service", voice_mode=voice_mode)
 
 
 @app.post(

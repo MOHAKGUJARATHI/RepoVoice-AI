@@ -199,11 +199,21 @@ async def run_smoke(*, send_end_of_speech: bool = True) -> None:
         print(f"error_msg: {error_msg}")
     print(f"interim_count: {interim_count}")
     print(f"final_utterance: {final_utterance}")
+    chunk_texts: list[str] = []
     for idx, chunk in enumerate(reply_chunks, start=1):
         print(f"reply_chunk[{idx}]: {chunk}")
+        chunk_text = json.loads(chunk).get("text")
+        if isinstance(chunk_text, str):
+            chunk_texts.append(chunk_text)
+    if chunk_texts:
+        print(f"full_reply: {' '.join(chunk_texts)}")
     if reply_done_msg is not None:
         print(f"reply_done: {reply_done_msg}")
     print(f"latency_msg: {latency_msg}")
+    if latency_msg is not None:
+        latency_data = json.loads(latency_msg)
+        print(f"first_token_ms: {latency_data.get('llm_ms')}")
+        print(f"first_chunk_ms: {latency_data.get('llm_first_chunk_ms')}")
 
 
 def main() -> None:
