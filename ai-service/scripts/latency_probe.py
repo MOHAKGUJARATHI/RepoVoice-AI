@@ -21,6 +21,9 @@ if str(_AI_SERVICE_ROOT) not in sys.path:
     sys.path.insert(0, str(_AI_SERVICE_ROOT))
 
 from app.config import Settings, get_settings  # noqa: E402
+from app.providers import ChatMessage  # noqa: E402
+from app.providers.gemini import gemini_thinking_config, stream_gemini_chat  # noqa: E402
+from app.providers.groq import stream_groq_chat  # noqa: E402
 
 NUM_RUNS = 10
 TINY_PROMPT = "Reply in five words: what is HTTP?"
@@ -184,52 +187,6 @@ def format_markdown_table(
     return "\n".join(lines)
 
 
-def gemini_thinking_config(model: str) -> tuple[dict[str, object] | None, str]:
-    """Select Gemini thinkingConfig per official docs for minimizing/disabling thinking."""
-    normalized = model.removeprefix("models/")
-    if "2.5" in normalized:
-        return {"thinkingBudget": 0}, "thinkingBudget=0"
-    if normalized.startswith(("gemini-3", "gemini-4")):
-        return {"thinkingLevel": "MINIMAL"}, "thinkingLevel=MINIMAL"
-    return None, "default (no thinkingConfig)"
-
-
-class _GroqDelta(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-    content: str | None = None
-    reasoning: str | None = None
-
-
-class _GroqChoice(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-    delta: _GroqDelta = _GroqDelta()
-
-
-class _GroqChunk(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-    choices: list[_GroqChoice] = []
-
-
-class _GeminiPart(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-    text: str | None = None
-
-
-class _GeminiContent(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-    parts: list[_GeminiPart] = []
-
-
-class _GeminiCandidate(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-    content: _GeminiContent = _GeminiContent()
-
-
-class _GeminiChunk(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-    candidates: list[_GeminiCandidate] = []
-
-
 class _DeepgramAlternative(BaseModel):
     model_config = ConfigDict(extra="ignore")
     transcript: str = ""
@@ -288,19 +245,8 @@ async def probe_groq_live_llm(settings: Settings) -> ProbeResult:
     if api_key is None or model is None:
         return skipped_result("groq", "live_llm_ttft", "missing GROQ_API_KEY or LIVE_LLM_MODEL")
 
-    url = "https://api.groq.com/openai/v1/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    payload: dict[str, object] = {
-        "model": model,
-        "messages": [{"role": "user", "content": TINY_PROMPT}],
-        "max_completion_tokens": MAX_OUTPUT_TOKENS,
-        "reasoning_effort": "low",
-        "stream": True,
-    }
     setting_label = f"model={model}, reasoning_effort=low"
+    messages = [ChatMessage(role="user", content=TINY_PROMPT)]
 
     timer = _ConnectTimer()
     timings_ms: list[float] = []
@@ -311,26 +257,18 @@ async def probe_groq_live_llm(settings: Settings) -> ProbeResult:
             timer.reset()
             t_req_start = time.perf_counter()
             t_first_token: float | None = None
-            async with client.stream(
-                "POST",
-                url,
-                headers=headers,
-                json=payload,
+            async for _delta in stream_groq_chat(
+                client=client,
+                api_key=api_key,
+                model=model,
+                messages=messages,
+                max_completion_tokens=MAX_OUTPUT_TOKENS,
+                reasoning_effort="low",
+                include_reasoning=True,
                 extensions={"trace": timer.trace},
-            ) as resp:
-                resp.raise_for_status()
-                async for line in resp.aiter_lines():
-                    if not line.startswith("data: "):
-                        continue
-                    data_str = line[6:].strip()
-                    if data_str == "[DONE]":
-                        break
-                    chunk = _GroqChunk.model_validate_json(data_str)
-                    if not chunk.choices:
-                        continue
-                    delta = chunk.choices[0].delta
-                    if t_first_token is None and (delta.content or delta.reasoning):
-                        t_first_token = time.perf_counter()
+            ):
+                if t_first_token is None:
+                    t_first_token = time.perf_counter()
             if t_first_token is None:
                 raise RuntimeError("Groq stream completed without emitting any token")
             if idx == 0:
@@ -358,21 +296,9 @@ async def probe_gemini_fallback_llm(settings: Settings) -> ProbeResult:
         )
 
     model = raw_model.removeprefix("models/")
-    thinking_cfg, thinking_label = gemini_thinking_config(model)
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent"
-    headers = {
-        "x-goog-api-key": api_key,
-        "Content-Type": "application/json",
-    }
-    generation_config: dict[str, object] = {"maxOutputTokens": MAX_OUTPUT_TOKENS}
-    if thinking_cfg is not None:
-        generation_config["thinkingConfig"] = thinking_cfg
-
-    payload: dict[str, object] = {
-        "contents": [{"parts": [{"text": TINY_PROMPT}]}],
-        "generationConfig": generation_config,
-    }
+    _thinking_cfg, thinking_label = gemini_thinking_config(model)
     setting_label = f"model={model}, {thinking_label}"
+    messages = [ChatMessage(role="user", content=TINY_PROMPT)]
 
     timer = _ConnectTimer()
     timings_ms: list[float] = []
@@ -383,28 +309,16 @@ async def probe_gemini_fallback_llm(settings: Settings) -> ProbeResult:
             timer.reset()
             t_req_start = time.perf_counter()
             t_first_token: float | None = None
-            async with client.stream(
-                "POST",
-                url,
-                params={"alt": "sse"},
-                headers=headers,
-                json=payload,
+            async for _delta in stream_gemini_chat(
+                client=client,
+                api_key=api_key,
+                model=model,
+                messages=messages,
+                max_output_tokens=MAX_OUTPUT_TOKENS,
                 extensions={"trace": timer.trace},
-            ) as resp:
-                resp.raise_for_status()
-                async for line in resp.aiter_lines():
-                    if not line.startswith("data: "):
-                        continue
-                    data_str = line[6:].strip()
-                    if not data_str:
-                        continue
-                    chunk = _GeminiChunk.model_validate_json(data_str)
-                    if not chunk.candidates:
-                        continue
-                    for part in chunk.candidates[0].content.parts:
-                        if part.text and t_first_token is None:
-                            t_first_token = time.perf_counter()
-                            break
+            ):
+                if t_first_token is None:
+                    t_first_token = time.perf_counter()
             if t_first_token is None:
                 raise RuntimeError("Gemini SSE stream completed without emitting any text token")
             if idx == 0:
