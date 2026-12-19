@@ -3,14 +3,20 @@ import json
 import logging
 import re
 import time
+from collections.abc import AsyncIterator
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Literal, cast
+from typing import Literal, Protocol, cast
 
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ValidationError
 
 from app.config import Settings
+from app.providers import ChatMessage
+from app.voice.llm_client import LlmUnavailableError
+from app.voice.prompts import MAX_HISTORY_TURNS, build_messages
+from app.voice.reply_parser import ClauseChunker, ReplyParser, ReplyState
+from app.voice.sample_node import SAMPLE_WEBHOOK_NODE
 from app.voice.stt_stream import (
     InterimTranscript,
     SttSessionFactory,
@@ -28,6 +34,23 @@ MAX_TURN_BUFFER_BYTES = 10 * 1024 * 1024
 IDLE_TIMEOUT_SECONDS = 60.0
 MAX_SESSION_SECONDS = 30.0 * 60.0
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+# Placeholder suggested_state until Probe Controller is added in T4.x.
+_PLACEHOLDER_SUGGESTED_STATE: ReplyState = "CLARIFY"
+
+
+class LlmStreamProtocol(Protocol):
+    """Protocol for an active LLM stream after the first token arrives."""
+
+    @property
+    def model(self) -> str: ...
+    def chunks(self) -> AsyncIterator[str]: ...
+    async def aclose(self) -> None: ...
+
+
+class LlmChainProtocol(Protocol):
+    """Protocol for LLM failover chain injected into ws_handler."""
+
+    async def start_stream(self, messages: list[ChatMessage]) -> LlmStreamProtocol: ...
 
 
 @dataclass(frozen=True)
@@ -102,6 +125,93 @@ async def _fail_stt_and_close(websocket: WebSocket, session_id: str) -> None:
         await websocket.close(code=1011)
 
 
+async def _run_llm_turn(
+    websocket: WebSocket,
+    session_id: str,
+    candidate_text: str,
+    timer: TurnTimer,
+    llm_chain: LlmChainProtocol,
+    history: list[ChatMessage],
+    max_reply_words: int,
+) -> None:
+    """Stream one LLM reply turn and append the exchange to bounded session history."""
+    messages = build_messages(
+        node=SAMPLE_WEBHOOK_NODE,
+        suggested_state=_PLACEHOLDER_SUGGESTED_STATE,
+        history=history,
+        candidate_answer=candidate_text,
+    )
+    try:
+        stream = await llm_chain.start_stream(messages)
+    except (LlmUnavailableError, Exception):
+        logger.info("ws_llm_unavailable session_id=%s", session_id)
+        await websocket.send_json({"type": "error", "code": "llm_unavailable"})
+        await websocket.send_json({"type": "status", "state": "listening"})
+        return
+
+    timer.mark_llm_first_token()
+    parser = ReplyParser(suggested_state=_PLACEHOLDER_SUGGESTED_STATE)
+    chunker = ClauseChunker(max_words=max_reply_words)
+    reply_parts: list[str] = []
+    chunk_count = 0
+
+    try:
+        async for delta in stream.chunks():
+            parsed_text = parser.feed(delta)
+            if parsed_text:
+                state = parser.state or _PLACEHOLDER_SUGGESTED_STATE
+                for chunk in chunker.feed(parsed_text):
+                    reply_parts.append(chunk)
+                    chunk_count += 1
+                    await websocket.send_json(
+                        {"type": "reply_chunk", "text": chunk, "state": state}
+                    )
+            if chunker.reached_limit:
+                await stream.aclose()
+                break
+
+        if not chunker.reached_limit:
+            tail = parser.flush()
+            state = parser.state or _PLACEHOLDER_SUGGESTED_STATE
+            if tail:
+                for chunk in chunker.feed(tail):
+                    reply_parts.append(chunk)
+                    chunk_count += 1
+                    await websocket.send_json(
+                        {"type": "reply_chunk", "text": chunk, "state": state}
+                    )
+            for chunk in chunker.flush():
+                reply_parts.append(chunk)
+                chunk_count += 1
+                await websocket.send_json(
+                    {"type": "reply_chunk", "text": chunk, "state": state}
+                )
+    except Exception:
+        logger.info("ws_llm_stream_interrupted session_id=%s model=%s", session_id, stream.model)
+    finally:
+        await stream.aclose()
+
+    final_state = parser.state or _PLACEHOLDER_SUGGESTED_STATE
+    logger.info(
+        "ws_reply_done session_id=%s model=%s state=%s chunks=%d llm_ms=%s",
+        session_id,
+        stream.model,
+        final_state,
+        chunk_count,
+        timer.llm_ms,
+    )
+    await websocket.send_json({"type": "reply_done", "model": stream.model})
+    await websocket.send_json(timer.to_latency_payload())
+    await websocket.send_json({"type": "status", "state": "listening"})
+
+    reply_text = " ".join(reply_parts).strip()
+    if reply_text:
+        history.append(ChatMessage(role="user", content=candidate_text))
+        history.append(ChatMessage(role="assistant", content=f"{final_state}|{reply_text}"))
+        if len(history) > MAX_HISTORY_TURNS:
+            del history[: len(history) - MAX_HISTORY_TURNS]
+
+
 async def _read_stt_events(
     websocket: WebSocket,
     session_id: str,
@@ -109,6 +219,9 @@ async def _read_stt_events(
     marks: _TurnMarks,
     closing_event: asyncio.Event,
     stt_failed_event: asyncio.Event,
+    llm_chain: LlmChainProtocol | None,
+    history: list[ChatMessage],
+    max_reply_words: int,
 ) -> None:
     interim_count = 0
     try:
@@ -139,8 +252,19 @@ async def _read_stt_events(
                 interim_count = 0
                 await websocket.send_json({"type": "utterance", "text": event.text})
                 await websocket.send_json({"type": "status", "state": "thinking"})
-                await websocket.send_json(timer.to_latency_payload())
-                await websocket.send_json({"type": "status", "state": "listening"})
+                if llm_chain is None:
+                    await websocket.send_json(timer.to_latency_payload())
+                    await websocket.send_json({"type": "status", "state": "listening"})
+                else:
+                    await _run_llm_turn(
+                        websocket=websocket,
+                        session_id=session_id,
+                        candidate_text=event.text,
+                        timer=timer,
+                        llm_chain=llm_chain,
+                        history=history,
+                        max_reply_words=max_reply_words,
+                    )
             else:
                 logger.info("ws_stt_error session_id=%s code=%s", session_id, event.code)
                 await _fail_stt_and_close(websocket, session_id)
@@ -209,6 +333,7 @@ async def handle_interview_ws(
     limits: WsLimits = default_ws_limits,
     stt_factory: SttSessionFactory | None = None,
     used_tokens: UsedTokenStore = default_used_tokens,
+    llm_chain: LlmChainProtocol | None = None,
 ) -> None:
     """Authenticate and serve one interview voice WebSocket session."""
     secret = (
@@ -255,10 +380,16 @@ async def handle_interview_ws(
     closing_event = asyncio.Event()
     stt_failed_event = asyncio.Event()
     marks = _TurnMarks()
+    history: list[ChatMessage] = []
 
     try:
         await websocket.accept()
-        logger.info("ws_connected session_id=%s stt=%s", session_id, stt_factory is not None)
+        logger.info(
+            "ws_connected session_id=%s stt=%s llm=%s",
+            session_id,
+            stt_factory is not None,
+            llm_chain is not None,
+        )
 
         audio_frames: list[bytes] = []
         buffered_bytes = 0
@@ -376,6 +507,9 @@ async def handle_interview_ws(
                                 marks=marks,
                                 closing_event=closing_event,
                                 stt_failed_event=stt_failed_event,
+                                llm_chain=llm_chain,
+                                history=history,
+                                max_reply_words=settings.llm_max_reply_words,
                             )
                         )
                     await websocket.send_json({"type": "status", "state": "listening"})

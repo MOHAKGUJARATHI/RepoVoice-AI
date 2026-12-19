@@ -78,9 +78,11 @@ async def fetch_tts_pcm(api_key: str, text: str) -> bytes:
 async def _receive_events(
     ws: ClientConnection,
     done_event: asyncio.Event,
-) -> tuple[int, str | None, str | None, str | None]:
+) -> tuple[int, str | None, list[str], str | None, str | None, str | None]:
     interim_count = 0
     final_utterance: str | None = None
+    reply_chunks: list[str] = []
+    reply_done_msg: str | None = None
     latency_msg: str | None = None
     error_msg: str | None = None
 
@@ -96,6 +98,10 @@ async def _receive_events(
             text = parsed.get("text")
             if isinstance(text, str):
                 final_utterance = text
+        elif msg_type == "reply_chunk":
+            reply_chunks.append(raw_msg)
+        elif msg_type == "reply_done":
+            reply_done_msg = raw_msg
         elif msg_type == "latency":
             latency_msg = raw_msg
             if final_utterance is not None:
@@ -106,7 +112,7 @@ async def _receive_events(
             done_event.set()
             break
 
-    return interim_count, final_utterance, latency_msg, error_msg
+    return interim_count, final_utterance, reply_chunks, reply_done_msg, latency_msg, error_msg
 
 
 async def run_smoke(*, send_end_of_speech: bool = True) -> None:
@@ -173,9 +179,14 @@ async def run_smoke(*, send_end_of_speech: bool = True) -> None:
                 await ws.send(frame)
                 await asyncio.sleep(FRAME_DURATION_MS / 1000.0)
 
-            interim_count, final_utterance, latency_msg, error_msg = await asyncio.wait_for(
-                recv_task, timeout=RECEIVE_TIMEOUT_S
-            )
+            (
+                interim_count,
+                final_utterance,
+                reply_chunks,
+                reply_done_msg,
+                latency_msg,
+                error_msg,
+            ) = await asyncio.wait_for(recv_task, timeout=RECEIVE_TIMEOUT_S)
         finally:
             if not recv_task.done():
                 recv_task.cancel()
@@ -188,6 +199,10 @@ async def run_smoke(*, send_end_of_speech: bool = True) -> None:
         print(f"error_msg: {error_msg}")
     print(f"interim_count: {interim_count}")
     print(f"final_utterance: {final_utterance}")
+    for idx, chunk in enumerate(reply_chunks, start=1):
+        print(f"reply_chunk[{idx}]: {chunk}")
+    if reply_done_msg is not None:
+        print(f"reply_done: {reply_done_msg}")
     print(f"latency_msg: {latency_msg}")
 
 

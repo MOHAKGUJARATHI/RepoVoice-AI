@@ -15,8 +15,9 @@ from app.ingest.resume_parser import (
     scan_resume,
 )
 from app.log_filters import install_access_log_redaction
+from app.voice.llm_client import LlmChain, build_llm_chain_entries
 from app.voice.stt_stream import DeepgramSttConfig, DeepgramSttSession, SttSessionFactory
-from app.voice.ws_handler import handle_interview_ws
+from app.voice.ws_handler import LlmChainProtocol, handle_interview_ws
 
 
 class HealthResponse(BaseModel):
@@ -58,9 +59,13 @@ def verify_service_token(
 
 
 @asynccontextmanager
-async def _lifespan(_app: FastAPI) -> AsyncGenerator[None]:
+async def _lifespan(target_app: FastAPI) -> AsyncGenerator[None]:
     install_access_log_redaction()
     yield
+    llm_chain: LlmChain | None = getattr(target_app.state, "llm_chain", None)
+    if llm_chain is not None:
+        await llm_chain.aclose()
+        target_app.state.llm_chain = None
 
 
 install_access_log_redaction()
@@ -120,12 +125,30 @@ def get_stt_factory(
     return lambda: DeepgramSttSession(config)
 
 
+def get_llm_chain(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> LlmChainProtocol | None:
+    """Return shared LlmChain when at least one LLM model+key pair is configured."""
+    entries = build_llm_chain_entries(settings)
+    if not entries:
+        return None
+    existing: LlmChain | None = getattr(app.state, "llm_chain", None)
+    if existing is None or existing.entries != entries:
+        existing = LlmChain(
+            entries=entries,
+            first_token_timeout_ms=settings.llm_first_token_timeout_ms,
+        )
+        app.state.llm_chain = existing
+    return existing
+
+
 @app.websocket("/ws/interview/{session_id}")
 async def interview_ws_endpoint(
     websocket: WebSocket,
     session_id: str,
     settings: Annotated[Settings, Depends(get_settings)],
     stt_factory: Annotated[SttSessionFactory | None, Depends(get_stt_factory)],
+    llm_chain: Annotated[LlmChainProtocol | None, Depends(get_llm_chain)],
 ) -> None:
     """Handle live voice WebSocket session for a given interview session_id."""
     await handle_interview_ws(
@@ -133,4 +156,5 @@ async def interview_ws_endpoint(
         session_id=session_id,
         settings=settings,
         stt_factory=stt_factory,
+        llm_chain=llm_chain,
     )
