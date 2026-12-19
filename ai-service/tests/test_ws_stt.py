@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from collections.abc import AsyncIterator
 from contextlib import AbstractContextManager
 from typing import Any, Protocol, Self, cast
@@ -182,4 +183,42 @@ def test_ws_stt_runtime_error_returns_error_closes_1011_and_cleans_up() -> None:
             ws.receive_json()
         assert exc_info.value.code == 1011
 
+    assert fake.exited is True
+
+
+def test_ws_stt_end_of_speech_only_marks_timer() -> None:
+    """In STT mode, client end_of_speech only marks TurnTimer (no loopback/status/turn end)."""
+    class _ManualSttSession(_FakeSttSession):
+        def emit(self, event: SttEvent) -> None:
+            self._queue.put_nowait(event)
+
+    fake = _ManualSttSession(hold_open=True)
+    client = cast(_WsTestClient, cast(object, TestClient(_make_app(fake))))
+    token = mint_ws_token("sess-stt-eos", TEST_SECRET, 60)
+
+    with client.websocket_connect(
+        f"/ws/interview/sess-stt-eos?token={token}",
+        headers={"origin": VALID_ORIGIN},
+    ) as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "status", "state": "listening"}
+
+        ws.send_bytes(b"\x01\x02" * 320)
+        ws.send_json({"type": "end_of_speech"})
+        time.sleep(0.05)
+        # Streaming continues cleanly after end_of_speech (e.g. silence padding).
+        ws.send_bytes(b"\x00\x00" * 320)
+
+        fake.emit(UtteranceComplete(text="Payment webhook verified.", source="speech_final"))
+        # First message must be utterance — proving end_of_speech sent no status/loopback.
+        assert ws.receive_json() == {"type": "utterance", "text": "Payment webhook verified."}
+        assert ws.receive_json() == {"type": "status", "state": "thinking"}
+        latency = cast(dict[str, Any], ws.receive_json())
+        assert latency["type"] == "latency"
+        assert isinstance(latency["stt_ms"], float)
+        assert latency["stt_ms"] >= 40.0
+        assert ws.receive_json() == {"type": "status", "state": "listening"}
+        ws.send_json({"type": "end"})
+
+    assert len(fake.received_audio) == 2
     assert fake.exited is True

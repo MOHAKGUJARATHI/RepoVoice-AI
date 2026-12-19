@@ -102,8 +102,13 @@ async def run_smoke() -> None:
         raise RuntimeError("DEEPGRAM_API_KEY is required to run stt_smoke.py")
 
     speech_pcm = await fetch_tts_pcm(dg_key, TEST_SENTENCE)
-    full_pcm = speech_pcm + (b"\x00" * TRAILING_SILENCE_BYTES)
-    frames = [full_pcm[i : i + FRAME_BYTES] for i in range(0, len(full_pcm), FRAME_BYTES)]
+    silence_pcm = b"\x00" * TRAILING_SILENCE_BYTES
+    speech_frames = [
+        speech_pcm[i : i + FRAME_BYTES] for i in range(0, len(speech_pcm), FRAME_BYTES)
+    ]
+    silence_frames = [
+        silence_pcm[i : i + FRAME_BYTES] for i in range(0, len(silence_pcm), FRAME_BYTES)
+    ]
 
     session_id = "stt-smoke-session"
     token = mint_ws_token(session_id=session_id, secret=secret, ttl_seconds=60)
@@ -117,7 +122,16 @@ async def run_smoke() -> None:
         done_event = asyncio.Event()
         recv_task = asyncio.create_task(_receive_events(ws, done_event))
         try:
-            for frame in frames:
+            for frame in speech_frames:
+                if done_event.is_set():
+                    break
+                await ws.send(frame)
+                await asyncio.sleep(FRAME_DURATION_MS / 1000.0)
+
+            if not done_event.is_set():
+                await ws.send(json.dumps({"type": "end_of_speech"}))
+
+            for frame in silence_frames:
                 if done_event.is_set():
                     break
                 await ws.send(frame)
