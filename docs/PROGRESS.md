@@ -14,6 +14,7 @@
 | T2.3 | hardcoded graph + live LLM turn | done | |
 | T2.4 | streaming TTS integration | todo | |
 | T2.5 | client VAD + echo handling | todo | |
+| T2.6 | pre-warm connections in the lobby (STT socket, LLM keepalive) | todo | |
 
 ## Log
 - 2026-12-18: T0.1 ai-service scaffold done (FastAPI /health, pydantic-settings config, ruff, pyright strict, pytest).
@@ -31,3 +32,4 @@
 - 2026-12-18: T2.1 voice WS skeleton done (/ws/interview/{session_id}, HMAC WS auth, Origin check, TurnTimer, PCM loopback, ws_smoke.py, 42 pytest tests).
 - 2026-12-19: T2.2 streaming Deepgram STT done (DeepgramSttSession, UtteranceAssembler, signed stt_ms, ws_handler injection, stt_smoke.py, 54 pytest tests).
 - 2026-12-19: T2.3 streaming LLM reply done (shared Groq/Gemini providers, LlmChain failover+cooldown, ReplyParser, ClauseChunker, prompts with untrusted delimiters, ws_handler wiring, llm_smoke.py, 88 pytest tests; live stt_ms=313.0ms, llm_ms=547.0ms).
+- 2026-12-19: Added T2.6 (pre-warm STT socket and LLM keepalive in lobby) to backlog after observing first-run `stt_ms` outlier of `1344 ms` vs `390-406 ms` warm.
