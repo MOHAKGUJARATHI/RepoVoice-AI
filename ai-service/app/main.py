@@ -1,4 +1,6 @@
 import hmac
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile, WebSocket, status
@@ -12,6 +14,7 @@ from app.ingest.resume_parser import (
     ResumeValidationError,
     scan_resume,
 )
+from app.log_filters import install_access_log_redaction
 from app.voice.stt_stream import DeepgramSttConfig, DeepgramSttSession, SttSessionFactory
 from app.voice.ws_handler import handle_interview_ws
 
@@ -54,7 +57,14 @@ def verify_service_token(
         )
 
 
-app = FastAPI(title="RepoVoice AI Service")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncGenerator[None]:
+    install_access_log_redaction()
+    yield
+
+
+install_access_log_redaction()
+app = FastAPI(title="RepoVoice AI Service", lifespan=_lifespan)
 
 
 @app.get("/health", response_model=HealthResponse)
