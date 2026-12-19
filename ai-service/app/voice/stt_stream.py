@@ -31,7 +31,7 @@ class UtteranceComplete(BaseModel):
 
     kind: Literal["utterance_complete"] = "utterance_complete"
     text: str
-    source: Literal["speech_final", "utterance_end"]
+    source: Literal["speech_final", "utterance_end", "finalize"]
 
 
 class SttError(BaseModel):
@@ -59,6 +59,7 @@ class _DeepgramMessage(BaseModel):
     type: str = ""
     is_final: bool = False
     speech_final: bool = False
+    from_finalize: bool = False
     last_word_end: float = -1.0
     variant: str = ""
     channel: _DeepgramChannel | list[int] | None = None
@@ -76,6 +77,7 @@ class SttSessionProtocol(Protocol):
     async def __aenter__(self) -> Self: ...
     async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None: ...
     async def send_audio(self, pcm: bytes) -> None: ...
+    async def finalize(self) -> None: ...
     def events(self) -> AsyncIterator[SttEvent]: ...
 
 
@@ -129,6 +131,7 @@ class UtteranceAssembler:
     Official docs:
     - UtteranceEnd & last_word_end=-1: https://developers.deepgram.com/docs/utterance-end
     - Endpointing / speech_final: https://developers.deepgram.com/docs/endpointing
+    - Finalize & from_finalize: https://developers.deepgram.com/docs/finalize
     """
 
     def __init__(self) -> None:
@@ -140,15 +143,20 @@ class UtteranceAssembler:
         *,
         is_final: bool,
         speech_final: bool,
+        from_finalize: bool = False,
     ) -> list[SttEvent]:
         """Handle a Deepgram Results message."""
         cleaned = transcript.strip()
         if not is_final:
+            if from_finalize:
+                return self._flush("finalize")
             return [InterimTranscript(text=cleaned)] if cleaned else []
 
         if cleaned:
             self._segments.append(cleaned)
 
+        if from_finalize:
+            return self._flush("finalize")
         if speech_final:
             return self._flush("speech_final")
         return []
@@ -161,7 +169,10 @@ class UtteranceAssembler:
             return []
         return self._flush("utterance_end")
 
-    def _flush(self, source: Literal["speech_final", "utterance_end"]) -> list[SttEvent]:
+    def _flush(
+        self,
+        source: Literal["speech_final", "utterance_end", "finalize"],
+    ) -> list[SttEvent]:
         joined = " ".join(self._segments).strip()
         self._segments.clear()
         if not joined:
@@ -219,6 +230,16 @@ class DeepgramSttSession:
             raise RuntimeError("STT session is not open")
         self._last_audio_sent = time.monotonic()
         await self._ws.send(pcm)
+
+    async def finalize(self) -> None:
+        """Send Deepgram Finalize control frame to flush buffered audio immediately.
+
+        Official docs: https://developers.deepgram.com/docs/finalize
+        """
+        if self._ws is None or self._closed:
+            return
+        await self._ws.send(json.dumps({"type": "Finalize"}))
+        logger.debug("stt_finalize_sent")
 
     async def send_keepalive(self) -> None:
         """Send a Deepgram KeepAlive JSON frame.
@@ -283,6 +304,7 @@ class DeepgramSttSession:
                     transcript,
                     is_final=msg.is_final,
                     speech_final=msg.speech_final,
+                    from_finalize=msg.from_finalize,
                 ):
                     yield event
             elif msg.type == "UtteranceEnd":

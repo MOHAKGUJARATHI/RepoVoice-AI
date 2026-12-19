@@ -53,6 +53,7 @@ class _FakeSttSession:
             self._queue.put_nowait(None)
         self._connect_error = connect_error
         self.received_audio: list[bytes] = []
+        self.finalize_count = 0
         self.entered = False
         self.exited = False
 
@@ -71,6 +72,9 @@ class _FakeSttSession:
         for event in self._emit_on_audio:
             self._queue.put_nowait(event)
         self._emit_on_audio.clear()
+
+    async def finalize(self) -> None:
+        self.finalize_count += 1
 
     async def events(self) -> AsyncIterator[SttEvent]:
         while True:
@@ -209,7 +213,7 @@ def test_ws_stt_end_of_speech_only_marks_timer() -> None:
         # Streaming continues cleanly after end_of_speech (e.g. silence padding).
         ws.send_bytes(b"\x00\x00" * 320)
 
-        fake.emit(UtteranceComplete(text="Payment webhook verified.", source="speech_final"))
+        fake.emit(UtteranceComplete(text="Payment webhook verified.", source="finalize"))
         # First message must be utterance — proving end_of_speech sent no status/loopback.
         assert ws.receive_json() == {"type": "utterance", "text": "Payment webhook verified."}
         assert ws.receive_json() == {"type": "status", "state": "thinking"}
@@ -220,5 +224,6 @@ def test_ws_stt_end_of_speech_only_marks_timer() -> None:
         assert ws.receive_json() == {"type": "status", "state": "listening"}
         ws.send_json({"type": "end"})
 
+    assert fake.finalize_count == 1
     assert len(fake.received_audio) == 2
     assert fake.exited is True

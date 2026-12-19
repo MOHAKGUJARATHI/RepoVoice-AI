@@ -191,3 +191,69 @@ async def test_deepgram_session_parses_events_forwards_audio_and_closes(
         msg = record.getMessage()
         assert secret_key not in msg
         assert transcript_text not in msg
+
+
+def test_assembler_finalize_emits_once_and_blocks_followup_events() -> None:
+    """from_finalize flushes buffered is_final once; later speech_final/UtteranceEnd emit none."""
+    asm = UtteranceAssembler()
+    assert asm.process_result("payment", is_final=True, speech_final=False) == []
+    events = asm.process_result(
+        "webhook.",
+        is_final=True,
+        speech_final=False,
+        from_finalize=True,
+    )
+    assert events == [UtteranceComplete(text="payment webhook.", source="finalize")]
+    # Subsequent speech_final and UtteranceEnd for already-flushed buffer emit nothing.
+    assert asm.process_result("", is_final=True, speech_final=True) == []
+    assert asm.process_utterance_end(1.9) == []
+
+
+def test_assembler_empty_finalize_emits_nothing() -> None:
+    """from_finalize on an empty buffer with empty or whitespace text emits nothing."""
+    asm = UtteranceAssembler()
+    assert asm.process_result("", is_final=True, speech_final=False, from_finalize=True) == []
+    assert asm.process_result("   ", is_final=True, speech_final=False, from_finalize=True) == []
+    assert asm.process_result("", is_final=False, speech_final=False, from_finalize=True) == []
+
+
+def test_assembler_non_final_from_finalize_flushes_buffered_text() -> None:
+    """from_finalize with is_final=False still flushes already-buffered is_final segments."""
+    asm = UtteranceAssembler()
+    assert asm.process_result("buffered text", is_final=True, speech_final=False) == []
+    events = asm.process_result(
+        "ignored interim",
+        is_final=False,
+        speech_final=False,
+        from_finalize=True,
+    )
+    assert events == [UtteranceComplete(text="buffered text", source="finalize")]
+
+
+async def test_deepgram_session_finalize_sends_control_and_parses_from_finalize() -> None:
+    """finalize() sends {"type": "Finalize"} once and parses from_finalize=true results."""
+    incoming: list[str | bytes | Exception] = [
+        json.dumps(
+            {
+                "type": "Results",
+                "is_final": True,
+                "speech_final": False,
+                "from_finalize": True,
+                "channel": {"alternatives": [{"transcript": "finalized phrase"}]},
+            }
+        ),
+        ConnectionClosedOK(rcvd=Close(1000, ""), sent=None),
+    ]
+    fake_ws = _FakeWs(incoming)
+
+    async def _connector(_url: str, _headers: dict[str, str]) -> _FakeWs:
+        return fake_ws
+
+    cfg = DeepgramSttConfig(api_key="test-key", model="test-model")
+    async with DeepgramSttSession(cfg, connector=_connector) as session:
+        await session.finalize()
+        events = [event async for event in session.events()]
+
+    assert fake_ws.sent[0] == json.dumps({"type": "Finalize"})
+    assert fake_ws.sent.count(json.dumps({"type": "Finalize"})) == 1
+    assert events[0] == UtteranceComplete(text="finalized phrase", source="finalize")

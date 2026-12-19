@@ -377,6 +377,16 @@ async def handle_interview_ws(
                     if stt_factory is not None:
                         marks.end_of_speech = time.monotonic()
                         logger.info("ws_end_of_speech session_id=%s mode=stt", session_id)
+                        if stt_session is not None:
+                            try:
+                                # Flush buffered audio immediately per Deepgram Finalize docs:
+                                # https://developers.deepgram.com/docs/finalize
+                                await stt_session.finalize()
+                            except Exception:
+                                logger.info("ws_stt_finalize_error session_id=%s", session_id)
+                                closing_event.set()
+                                await _fail_stt_and_close(websocket, session_id)
+                                break
                         continue
 
                     timer = TurnTimer()
