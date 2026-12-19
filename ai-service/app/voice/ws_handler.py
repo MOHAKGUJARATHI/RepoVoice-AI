@@ -3,6 +3,7 @@ import json
 import logging
 import re
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Literal, cast
 
@@ -10,6 +11,12 @@ from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ValidationError
 
 from app.config import Settings
+from app.voice.stt_stream import (
+    InterimTranscript,
+    SttSessionFactory,
+    SttSessionProtocol,
+    UtteranceComplete,
+)
 from app.voice.turn_timer import TurnTimer
 from app.voice.ws_auth import verify_ws_token
 
@@ -75,12 +82,132 @@ def _origin_matches(origin: str | None, expected_origin: str) -> bool:
     return origin.strip().rstrip("/") == expected_origin.strip().rstrip("/")
 
 
+class _TurnMarks:
+    """Mutable per-turn timing marks shared between receive loop and STT reader task."""
+
+    def __init__(self) -> None:
+        self.end_of_speech: float | None = None
+        self.last_audio_ts: float | None = None
+
+    def reset(self) -> None:
+        self.end_of_speech = None
+        self.last_audio_ts = None
+
+
+async def _fail_stt_and_close(websocket: WebSocket, session_id: str) -> None:
+    logger.info("ws_stt_unavailable session_id=%s", session_id)
+    with suppress(Exception):
+        await websocket.send_json({"type": "error", "code": "stt_unavailable"})
+    with suppress(Exception):
+        await websocket.close(code=1011)
+
+
+async def _read_stt_events(
+    websocket: WebSocket,
+    session_id: str,
+    stt_session: SttSessionProtocol,
+    marks: _TurnMarks,
+    closing_event: asyncio.Event,
+    stt_failed_event: asyncio.Event,
+) -> None:
+    interim_count = 0
+    try:
+        async for event in stt_session.events():
+            if closing_event.is_set():
+                return
+            if isinstance(event, InterimTranscript):
+                interim_count += 1
+                await websocket.send_json(
+                    {"type": "transcript", "text": event.text, "final": False}
+                )
+            elif isinstance(event, UtteranceComplete):
+                timer = TurnTimer()
+                eos_ts = (
+                    marks.end_of_speech if marks.end_of_speech is not None else marks.last_audio_ts
+                )
+                if eos_ts is not None:
+                    timer.mark_end_of_speech(eos_ts)
+                timer.mark_stt_final()
+                marks.reset()
+                logger.info(
+                    "ws_utterance session_id=%s source=%s interims=%d stt_ms=%s",
+                    session_id,
+                    event.source,
+                    interim_count,
+                    timer.stt_ms,
+                )
+                interim_count = 0
+                await websocket.send_json({"type": "utterance", "text": event.text})
+                await websocket.send_json({"type": "status", "state": "thinking"})
+                await websocket.send_json(timer.to_latency_payload())
+                await websocket.send_json({"type": "status", "state": "listening"})
+            else:
+                logger.info("ws_stt_error session_id=%s code=%s", session_id, event.code)
+                await _fail_stt_and_close(websocket, session_id)
+                stt_failed_event.set()
+                return
+
+        if not closing_event.is_set():
+            logger.info("ws_stt_eof session_id=%s", session_id)
+            await _fail_stt_and_close(websocket, session_id)
+            stt_failed_event.set()
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        if not closing_event.is_set():
+            logger.info("ws_stt_reader_error session_id=%s", session_id)
+            await _fail_stt_and_close(websocket, session_id)
+            stt_failed_event.set()
+
+
+async def _receive_with_timeout_or_fail(
+    websocket: WebSocket,
+    timeout: float,
+    stt_failed_event: asyncio.Event | None,
+) -> dict[str, object] | None:
+    """Receive next WS message, returning None if idle timeout or STT failure triggers."""
+    if stt_failed_event is None:
+        return cast(
+            dict[str, object],
+            await asyncio.wait_for(websocket.receive(), timeout=timeout),
+        )
+
+    if stt_failed_event.is_set():
+        return None
+
+    recv_task = asyncio.create_task(websocket.receive())
+    fail_task = asyncio.create_task(stt_failed_event.wait())
+    try:
+        done, pending = await asyncio.wait(
+            {recv_task, fail_task},
+            timeout=timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+        if not done:
+            raise TimeoutError
+        if fail_task in done and stt_failed_event.is_set():
+            return None
+        return cast(dict[str, object], recv_task.result())
+    except BaseException:
+        for task in (recv_task, fail_task):
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+        raise
+
+
 async def handle_interview_ws(
     websocket: WebSocket,
     session_id: str,
     settings: Settings,
     registry: SessionRegistry = default_session_registry,
     limits: WsLimits = default_ws_limits,
+    stt_factory: SttSessionFactory | None = None,
 ) -> None:
     """Authenticate and serve one interview voice WebSocket session."""
     secret = (
@@ -117,9 +244,15 @@ async def handle_interview_ws(
         return
 
     session_start = time.monotonic()
+    stt_session: SttSessionProtocol | None = None
+    reader_task: asyncio.Task[None] | None = None
+    closing_event = asyncio.Event()
+    stt_failed_event = asyncio.Event()
+    marks = _TurnMarks()
+
     try:
         await websocket.accept()
-        logger.info("ws_connected session_id=%s", session_id)
+        logger.info("ws_connected session_id=%s stt=%s", session_id, stt_factory is not None)
 
         audio_frames: list[bytes] = []
         buffered_bytes = 0
@@ -129,23 +262,30 @@ async def handle_interview_ws(
             remaining_s = limits.max_session_seconds - elapsed_s
             if remaining_s <= 0:
                 logger.info("ws_session_limit session_id=%s", session_id)
+                closing_event.set()
                 await websocket.close(code=1000)
                 break
 
             wait_timeout = min(limits.idle_timeout_seconds, remaining_s)
             try:
-                raw_msg = cast(
-                    dict[str, object],
-                    await asyncio.wait_for(websocket.receive(), timeout=wait_timeout),
+                raw_msg = await _receive_with_timeout_or_fail(
+                    websocket,
+                    wait_timeout,
+                    stt_failed_event if stt_factory is not None else None,
                 )
             except TimeoutError:
                 logger.info("ws_idle_timeout session_id=%s", session_id)
+                closing_event.set()
                 await websocket.close(code=1000)
+                break
+
+            if raw_msg is None:
                 break
 
             msg_type = raw_msg.get("type")
             if msg_type == "websocket.disconnect":
                 logger.info("ws_client_disconnect session_id=%s", session_id)
+                closing_event.set()
                 break
 
             raw_bytes = raw_msg.get("bytes")
@@ -157,8 +297,22 @@ async def handle_interview_ws(
                         session_id,
                         frame_len,
                     )
+                    closing_event.set()
                     await websocket.close(code=1009)
                     break
+
+                if stt_factory is not None:
+                    marks.last_audio_ts = time.monotonic()
+                    if stt_session is not None:
+                        try:
+                            await stt_session.send_audio(raw_bytes)
+                        except Exception:
+                            logger.info("ws_stt_send_error session_id=%s", session_id)
+                            closing_event.set()
+                            await _fail_stt_and_close(websocket, session_id)
+                            break
+                    continue
+
                 if buffered_bytes + frame_len > limits.max_turn_buffer_bytes:
                     logger.info(
                         "ws_buffer_exceeded session_id=%s buffered_bytes=%d frame_bytes=%d",
@@ -166,6 +320,7 @@ async def handle_interview_ws(
                         buffered_bytes,
                         frame_len,
                     )
+                    closing_event.set()
                     await websocket.close(code=1009)
                     break
                 audio_frames.append(raw_bytes)
@@ -181,6 +336,7 @@ async def handle_interview_ws(
                         session_id,
                         text_bytes,
                     )
+                    closing_event.set()
                     await websocket.close(code=1009)
                     break
                 try:
@@ -188,15 +344,51 @@ async def handle_interview_ws(
                     client_msg = ClientMessage.model_validate(parsed_json)
                 except (json.JSONDecodeError, ValidationError):
                     logger.info("ws_invalid_message session_id=%s", session_id)
+                    closing_event.set()
                     await websocket.close(code=1008)
                     break
 
                 if client_msg.type == "start":
+                    marks.reset()
                     audio_frames.clear()
                     buffered_bytes = 0
                     logger.info("ws_start session_id=%s", session_id)
+                    if stt_factory is not None and stt_session is None:
+                        try:
+                            candidate = stt_factory()
+                            stt_session = await candidate.__aenter__()
+                        except Exception:
+                            logger.info("ws_stt_connect_error session_id=%s", session_id)
+                            closing_event.set()
+                            await _fail_stt_and_close(websocket, session_id)
+                            break
+                        reader_task = asyncio.create_task(
+                            _read_stt_events(
+                                websocket=websocket,
+                                session_id=session_id,
+                                stt_session=stt_session,
+                                marks=marks,
+                                closing_event=closing_event,
+                                stt_failed_event=stt_failed_event,
+                            )
+                        )
                     await websocket.send_json({"type": "status", "state": "listening"})
                 elif client_msg.type == "end_of_speech":
+                    if stt_factory is not None:
+                        marks.end_of_speech = time.monotonic()
+                        logger.info("ws_end_of_speech session_id=%s mode=stt", session_id)
+                        if stt_session is not None:
+                            try:
+                                # Flush buffered audio immediately per Deepgram Finalize docs:
+                                # https://developers.deepgram.com/docs/finalize
+                                await stt_session.finalize()
+                            except Exception:
+                                logger.info("ws_stt_finalize_error session_id=%s", session_id)
+                                closing_event.set()
+                                await _fail_stt_and_close(websocket, session_id)
+                                break
+                        continue
+
                     timer = TurnTimer()
                     timer.mark_end_of_speech()
                     frame_count = len(audio_frames)
@@ -227,9 +419,19 @@ async def handle_interview_ws(
                     await websocket.send_json({"type": "status", "state": "listening"})
                 elif client_msg.type == "end":
                     logger.info("ws_end session_id=%s", session_id)
+                    closing_event.set()
                     await websocket.close(code=1000)
                     break
     except WebSocketDisconnect:
+        closing_event.set()
         logger.info("ws_disconnected session_id=%s", session_id)
     finally:
+        closing_event.set()
+        if reader_task is not None:
+            reader_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await reader_task
+        if stt_session is not None:
+            with suppress(Exception):
+                await stt_session.__aexit__(None, None, None)
         await registry.release(session_id)

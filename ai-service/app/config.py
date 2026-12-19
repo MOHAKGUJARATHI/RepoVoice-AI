@@ -20,6 +20,11 @@ class Settings(BaseSettings):
 
     tts_provider: str = "deepgram"
 
+    stt_model: str | None = None
+    stt_language: str | None = None
+    stt_endpointing_ms: int = 300
+    stt_utterance_end_ms: int = 1000
+
     live_llm_model: str | None = None
     fallback_llm_model: str | None = None
     graph_builder_model: str | None = None

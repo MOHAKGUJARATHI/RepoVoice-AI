@@ -8,6 +8,12 @@ def _diff_ms(start: float | None, end: float | None) -> float | None:
     return round(max(0.0, (end - start) * 1000.0), 2)
 
 
+def _signed_diff_ms(start: float | None, end: float | None) -> float | None:
+    if start is None or end is None:
+        return None
+    return round((end - start) * 1000.0, 2)
+
+
 @dataclass
 class TurnTimer:
     """Monotonic timestamps and stage durations (in ms) for one interview turn."""
@@ -35,8 +41,8 @@ class TurnTimer:
 
     @property
     def stt_ms(self) -> float | None:
-        """Return STT stage duration in ms, or None if marks are missing."""
-        return _diff_ms(self.end_of_speech, self.stt_final)
+        """Return signed, unclamped (stt_final - end_of_speech) in ms, or None."""
+        return _signed_diff_ms(self.end_of_speech, self.stt_final)
 
     @property
     def llm_ms(self) -> float | None:

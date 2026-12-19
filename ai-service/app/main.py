@@ -12,6 +12,7 @@ from app.ingest.resume_parser import (
     ResumeValidationError,
     scan_resume,
 )
+from app.voice.stt_stream import DeepgramSttConfig, DeepgramSttSession, SttSessionFactory
 from app.voice.ws_handler import handle_interview_ws
 
 
@@ -86,11 +87,40 @@ async def scan_resume_endpoint(
     )
 
 
+def get_stt_factory(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> SttSessionFactory | None:
+    """Return Deepgram STT factory when DEEPGRAM_API_KEY and STT_MODEL are configured."""
+    api_key = (
+        settings.deepgram_api_key.get_secret_value().strip()
+        if settings.deepgram_api_key is not None
+        else ""
+    )
+    model = settings.stt_model.strip() if settings.stt_model is not None else ""
+    if not api_key or not model:
+        return None
+    language = settings.stt_language.strip() if settings.stt_language is not None else ""
+    config = DeepgramSttConfig(
+        api_key=api_key,
+        model=model,
+        language=language or None,
+        endpointing_ms=settings.stt_endpointing_ms,
+        utterance_end_ms=settings.stt_utterance_end_ms,
+    )
+    return lambda: DeepgramSttSession(config)
+
+
 @app.websocket("/ws/interview/{session_id}")
 async def interview_ws_endpoint(
     websocket: WebSocket,
     session_id: str,
     settings: Annotated[Settings, Depends(get_settings)],
+    stt_factory: Annotated[SttSessionFactory | None, Depends(get_stt_factory)],
 ) -> None:
     """Handle live voice WebSocket session for a given interview session_id."""
-    await handle_interview_ws(websocket=websocket, session_id=session_id, settings=settings)
+    await handle_interview_ws(
+        websocket=websocket,
+        session_id=session_id,
+        settings=settings,
+        stt_factory=stt_factory,
+    )

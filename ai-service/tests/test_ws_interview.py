@@ -44,6 +44,8 @@ def _setup_settings(secret: str | None = TEST_SECRET, origin: str = VALID_ORIGIN
     app.dependency_overrides[get_settings] = lambda: Settings(
         service_token=SecretStr(secret) if secret is not None else None,
         client_origin=origin,
+        deepgram_api_key=None,
+        stt_model=None,
     )
 
 
