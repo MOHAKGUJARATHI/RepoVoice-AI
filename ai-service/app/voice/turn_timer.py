@@ -21,6 +21,7 @@ class TurnTimer:
     end_of_speech: float | None = None
     stt_final: float | None = None
     llm_first_token: float | None = None
+    llm_first_chunk: float | None = None
     first_audio_sent: float | None = None
 
     def mark_end_of_speech(self, ts: float | None = None) -> None:
@@ -35,6 +36,10 @@ class TurnTimer:
         """Record monotonic timestamp when first LLM token arrives."""
         self.llm_first_token = time.monotonic() if ts is None else ts
 
+    def mark_llm_first_chunk(self, ts: float | None = None) -> None:
+        """Record monotonic timestamp when first ClauseChunker chunk is emitted."""
+        self.llm_first_chunk = time.monotonic() if ts is None else ts
+
     def mark_first_audio_sent(self, ts: float | None = None) -> None:
         """Record monotonic timestamp when first output audio frame is sent."""
         self.first_audio_sent = time.monotonic() if ts is None else ts
@@ -48,6 +53,11 @@ class TurnTimer:
     def llm_ms(self) -> float | None:
         """Return LLM TTFT stage duration in ms, or None if marks are missing."""
         return _diff_ms(self.stt_final, self.llm_first_token)
+
+    @property
+    def llm_first_chunk_ms(self) -> float | None:
+        """Return stt_final to first emitted ClauseChunker chunk in ms, or None."""
+        return _diff_ms(self.stt_final, self.llm_first_chunk)
 
     @property
     def tts_ms(self) -> float | None:
@@ -65,6 +75,7 @@ class TurnTimer:
             "type": "latency",
             "stt_ms": self.stt_ms,
             "llm_ms": self.llm_ms,
+            "llm_first_chunk_ms": self.llm_first_chunk_ms,
             "tts_ms": self.tts_ms,
             "total_ms": self.total_ms,
         }

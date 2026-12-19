@@ -175,6 +175,8 @@ def test_ws_llm_emits_reply_chunks_done_latency_and_logs_no_content(
     assert latency is not None
     assert isinstance(latency["stt_ms"], float)
     assert isinstance(latency["llm_ms"], float)
+    assert isinstance(latency["llm_first_chunk_ms"], float)
+    assert latency["llm_first_chunk_ms"] >= latency["llm_ms"]
     assert latency["total_ms"] is None
     assert llm.streams[0].closed is True
 

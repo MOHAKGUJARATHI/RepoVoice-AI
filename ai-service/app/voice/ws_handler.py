@@ -161,6 +161,8 @@ async def _run_llm_turn(
             if parsed_text:
                 state = parser.state or _PLACEHOLDER_SUGGESTED_STATE
                 for chunk in chunker.feed(parsed_text):
+                    if chunk_count == 0:
+                        timer.mark_llm_first_chunk()
                     reply_parts.append(chunk)
                     chunk_count += 1
                     await websocket.send_json(
@@ -175,12 +177,16 @@ async def _run_llm_turn(
             state = parser.state or _PLACEHOLDER_SUGGESTED_STATE
             if tail:
                 for chunk in chunker.feed(tail):
+                    if chunk_count == 0:
+                        timer.mark_llm_first_chunk()
                     reply_parts.append(chunk)
                     chunk_count += 1
                     await websocket.send_json(
                         {"type": "reply_chunk", "text": chunk, "state": state}
                     )
             for chunk in chunker.flush():
+                if chunk_count == 0:
+                    timer.mark_llm_first_chunk()
                 reply_parts.append(chunk)
                 chunk_count += 1
                 await websocket.send_json(
@@ -193,12 +199,13 @@ async def _run_llm_turn(
 
     final_state = parser.state or _PLACEHOLDER_SUGGESTED_STATE
     logger.info(
-        "ws_reply_done session_id=%s model=%s state=%s chunks=%d llm_ms=%s",
+        "ws_reply_done session_id=%s model=%s state=%s chunks=%d llm_ms=%s llm_first_chunk_ms=%s",
         session_id,
         stream.model,
         final_state,
         chunk_count,
         timer.llm_ms,
+        timer.llm_first_chunk_ms,
     )
     await websocket.send_json({"type": "reply_done", "model": stream.model})
     await websocket.send_json(timer.to_latency_payload())

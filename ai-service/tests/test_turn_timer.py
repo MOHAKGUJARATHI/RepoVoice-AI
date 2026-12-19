@@ -7,16 +7,19 @@ def test_turn_timer_computes_all_stages_in_ms() -> None:
     timer.mark_end_of_speech(10.000)
     timer.mark_stt_final(10.350)
     timer.mark_llm_first_token(10.800)
+    timer.mark_llm_first_chunk(10.900)
     timer.mark_first_audio_sent(11.125)
 
     assert timer.stt_ms == 350.0
     assert timer.llm_ms == 450.0
+    assert timer.llm_first_chunk_ms == 550.0
     assert timer.tts_ms == 325.0
     assert timer.total_ms == 1125.0
     assert timer.to_latency_payload() == {
         "type": "latency",
         "stt_ms": 350.0,
         "llm_ms": 450.0,
+        "llm_first_chunk_ms": 550.0,
         "tts_ms": 325.0,
         "total_ms": 1125.0,
     }
@@ -27,12 +30,14 @@ def test_turn_timer_missing_marks_return_none() -> None:
     empty_timer = TurnTimer()
     assert empty_timer.stt_ms is None
     assert empty_timer.llm_ms is None
+    assert empty_timer.llm_first_chunk_ms is None
     assert empty_timer.tts_ms is None
     assert empty_timer.total_ms is None
     assert empty_timer.to_latency_payload() == {
         "type": "latency",
         "stt_ms": None,
         "llm_ms": None,
+        "llm_first_chunk_ms": None,
         "tts_ms": None,
         "total_ms": None,
     }
