@@ -49,3 +49,20 @@ def test_build_messages_caps_history_at_six_turns() -> None:
     assert len(messages) == 1 + MAX_HISTORY_TURNS + 1
     history_slice = [m.content for m in messages[1:-1]]
     assert history_slice == [f"turn-{i}" for i in range(4, 10)]
+
+
+def test_system_prompt_contains_human_spoken_rules() -> None:
+    """System prompt forbids restating openers, multiple questions, and raw file paths."""
+    messages = build_messages(
+        node=SAMPLE_WEBHOOK_NODE,
+        suggested_state="CLARIFY",
+        history=[],
+        candidate_answer="For security.",
+    )
+    sys_text = messages[0].content
+    assert '"You said"' in sys_text
+    assert '"You mentioned"' in sys_text
+    assert '"You asked"' in sys_text
+    assert "exactly one question mark" in sys_text
+    assert "12-25 words" in sys_text
+    assert "short names" in sys_text
