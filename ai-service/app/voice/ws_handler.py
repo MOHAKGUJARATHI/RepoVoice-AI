@@ -17,6 +17,7 @@ from app.voice.llm_client import LlmUnavailableError
 from app.voice.prompts import MAX_HISTORY_TURNS, build_messages
 from app.voice.reply_parser import ClauseChunker, ReplyParser, ReplyState
 from app.voice.sample_node import SAMPLE_WEBHOOK_NODE
+from app.voice.speakable import to_speakable
 from app.voice.stt_stream import (
     InterimTranscript,
     SttSessionFactory,
@@ -125,6 +126,23 @@ async def _fail_stt_and_close(websocket: WebSocket, session_id: str) -> None:
         await websocket.close(code=1011)
 
 
+async def _emit_reply_chunk(
+    websocket: WebSocket,
+    timer: TurnTimer,
+    state: ReplyState,
+    raw_chunk: str,
+    reply_parts: list[str],
+) -> int:
+    speakable = to_speakable(raw_chunk)
+    if not speakable:
+        return 0
+    if not reply_parts:
+        timer.mark_llm_first_chunk()
+    reply_parts.append(speakable)
+    await websocket.send_json({"type": "reply_chunk", "text": speakable, "state": state})
+    return 1
+
+
 async def _run_llm_turn(
     websocket: WebSocket,
     session_id: str,
@@ -161,12 +179,8 @@ async def _run_llm_turn(
             if parsed_text:
                 state = parser.state or _PLACEHOLDER_SUGGESTED_STATE
                 for chunk in chunker.feed(parsed_text):
-                    if chunk_count == 0:
-                        timer.mark_llm_first_chunk()
-                    reply_parts.append(chunk)
-                    chunk_count += 1
-                    await websocket.send_json(
-                        {"type": "reply_chunk", "text": chunk, "state": state}
+                    chunk_count += await _emit_reply_chunk(
+                        websocket, timer, state, chunk, reply_parts
                     )
             if chunker.reached_limit:
                 await stream.aclose()
@@ -177,20 +191,12 @@ async def _run_llm_turn(
             state = parser.state or _PLACEHOLDER_SUGGESTED_STATE
             if tail:
                 for chunk in chunker.feed(tail):
-                    if chunk_count == 0:
-                        timer.mark_llm_first_chunk()
-                    reply_parts.append(chunk)
-                    chunk_count += 1
-                    await websocket.send_json(
-                        {"type": "reply_chunk", "text": chunk, "state": state}
+                    chunk_count += await _emit_reply_chunk(
+                        websocket, timer, state, chunk, reply_parts
                     )
             for chunk in chunker.flush():
-                if chunk_count == 0:
-                    timer.mark_llm_first_chunk()
-                reply_parts.append(chunk)
-                chunk_count += 1
-                await websocket.send_json(
-                    {"type": "reply_chunk", "text": chunk, "state": state}
+                chunk_count += await _emit_reply_chunk(
+                    websocket, timer, state, chunk, reply_parts
                 )
     except Exception:
         logger.info("ws_llm_stream_interrupted session_id=%s model=%s", session_id, stream.model)
