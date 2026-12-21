@@ -59,6 +59,7 @@ def test_system_prompt_contains_human_spoken_rules() -> None:
         history=[],
         candidate_answer="For security.",
         opener="Hm.",
+        non_answer=True,
     )
     sys_text = messages[0].content
     user_text = messages[-1].content
@@ -70,6 +71,8 @@ def test_system_prompt_contains_human_spoken_rules() -> None:
     assert '"Exactly"' in sys_text
     assert "expected_signals" in sys_text
     assert '"That\'s fine."' in sys_text
+    assert '"No problem"' in sys_text
+    assert "is_non_answer is true" in sys_text
     assert "plain, complete sentences" in sys_text
     assert "exactly one question mark" in sys_text
     assert "12-25 words" in sys_text
@@ -79,14 +82,17 @@ def test_system_prompt_contains_human_spoken_rules() -> None:
     for leaked in ("Hm.", "Okay.", "Mm.", "Sorry,", "Hold on,", "Okay, but", "Alright.", "Got it."):
         assert leaked not in sys_text
 
-    # Per-turn opener instruction is passed in user message.
+    # Per-turn opener and is_non_answer instructions are passed in user message.
+    assert "is_non_answer: true" in user_text
     assert 'Start your reply immediately after "|" with exactly "Hm."' in user_text
 
     empty_msgs = build_messages(
         node=SAMPLE_WEBHOOK_NODE,
         suggested_state="CLARIFY",
         history=[],
-        candidate_answer="For security.",
+        candidate_answer="I parse JSON with express.json first before checking the signature.",
         opener="",
+        non_answer=False,
     )
+    assert "is_non_answer: false" in empty_msgs[-1].content
     assert "Do not add any opener phrase" in empty_msgs[-1].content

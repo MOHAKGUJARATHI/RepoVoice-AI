@@ -194,6 +194,71 @@ async def test_failover_on_first_token_timeout() -> None:
         await chain.aclose()
 
 
+async def test_empty_stream_triggers_failover_and_captures_meta() -> None:
+    """Empty stream (e.g. reasoning hit token cap) fails over to the next entry."""
+    calls: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = request.content.decode("utf-8")
+        if "groq-primary" in body:
+            calls.append("groq-primary")
+            return httpx.Response(
+                200,
+                headers={
+                    "x-ratelimit-limit-tokens": "8000",
+                    "x-ratelimit-remaining-tokens": "7000",
+                },
+                text=(
+                    'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'
+                    'data: {"choices":[],"usage":{"prompt_tokens":750,"completion_tokens":256,'
+                    '"total_tokens":1006,"completion_tokens_details":{"reasoning_tokens":256}}}\n\n'
+                    "data: [DONE]\n\n"
+                ),
+            )
+        calls.append("groq-secondary")
+        return httpx.Response(
+            200,
+            text=(
+                'data: {"choices":[{"delta":{"content":"CLARIFY|Recovered."},'
+                '"finish_reason":"stop"}]}\n\n'
+                "data: [DONE]\n\n"
+            ),
+        )
+
+    chain = LlmChain(_entries(), transport=httpx.MockTransport(_handler))
+    try:
+        stream = await chain.start_stream([ChatMessage(role="user", content="hi")])
+        assert stream.model == "groq-secondary"
+        assert "".join([t async for t in stream.chunks()]) == "CLARIFY|Recovered."
+        await stream.aclose()
+        assert calls == ["groq-primary", "groq-secondary"]
+    finally:
+        await chain.aclose()
+
+    def _all_empty(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text=(
+                'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'
+                'data: {"choices":[],"usage":{"prompt_tokens":750,"completion_tokens":256,'
+                '"completion_tokens_details":{"reasoning_tokens":256}}}\n\n'
+                "data: [DONE]\n\n"
+            ),
+        )
+
+    empty_chain = LlmChain(_entries()[:1], transport=httpx.MockTransport(_all_empty))
+    try:
+        with pytest.raises(LlmUnavailableError) as exc_info:
+            await empty_chain.start_stream([ChatMessage(role="user", content="hi")])
+        err = exc_info.value
+        assert err.reasons == ("groq:groq-primary=empty_stream",)
+        assert err.last_meta is not None
+        assert err.last_meta.finish_reason == "length"
+        assert err.last_meta.reasoning_tokens == 256
+    finally:
+        await empty_chain.aclose()
+
+
 async def test_no_switch_mid_stream_after_first_token() -> None:
     """Once the first token is yielded, mid-stream failure raises without failover."""
     calls: list[str] = []
