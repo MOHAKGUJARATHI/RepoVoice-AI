@@ -17,7 +17,9 @@ from app.ingest.resume_parser import (
 from app.log_filters import install_access_log_redaction
 from app.voice.llm_client import LlmChain, build_llm_chain_entries
 from app.voice.stt_stream import DeepgramSttConfig, DeepgramSttSession, SttSessionFactory
-from app.voice.tts_stream import DeepgramTtsConfig, DeepgramTtsSession, TtsSessionFactory
+from app.voice.tts_base import TtsSessionFactory
+from app.voice.tts_flux import DeepgramFluxTtsConfig, DeepgramFluxTtsSession
+from app.voice.tts_stream import DeepgramTtsConfig, DeepgramTtsSession
 from app.voice.ws_handler import LlmChainProtocol, handle_interview_ws
 
 
@@ -63,6 +65,8 @@ def verify_service_token(
 @asynccontextmanager
 async def _lifespan(target_app: FastAPI) -> AsyncGenerator[None]:
     install_access_log_redaction()
+    # Fail fast at startup if TTS_ENGINE / TTS_VOICE / TTS_FALLBACK_VOICE / TTS_SPEED are invalid.
+    get_settings()
     yield
     llm_chain: LlmChain | None = getattr(target_app.state, "llm_chain", None)
     if llm_chain is not None:
@@ -151,7 +155,7 @@ def get_llm_chain(
 def get_tts_factory(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> TtsSessionFactory | None:
-    """Return Deepgram TTS factory when DEEPGRAM_API_KEY and TTS_VOICE are configured."""
+    """Return active Deepgram TTS factory (Flux or Aura) when key and voice are configured."""
     if settings.tts_provider.strip().lower() != "deepgram":
         return None
     api_key = (
@@ -162,13 +166,48 @@ def get_tts_factory(
     voice = settings.tts_voice.strip() if settings.tts_voice is not None else ""
     if not api_key or not voice:
         return None
-    config = DeepgramTtsConfig(
+    if settings.tts_engine == "flux":
+        flux_config = DeepgramFluxTtsConfig(
+            api_key=api_key,
+            voice=voice,
+            sample_rate=settings.tts_sample_rate,
+            speed=settings.tts_speed,
+        )
+        return lambda: DeepgramFluxTtsSession(flux_config)
+    aura_config = DeepgramTtsConfig(
         api_key=api_key,
         voice=voice,
         sample_rate=settings.tts_sample_rate,
         speed=settings.tts_speed,
     )
-    return lambda: DeepgramTtsSession(config)
+    return lambda: DeepgramTtsSession(aura_config)
+
+
+def get_tts_fallback_factory(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> TtsSessionFactory | None:
+    """Return Aura fallback factory when Flux is active and TTS_FALLBACK_VOICE is set."""
+    if settings.tts_provider.strip().lower() != "deepgram":
+        return None
+    if settings.tts_engine != "flux":
+        return None
+    api_key = (
+        settings.deepgram_api_key.get_secret_value().strip()
+        if settings.deepgram_api_key is not None
+        else ""
+    )
+    fallback_voice = (
+        settings.tts_fallback_voice.strip() if settings.tts_fallback_voice is not None else ""
+    )
+    if not api_key or not fallback_voice:
+        return None
+    fb_config = DeepgramTtsConfig(
+        api_key=api_key,
+        voice=fallback_voice,
+        sample_rate=settings.tts_sample_rate,
+        speed=settings.tts_speed,
+    )
+    return lambda: DeepgramTtsSession(fb_config)
 
 
 @app.websocket("/ws/interview/{session_id}")
@@ -179,6 +218,9 @@ async def interview_ws_endpoint(
     stt_factory: Annotated[SttSessionFactory | None, Depends(get_stt_factory)],
     llm_chain: Annotated[LlmChainProtocol | None, Depends(get_llm_chain)],
     tts_factory: Annotated[TtsSessionFactory | None, Depends(get_tts_factory)],
+    tts_fallback_factory: Annotated[
+        TtsSessionFactory | None, Depends(get_tts_fallback_factory)
+    ],
 ) -> None:
     """Handle live voice WebSocket session for a given interview session_id."""
     await handle_interview_ws(
@@ -188,4 +230,5 @@ async def interview_ws_endpoint(
         stt_factory=stt_factory,
         llm_chain=llm_chain,
         tts_factory=tts_factory,
+        tts_fallback_factory=tts_fallback_factory,
     )

@@ -1,14 +1,16 @@
 from decimal import Decimal
 from functools import lru_cache
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import SecretStr, field_validator
+from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ALLOWED_TTS_SAMPLE_RATES: frozenset[int] = frozenset({8000, 16000, 24000, 32000, 48000})
 AURA2_MIN_SPEED = Decimal("0.7")
 AURA2_MAX_SPEED = Decimal("1.5")
-AURA2_SPEED_STEP = Decimal("0.05")
+FLUX_MIN_SPEED = Decimal("0.5")
+FLUX_MAX_SPEED = Decimal("1.5")
+TTS_SPEED_STEP = Decimal("0.05")
 
 
 class Settings(BaseSettings):
@@ -26,7 +28,9 @@ class Settings(BaseSettings):
     cartesia_api_key: SecretStr | None = None
 
     tts_provider: str = "deepgram"
+    tts_engine: Literal["aura", "flux"] = "aura"
     tts_voice: str | None = None
+    tts_fallback_voice: str | None = None
     tts_speed: float | None = None
     tts_sample_rate: int = 16000
 
@@ -61,21 +65,12 @@ class Settings(BaseSettings):
             return None
         return value
 
-    @field_validator("tts_speed")
+    @field_validator("tts_voice", "tts_fallback_voice", mode="before")
     @classmethod
-    def _validate_tts_speed(cls, value: float | None) -> float | None:
-        """Validate Aura-2 speed range (0.7-1.5) and 0.05 increment.
-
-        Official docs: https://developers.deepgram.com/docs/tts-voice-controls
-        """
-        if value is None:
+    def _empty_voice_is_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
             return None
-        dec = Decimal(str(value))
-        if dec < AURA2_MIN_SPEED or dec > AURA2_MAX_SPEED:
-            raise ValueError("TTS_SPEED must be between 0.7 and 1.5 for Aura-2")
-        if (dec - AURA2_MIN_SPEED) % AURA2_SPEED_STEP != 0:
-            raise ValueError("TTS_SPEED must be in increments of 0.05 for Aura-2")
-        return float(dec)
+        return value
 
     @field_validator("tts_sample_rate")
     @classmethod
@@ -88,6 +83,47 @@ class Settings(BaseSettings):
             allowed = ", ".join(str(rate) for rate in sorted(ALLOWED_TTS_SAMPLE_RATES))
             raise ValueError(f"TTS_SAMPLE_RATE must be one of: {allowed}")
         return value
+
+    @model_validator(mode="after")
+    def _validate_tts_engine_and_voice(self) -> Self:
+        """Ensure TTS_VOICE matches TTS_ENGINE, fallback is Aura, and speed fits engine docs.
+
+        Official docs:
+        - Aura-2 speed (0.7-1.5, step 0.05): https://developers.deepgram.com/docs/tts-voice-controls
+        - Flux speed (0.5-1.5, step 0.05): https://developers.deepgram.com/docs/tts-voice-controls
+        """
+        if self.tts_voice is not None:
+            voice = self.tts_voice.strip()
+            expected_prefix = "flux-" if self.tts_engine == "flux" else "aura-"
+            if not voice.startswith(expected_prefix):
+                raise ValueError(
+                    f"TTS_VOICE '{voice}' does not match TTS_ENGINE='{self.tts_engine}' "
+                    f"(expected prefix '{expected_prefix}')"
+                )
+            self.tts_voice = voice
+
+        if self.tts_fallback_voice is not None:
+            fb = self.tts_fallback_voice.strip()
+            if not fb.startswith("aura-"):
+                raise ValueError(
+                    f"TTS_FALLBACK_VOICE '{fb}' must be an Aura model string "
+                    "(expected prefix 'aura-')"
+                )
+            self.tts_fallback_voice = fb
+
+        if self.tts_speed is not None:
+            dec = Decimal(str(self.tts_speed))
+            if self.tts_engine == "flux":
+                min_s, max_s, label = FLUX_MIN_SPEED, FLUX_MAX_SPEED, "Flux"
+            else:
+                min_s, max_s, label = AURA2_MIN_SPEED, AURA2_MAX_SPEED, "Aura-2"
+            if dec < min_s or dec > max_s:
+                raise ValueError(f"TTS_SPEED must be between {min_s} and {max_s} for {label}")
+            if (dec - min_s) % TTS_SPEED_STEP != 0:
+                raise ValueError(f"TTS_SPEED must be in increments of 0.05 for {label}")
+            self.tts_speed = float(dec)
+
+        return self
 
 
 @lru_cache

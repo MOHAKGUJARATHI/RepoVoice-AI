@@ -26,11 +26,12 @@ from app.voice.stt_stream import (
     SttSessionProtocol,
     UtteranceComplete,
 )
-from app.voice.tts_stream import (
+from app.voice.tts_base import (
     TTS_CHANNELS,
     TTS_ENCODING,
+    TTS_FIRST_AUDIO_TIMEOUT_SECONDS,
+    TtsSession,
     TtsSessionFactory,
-    TtsSessionProtocol,
 )
 from app.voice.turn_timer import TurnTimer
 from app.voice.ws_auth import UsedTokenStore, default_used_tokens, verify_ws_token
@@ -209,10 +210,53 @@ async def _cancel_active_turn(active_turn: _ActiveTurn) -> None:
             await llm_stream.aclose()
 
 
+@dataclass
+class _TtsRuntime:
+    """Mutable TTS session state allowing Flux -> Aura fallback between chunks."""
+
+    session: TtsSession | None = None
+    fallback_factory: TtsSessionFactory | None = None
+    fallback_used: bool = False
+    first_audio_timeout_s: float = TTS_FIRST_AUDIO_TIMEOUT_SECONDS
+
+
+async def _switch_to_fallback_tts(
+    websocket: WebSocket,
+    send_lock: asyncio.Lock,
+    session_id: str,
+    tts_state: _TtsRuntime,
+    reason: str,
+) -> TtsSession | None:
+    """Switch session TTS to the Aura fallback engine once; return new session or None."""
+    if tts_state.fallback_used or tts_state.fallback_factory is None:
+        return None
+    tts_state.fallback_used = True
+    old_session = tts_state.session
+    tts_state.session = None
+    if old_session is not None:
+        with suppress(Exception):
+            await old_session.close()
+    logger.info("ws_tts_fallback_attempt session_id=%s reason=%s", session_id, reason)
+    try:
+        fb_session = tts_state.fallback_factory()
+        await fb_session.connect()
+    except Exception:
+        logger.info("ws_tts_fallback_failed session_id=%s", session_id)
+        return None
+    tts_state.session = fb_session
+    await _send_json_locked(
+        websocket,
+        send_lock,
+        {"type": "warning", "code": "tts_fallback"},
+    )
+    logger.info("ws_tts_fallback_active session_id=%s reason=%s", session_id, reason)
+    return fb_session
+
+
 async def _tts_consumer(
     websocket: WebSocket,
     session_id: str,
-    tts_session: TtsSessionProtocol,
+    tts_state: _TtsRuntime,
     tts_queue: asyncio.Queue[_TtsItem | None],
     timer: TurnTimer,
     active_turn: _ActiveTurn,
@@ -231,92 +275,147 @@ async def _tts_consumer(
         if item is None:
             break
         chunk, kind = item
-        if tts_failed or barge_in_event.is_set():
+        if tts_failed or barge_in_event.is_set() or tts_state.session is None:
             continue
 
         if not sent_first_chunk:
             sent_first_chunk = True
             timer.mark_tts_first_chunk_sent()
 
-        try:
-            async for pcm_frame in tts_session.speak(chunk):
-                if barge_in_event.is_set():
-                    break
-                if not pcm_frame:
-                    continue
+        for attempt in range(2):
+            session = tts_state.session
+            if barge_in_event.is_set():
+                break
+            chunk_yielded_audio = False
+            stream_iter = session.speak(chunk).__aiter__()
+            try:
+                while True:
+                    if not chunk_yielded_audio:
+                        try:
+                            pcm_frame = await asyncio.wait_for(
+                                stream_iter.__anext__(),
+                                timeout=tts_state.first_audio_timeout_s,
+                            )
+                        except StopAsyncIteration:
+                            break
+                    else:
+                        try:
+                            pcm_frame = await stream_iter.__anext__()
+                        except StopAsyncIteration:
+                            break
 
-                is_first_turn_frame = not active_turn.audio_started
-                is_first_question_frame = kind == "question" and not question_audio_emitted
+                    if barge_in_event.is_set():
+                        break
+                    if not pcm_frame:
+                        continue
 
-                if is_first_turn_frame:
-                    active_turn.audio_started = True
-                    timer.mark_tts_first_byte()
-                    if is_first_question_frame:
+                    chunk_yielded_audio = True
+                    is_first_turn_frame = not active_turn.audio_started
+                    is_first_question_frame = kind == "question" and not question_audio_emitted
+
+                    if is_first_turn_frame:
+                        active_turn.audio_started = True
+                        timer.mark_tts_first_byte()
+                        if is_first_question_frame:
+                            question_audio_emitted = True
+                            timer.mark_question_audio_started()
+                        await _send_json_locked(
+                            websocket,
+                            send_lock,
+                            {
+                                "type": "audio_start",
+                                "encoding": TTS_ENCODING,
+                                "sample_rate": session.sample_rate,
+                                "channels": TTS_CHANNELS,
+                            },
+                        )
+                        await _send_json_locked(
+                            websocket,
+                            send_lock,
+                            {"type": "status", "state": "speaking"},
+                        )
+                        timer.mark_first_audio_sent()
+                        await _send_bytes_locked(websocket, send_lock, pcm_frame)
+                        audio_frames_sent += 1
+                        audio_bytes_sent += len(pcm_frame)
+                        await _send_json_locked(
+                            websocket,
+                            send_lock,
+                            cast(dict[str, object], timer.to_latency_payload()),
+                        )
+                        if is_first_question_frame:
+                            await _send_json_locked(
+                                websocket,
+                                send_lock,
+                                cast(dict[str, object], timer.to_question_latency_payload()),
+                            )
+                    elif is_first_question_frame:
                         question_audio_emitted = True
                         timer.mark_question_audio_started()
-                    await _send_json_locked(
-                        websocket,
-                        send_lock,
-                        {
-                            "type": "audio_start",
-                            "encoding": TTS_ENCODING,
-                            "sample_rate": tts_session.sample_rate,
-                            "channels": TTS_CHANNELS,
-                        },
-                    )
-                    await _send_json_locked(
-                        websocket,
-                        send_lock,
-                        {"type": "status", "state": "speaking"},
-                    )
-                    timer.mark_first_audio_sent()
-                    await _send_bytes_locked(websocket, send_lock, pcm_frame)
-                    audio_frames_sent += 1
-                    audio_bytes_sent += len(pcm_frame)
-                    await _send_json_locked(
-                        websocket,
-                        send_lock,
-                        cast(dict[str, object], timer.to_latency_payload()),
-                    )
-                    if is_first_question_frame:
+                        await _send_bytes_locked(websocket, send_lock, pcm_frame)
+                        audio_frames_sent += 1
+                        audio_bytes_sent += len(pcm_frame)
                         await _send_json_locked(
                             websocket,
                             send_lock,
                             cast(dict[str, object], timer.to_question_latency_payload()),
                         )
-                elif is_first_question_frame:
-                    question_audio_emitted = True
-                    timer.mark_question_audio_started()
-                    await _send_bytes_locked(websocket, send_lock, pcm_frame)
-                    audio_frames_sent += 1
-                    audio_bytes_sent += len(pcm_frame)
+                    else:
+                        await _send_bytes_locked(websocket, send_lock, pcm_frame)
+                        audio_frames_sent += 1
+                        audio_bytes_sent += len(pcm_frame)
+                break
+            except asyncio.CancelledError:
+                raise
+            except TimeoutError:
+                reason = "first_audio_timeout"
+                if attempt == 0 and not chunk_yielded_audio:
+                    fb = await _switch_to_fallback_tts(
+                        websocket, send_lock, session_id, tts_state, reason
+                    )
+                    if fb is not None:
+                        continue
+                tts_failed = True
+                logger.info("ws_tts_unavailable session_id=%s reason=%s", session_id, reason)
+                with suppress(Exception):
                     await _send_json_locked(
                         websocket,
                         send_lock,
-                        cast(dict[str, object], timer.to_question_latency_payload()),
+                        {"type": "error", "code": "tts_unavailable"},
                     )
-                else:
-                    await _send_bytes_locked(websocket, send_lock, pcm_frame)
-                    audio_frames_sent += 1
-                    audio_bytes_sent += len(pcm_frame)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            tts_failed = True
-            logger.info("ws_tts_unavailable session_id=%s", session_id)
-            with suppress(Exception):
-                await _send_json_locked(
-                    websocket,
-                    send_lock,
-                    {"type": "error", "code": "tts_unavailable"},
-                )
+                break
+            except Exception:
+                reason = "stream_error"
+                if not chunk_yielded_audio and attempt == 0:
+                    fb = await _switch_to_fallback_tts(
+                        websocket, send_lock, session_id, tts_state, reason
+                    )
+                    if fb is not None:
+                        continue
+                if chunk_yielded_audio:
+                    # Never switch mid-chunk; swap to Aura for subsequent chunks only.
+                    fb = await _switch_to_fallback_tts(
+                        websocket, send_lock, session_id, tts_state, "mid_chunk_error"
+                    )
+                    if fb is not None:
+                        break
+                tts_failed = True
+                logger.info("ws_tts_unavailable session_id=%s reason=%s", session_id, reason)
+                with suppress(Exception):
+                    await _send_json_locked(
+                        websocket,
+                        send_lock,
+                        {"type": "error", "code": "tts_unavailable"},
+                    )
+                break
 
     logger.info(
-        "ws_tts_turn_done session_id=%s frames=%d bytes=%d failed=%s",
+        "ws_tts_turn_done session_id=%s frames=%d bytes=%d failed=%s fallback=%s",
         session_id,
         audio_frames_sent,
         audio_bytes_sent,
         tts_failed,
+        tts_state.fallback_used,
     )
     return active_turn.audio_started, tts_failed
 
@@ -327,7 +426,7 @@ async def _run_llm_turn(
     candidate_text: str,
     timer: TurnTimer,
     llm_chain: LlmChainProtocol,
-    tts_session: TtsSessionProtocol | None,
+    tts_state: _TtsRuntime,
     active_turn: _ActiveTurn,
     history: list[ChatMessage],
     opener_history: list[str],
@@ -344,19 +443,19 @@ async def _run_llm_turn(
     buffering_tts = False
     buffered_tts_parts: list[str] = []
 
-    if tts_session is not None:
+    if tts_state.session is not None:
         chosen_opener = choose_opener(_PLACEHOLDER_SUGGESTED_STATE, opener_history)
         opener_history.append(chosen_opener)
         if len(opener_history) > MAX_HISTORY_TURNS:
             del opener_history[: len(opener_history) - MAX_HISTORY_TURNS]
 
         tts_queue = asyncio.Queue()
-        buffering_tts = not tts_session.flush_budget.can_flush()
+        buffering_tts = not tts_state.session.flush_budget.can_flush()
         tts_task = asyncio.create_task(
             _tts_consumer(
                 websocket=websocket,
                 session_id=session_id,
-                tts_session=tts_session,
+                tts_state=tts_state,
                 tts_queue=tts_queue,
                 timer=timer,
                 active_turn=active_turn,
@@ -428,9 +527,9 @@ async def _run_llm_turn(
         if speakable is None:
             return
         chunk_count += 1
-        if tts_queue is None or tts_session is None:
+        if tts_queue is None or tts_state.session is None:
             return
-        if not buffering_tts and not tts_session.flush_budget.can_flush():
+        if not buffering_tts and not tts_state.session.flush_budget.can_flush():
             buffering_tts = True
             logger.info("ws_tts_flush_budget_buffering session_id=%s", session_id)
         if buffering_tts:
@@ -542,7 +641,7 @@ async def _read_stt_events(
     closing_event: asyncio.Event,
     stt_failed_event: asyncio.Event,
     llm_chain: LlmChainProtocol | None,
-    tts_session: TtsSessionProtocol | None,
+    tts_state: _TtsRuntime,
     active_turn: _ActiveTurn,
     history: list[ChatMessage],
     opener_history: list[str],
@@ -609,7 +708,7 @@ async def _read_stt_events(
                             candidate_text=event.text,
                             timer=timer,
                             llm_chain=llm_chain,
-                            tts_session=tts_session,
+                            tts_state=tts_state,
                             active_turn=active_turn,
                             history=history,
                             opener_history=opener_history,
@@ -688,6 +787,8 @@ async def handle_interview_ws(
     used_tokens: UsedTokenStore = default_used_tokens,
     llm_chain: LlmChainProtocol | None = None,
     tts_factory: TtsSessionFactory | None = None,
+    tts_fallback_factory: TtsSessionFactory | None = None,
+    tts_first_audio_timeout_s: float = TTS_FIRST_AUDIO_TIMEOUT_SECONDS,
 ) -> None:
     """Authenticate and serve one interview voice WebSocket session."""
     secret = (
@@ -730,7 +831,10 @@ async def handle_interview_ws(
 
     session_start = time.monotonic()
     stt_session: SttSessionProtocol | None = None
-    tts_session: TtsSessionProtocol | None = None
+    tts_state = _TtsRuntime(
+        fallback_factory=tts_fallback_factory,
+        first_audio_timeout_s=tts_first_audio_timeout_s,
+    )
     reader_task: asyncio.Task[None] | None = None
     closing_event = asyncio.Event()
     stt_failed_event = asyncio.Event()
@@ -848,19 +952,26 @@ async def handle_interview_ws(
                     audio_frames.clear()
                     buffered_bytes = 0
                     logger.info("ws_start session_id=%s", session_id)
-                    if tts_factory is not None and tts_session is None:
+                    if tts_factory is not None and tts_state.session is None:
                         try:
                             candidate_tts = tts_factory()
                             await candidate_tts.connect()
-                            tts_session = candidate_tts
+                            tts_state.session = candidate_tts
                         except Exception:
                             logger.info("ws_tts_connect_error session_id=%s", session_id)
-                            tts_session = None
-                            await _send_json_locked(
+                            fb = await _switch_to_fallback_tts(
                                 websocket,
                                 active_turn.send_lock,
-                                {"type": "error", "code": "tts_unavailable"},
+                                session_id,
+                                tts_state,
+                                "connect_error",
                             )
+                            if fb is None:
+                                await _send_json_locked(
+                                    websocket,
+                                    active_turn.send_lock,
+                                    {"type": "error", "code": "tts_unavailable"},
+                                )
                     if stt_factory is not None and stt_session is None:
                         try:
                             candidate = stt_factory()
@@ -879,7 +990,7 @@ async def handle_interview_ws(
                                 closing_event=closing_event,
                                 stt_failed_event=stt_failed_event,
                                 llm_chain=llm_chain,
-                                tts_session=tts_session,
+                                tts_state=tts_state,
                                 active_turn=active_turn,
                                 history=history,
                                 opener_history=opener_history,
@@ -939,9 +1050,9 @@ async def handle_interview_ws(
                 elif client_msg.type == "barge_in":
                     logger.info("ws_barge_in session_id=%s", session_id)
                     await _cancel_active_turn(active_turn)
-                    if tts_session is not None:
+                    if tts_state.session is not None:
                         with suppress(Exception):
-                            await tts_session.clear()
+                            await tts_state.session.clear()
                     await _send_json_locked(
                         websocket,
                         active_turn.send_lock,
@@ -970,7 +1081,7 @@ async def handle_interview_ws(
         if stt_session is not None:
             with suppress(Exception):
                 await stt_session.__aexit__(None, None, None)
-        if tts_session is not None:
+        if tts_state.session is not None:
             with suppress(Exception):
-                await tts_session.close()
+                await tts_state.session.close()
         await registry.release(session_id)
