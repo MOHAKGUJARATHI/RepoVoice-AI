@@ -162,7 +162,12 @@ def get_tts_factory(
     voice = settings.tts_voice.strip() if settings.tts_voice is not None else ""
     if not api_key or not voice:
         return None
-    config = DeepgramTtsConfig(api_key=api_key, voice=voice)
+    config = DeepgramTtsConfig(
+        api_key=api_key,
+        voice=voice,
+        sample_rate=settings.tts_sample_rate,
+        speed=settings.tts_speed,
+    )
     return lambda: DeepgramTtsSession(config)
 
 
