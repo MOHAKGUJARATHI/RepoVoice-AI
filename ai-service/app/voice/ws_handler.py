@@ -5,7 +5,7 @@ import re
 import time
 from collections.abc import AsyncIterator
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, Protocol, cast
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -19,12 +19,19 @@ from app.voice.openers import choose_opener, extract_opener
 from app.voice.prompts import MAX_HISTORY_TURNS, build_messages
 from app.voice.reply_parser import ClauseChunker, ReplyParser, ReplyState
 from app.voice.sample_node import SAMPLE_WEBHOOK_NODE
-from app.voice.speakable import to_speakable
+from app.voice.speakable import to_caption_text, to_speakable
 from app.voice.stt_stream import (
     InterimTranscript,
     SttSessionFactory,
     SttSessionProtocol,
     UtteranceComplete,
+)
+from app.voice.tts_stream import (
+    TTS_CHANNELS,
+    TTS_ENCODING,
+    TTS_SAMPLE_RATE,
+    TtsSessionFactory,
+    TtsSessionProtocol,
 )
 from app.voice.turn_timer import TurnTimer
 from app.voice.ws_auth import UsedTokenStore, default_used_tokens, verify_ws_token
@@ -70,7 +77,7 @@ class WsLimits:
 class ClientMessage(BaseModel):
     """Supported client JSON control frame."""
 
-    type: Literal["start", "end_of_speech", "end"]
+    type: Literal["start", "end_of_speech", "end", "barge_in"]
 
 
 class SessionRegistry:
@@ -120,6 +127,40 @@ class _TurnMarks:
         self.last_audio_ts = None
 
 
+@dataclass
+class _ActiveTurn:
+    """Tracks the currently running LLM+TTS turn so barge_in can cancel it cleanly."""
+
+    task: asyncio.Task[None] | None = None
+    llm_stream: LlmStreamProtocol | None = None
+    barge_in_event: asyncio.Event = field(default_factory=asyncio.Event)
+    audio_started: bool = False
+    send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def reset_for_new_turn(self) -> None:
+        self.llm_stream = None
+        self.barge_in_event = asyncio.Event()
+        self.audio_started = False
+
+
+async def _send_json_locked(
+    websocket: WebSocket,
+    send_lock: asyncio.Lock,
+    payload: dict[str, object],
+) -> None:
+    async with send_lock:
+        await websocket.send_json(payload)
+
+
+async def _send_bytes_locked(
+    websocket: WebSocket,
+    send_lock: asyncio.Lock,
+    data: bytes,
+) -> None:
+    async with send_lock:
+        await websocket.send_bytes(data)
+
+
 async def _fail_stt_and_close(websocket: WebSocket, session_id: str) -> None:
     logger.info("ws_stt_unavailable session_id=%s", session_id)
     with suppress(Exception):
@@ -130,19 +171,125 @@ async def _fail_stt_and_close(websocket: WebSocket, session_id: str) -> None:
 
 async def _emit_reply_chunk(
     websocket: WebSocket,
+    send_lock: asyncio.Lock,
     timer: TurnTimer,
     state: ReplyState,
     raw_chunk: str,
     reply_parts: list[str],
-) -> int:
-    speakable = to_speakable(raw_chunk)
-    if not speakable:
-        return 0
+) -> str | None:
+    caption = to_caption_text(raw_chunk)
+    if not caption:
+        return None
     if not reply_parts:
         timer.mark_llm_first_chunk()
-    reply_parts.append(speakable)
-    await websocket.send_json({"type": "reply_chunk", "text": speakable, "state": state})
-    return 1
+    reply_parts.append(caption)
+    await _send_json_locked(
+        websocket,
+        send_lock,
+        {"type": "reply_chunk", "text": caption, "state": state},
+    )
+    return to_speakable(raw_chunk) or None
+
+
+async def _cancel_active_turn(active_turn: _ActiveTurn) -> None:
+    active_turn.barge_in_event.set()
+    task = active_turn.task
+    active_turn.task = None
+    if task is not None and not task.done():
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+    llm_stream = active_turn.llm_stream
+    active_turn.llm_stream = None
+    if llm_stream is not None:
+        with suppress(Exception):
+            await llm_stream.aclose()
+
+
+async def _tts_consumer(
+    websocket: WebSocket,
+    session_id: str,
+    tts_session: TtsSessionProtocol,
+    tts_queue: asyncio.Queue[str | None],
+    timer: TurnTimer,
+    active_turn: _ActiveTurn,
+) -> tuple[bool, bool]:
+    """Drain speakable chunks from tts_queue and stream Deepgram PCM frames to client."""
+    barge_in_event = active_turn.barge_in_event
+    send_lock = active_turn.send_lock
+    tts_failed = False
+    sent_first_chunk = False
+    audio_frames_sent = 0
+    audio_bytes_sent = 0
+
+    while True:
+        chunk = await tts_queue.get()
+        if chunk is None:
+            break
+        if tts_failed or barge_in_event.is_set():
+            continue
+
+        if not sent_first_chunk:
+            sent_first_chunk = True
+            timer.mark_tts_first_chunk_sent()
+
+        try:
+            async for pcm_frame in tts_session.speak(chunk):
+                if barge_in_event.is_set():
+                    break
+                if not pcm_frame:
+                    continue
+                if not active_turn.audio_started:
+                    active_turn.audio_started = True
+                    timer.mark_tts_first_byte()
+                    await _send_json_locked(
+                        websocket,
+                        send_lock,
+                        {
+                            "type": "audio_start",
+                            "encoding": TTS_ENCODING,
+                            "sample_rate": TTS_SAMPLE_RATE,
+                            "channels": TTS_CHANNELS,
+                        },
+                    )
+                    await _send_json_locked(
+                        websocket,
+                        send_lock,
+                        {"type": "status", "state": "speaking"},
+                    )
+                    timer.mark_first_audio_sent()
+                    await _send_bytes_locked(websocket, send_lock, pcm_frame)
+                    audio_frames_sent += 1
+                    audio_bytes_sent += len(pcm_frame)
+                    await _send_json_locked(
+                        websocket,
+                        send_lock,
+                        cast(dict[str, object], timer.to_latency_payload()),
+                    )
+                else:
+                    await _send_bytes_locked(websocket, send_lock, pcm_frame)
+                    audio_frames_sent += 1
+                    audio_bytes_sent += len(pcm_frame)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            tts_failed = True
+            logger.info("ws_tts_unavailable session_id=%s", session_id)
+            with suppress(Exception):
+                await _send_json_locked(
+                    websocket,
+                    send_lock,
+                    {"type": "error", "code": "tts_unavailable"},
+                )
+
+    logger.info(
+        "ws_tts_turn_done session_id=%s frames=%d bytes=%d failed=%s",
+        session_id,
+        audio_frames_sent,
+        audio_bytes_sent,
+        tts_failed,
+    )
+    return active_turn.audio_started, tts_failed
 
 
 async def _run_llm_turn(
@@ -151,11 +298,15 @@ async def _run_llm_turn(
     candidate_text: str,
     timer: TurnTimer,
     llm_chain: LlmChainProtocol,
+    tts_session: TtsSessionProtocol | None,
+    active_turn: _ActiveTurn,
     history: list[ChatMessage],
     opener_history: list[str],
     max_reply_words: int,
 ) -> None:
-    """Stream one LLM reply turn and append the exchange to bounded session history."""
+    """Stream one LLM reply turn (and optional streaming TTS) and update bounded history."""
+    send_lock = active_turn.send_lock
+    barge_in_event = active_turn.barge_in_event
     chosen_opener = choose_opener(_PLACEHOLDER_SUGGESTED_STATE, opener_history)
     messages = build_messages(
         node=SAMPLE_WEBHOOK_NODE,
@@ -167,61 +318,150 @@ async def _run_llm_turn(
     )
     try:
         stream = await llm_chain.start_stream(messages)
+    except asyncio.CancelledError:
+        raise
     except (LlmUnavailableError, Exception):
         logger.info("ws_llm_unavailable session_id=%s", session_id)
-        await websocket.send_json({"type": "error", "code": "llm_unavailable"})
-        await websocket.send_json({"type": "status", "state": "listening"})
+        await _send_json_locked(
+            websocket,
+            send_lock,
+            {"type": "error", "code": "llm_unavailable"},
+        )
+        await _send_json_locked(
+            websocket,
+            send_lock,
+            {"type": "status", "state": "listening"},
+        )
         return
 
+    active_turn.llm_stream = stream
     timer.mark_llm_first_token()
     parser = ReplyParser(suggested_state=_PLACEHOLDER_SUGGESTED_STATE)
     chunker = ClauseChunker(max_words=max_reply_words)
     reply_parts: list[str] = []
     chunk_count = 0
 
+    tts_queue: asyncio.Queue[str | None] | None = None
+    tts_task: asyncio.Task[tuple[bool, bool]] | None = None
+    buffering_tts = False
+    buffered_tts_parts: list[str] = []
+
+    if tts_session is not None:
+        tts_queue = asyncio.Queue()
+        buffering_tts = not tts_session.flush_budget.can_flush()
+        tts_task = asyncio.create_task(
+            _tts_consumer(
+                websocket=websocket,
+                session_id=session_id,
+                tts_session=tts_session,
+                tts_queue=tts_queue,
+                timer=timer,
+                active_turn=active_turn,
+            )
+        )
+
+    async def _dispatch_chunk(state: ReplyState, raw_chunk: str) -> None:
+        nonlocal chunk_count, buffering_tts
+        speakable = await _emit_reply_chunk(
+            websocket, send_lock, timer, state, raw_chunk, reply_parts
+        )
+        if speakable is None:
+            return
+        chunk_count += 1
+        if tts_queue is None or tts_session is None:
+            return
+        if not buffering_tts and not tts_session.flush_budget.can_flush():
+            buffering_tts = True
+            logger.info("ws_tts_flush_budget_buffering session_id=%s", session_id)
+        if buffering_tts:
+            buffered_tts_parts.append(speakable)
+        else:
+            tts_queue.put_nowait(speakable)
+
     try:
         async for delta in stream.chunks():
+            if barge_in_event.is_set():
+                break
             parsed_text = parser.feed(delta)
             if parsed_text:
                 state = parser.state or _PLACEHOLDER_SUGGESTED_STATE
                 for chunk in chunker.feed(parsed_text):
-                    chunk_count += await _emit_reply_chunk(
-                        websocket, timer, state, chunk, reply_parts
-                    )
+                    await _dispatch_chunk(state, chunk)
             if chunker.reached_limit:
                 await stream.aclose()
                 break
 
-        if not chunker.reached_limit:
+        if not barge_in_event.is_set() and not chunker.reached_limit:
             tail = parser.flush()
             state = parser.state or _PLACEHOLDER_SUGGESTED_STATE
             if tail:
                 for chunk in chunker.feed(tail):
-                    chunk_count += await _emit_reply_chunk(
-                        websocket, timer, state, chunk, reply_parts
-                    )
+                    await _dispatch_chunk(state, chunk)
             for chunk in chunker.flush():
-                chunk_count += await _emit_reply_chunk(
-                    websocket, timer, state, chunk, reply_parts
-                )
+                await _dispatch_chunk(state, chunk)
+
+        if tts_queue is not None and not barge_in_event.is_set():
+            if buffered_tts_parts:
+                tts_queue.put_nowait(" ".join(buffered_tts_parts))
+                buffered_tts_parts.clear()
+            tts_queue.put_nowait(None)
+
+        if tts_task is not None:
+            await tts_task
+    except asyncio.CancelledError:
+        if tts_task is not None and not tts_task.done():
+            tts_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await tts_task
+        raise
     except Exception:
         logger.info("ws_llm_stream_interrupted session_id=%s model=%s", session_id, stream.model)
+        if tts_task is not None and not tts_task.done():
+            if tts_queue is not None:
+                if buffered_tts_parts:
+                    tts_queue.put_nowait(" ".join(buffered_tts_parts))
+                    buffered_tts_parts.clear()
+                tts_queue.put_nowait(None)
+            with suppress(Exception):
+                await tts_task
     finally:
+        active_turn.llm_stream = None
         await stream.aclose()
+
+    if barge_in_event.is_set():
+        return
 
     final_state = parser.state or _PLACEHOLDER_SUGGESTED_STATE
     logger.info(
-        "ws_reply_done session_id=%s model=%s state=%s chunks=%d llm_ms=%s llm_first_chunk_ms=%s",
+        "ws_reply_done session_id=%s model=%s state=%s chunks=%d llm_ms=%s "
+        "llm_first_chunk_ms=%s tts_ms=%s total_ms=%s",
         session_id,
         stream.model,
         final_state,
         chunk_count,
         timer.llm_ms,
         timer.llm_first_chunk_ms,
+        timer.tts_ms,
+        timer.total_ms,
     )
-    await websocket.send_json({"type": "reply_done", "model": stream.model})
-    await websocket.send_json(timer.to_latency_payload())
-    await websocket.send_json({"type": "status", "state": "listening"})
+    await _send_json_locked(
+        websocket,
+        send_lock,
+        {"type": "reply_done", "model": stream.model},
+    )
+    if active_turn.audio_started:
+        await _send_json_locked(websocket, send_lock, {"type": "audio_end"})
+    else:
+        await _send_json_locked(
+            websocket,
+            send_lock,
+            cast(dict[str, object], timer.to_latency_payload()),
+        )
+    await _send_json_locked(
+        websocket,
+        send_lock,
+        {"type": "status", "state": "listening"},
+    )
 
     reply_text = " ".join(reply_parts).strip()
     if reply_text:
@@ -242,6 +482,8 @@ async def _read_stt_events(
     closing_event: asyncio.Event,
     stt_failed_event: asyncio.Event,
     llm_chain: LlmChainProtocol | None,
+    tts_session: TtsSessionProtocol | None,
+    active_turn: _ActiveTurn,
     history: list[ChatMessage],
     opener_history: list[str],
     max_reply_words: int,
@@ -253,8 +495,10 @@ async def _read_stt_events(
                 return
             if isinstance(event, InterimTranscript):
                 interim_count += 1
-                await websocket.send_json(
-                    {"type": "transcript", "text": event.text, "final": False}
+                await _send_json_locked(
+                    websocket,
+                    active_turn.send_lock,
+                    {"type": "transcript", "text": event.text, "final": False},
                 )
             elif isinstance(event, UtteranceComplete):
                 timer = TurnTimer()
@@ -273,22 +517,45 @@ async def _read_stt_events(
                     timer.stt_ms,
                 )
                 interim_count = 0
-                await websocket.send_json({"type": "utterance", "text": event.text})
-                await websocket.send_json({"type": "status", "state": "thinking"})
+                await _send_json_locked(
+                    websocket,
+                    active_turn.send_lock,
+                    {"type": "utterance", "text": event.text},
+                )
+                await _send_json_locked(
+                    websocket,
+                    active_turn.send_lock,
+                    {"type": "status", "state": "thinking"},
+                )
                 if llm_chain is None:
-                    await websocket.send_json(timer.to_latency_payload())
-                    await websocket.send_json({"type": "status", "state": "listening"})
-                else:
-                    await _run_llm_turn(
-                        websocket=websocket,
-                        session_id=session_id,
-                        candidate_text=event.text,
-                        timer=timer,
-                        llm_chain=llm_chain,
-                        history=history,
-                        opener_history=opener_history,
-                        max_reply_words=max_reply_words,
+                    await _send_json_locked(
+                        websocket,
+                        active_turn.send_lock,
+                        cast(dict[str, object], timer.to_latency_payload()),
                     )
+                    await _send_json_locked(
+                        websocket,
+                        active_turn.send_lock,
+                        {"type": "status", "state": "listening"},
+                    )
+                else:
+                    await _cancel_active_turn(active_turn)
+                    active_turn.reset_for_new_turn()
+                    turn_task = asyncio.create_task(
+                        _run_llm_turn(
+                            websocket=websocket,
+                            session_id=session_id,
+                            candidate_text=event.text,
+                            timer=timer,
+                            llm_chain=llm_chain,
+                            tts_session=tts_session,
+                            active_turn=active_turn,
+                            history=history,
+                            opener_history=opener_history,
+                            max_reply_words=max_reply_words,
+                        )
+                    )
+                    active_turn.task = turn_task
             else:
                 logger.info("ws_stt_error session_id=%s code=%s", session_id, event.code)
                 await _fail_stt_and_close(websocket, session_id)
@@ -358,6 +625,7 @@ async def handle_interview_ws(
     stt_factory: SttSessionFactory | None = None,
     used_tokens: UsedTokenStore = default_used_tokens,
     llm_chain: LlmChainProtocol | None = None,
+    tts_factory: TtsSessionFactory | None = None,
 ) -> None:
     """Authenticate and serve one interview voice WebSocket session."""
     secret = (
@@ -400,20 +668,23 @@ async def handle_interview_ws(
 
     session_start = time.monotonic()
     stt_session: SttSessionProtocol | None = None
+    tts_session: TtsSessionProtocol | None = None
     reader_task: asyncio.Task[None] | None = None
     closing_event = asyncio.Event()
     stt_failed_event = asyncio.Event()
     marks = _TurnMarks()
+    active_turn = _ActiveTurn()
     history: list[ChatMessage] = []
     opener_history: list[str] = []
 
     try:
         await websocket.accept()
         logger.info(
-            "ws_connected session_id=%s stt=%s llm=%s",
+            "ws_connected session_id=%s stt=%s llm=%s tts=%s",
             session_id,
             stt_factory is not None,
             llm_chain is not None,
+            tts_factory is not None,
         )
 
         audio_frames: list[bytes] = []
@@ -515,6 +786,19 @@ async def handle_interview_ws(
                     audio_frames.clear()
                     buffered_bytes = 0
                     logger.info("ws_start session_id=%s", session_id)
+                    if tts_factory is not None and tts_session is None:
+                        try:
+                            candidate_tts = tts_factory()
+                            await candidate_tts.connect()
+                            tts_session = candidate_tts
+                        except Exception:
+                            logger.info("ws_tts_connect_error session_id=%s", session_id)
+                            tts_session = None
+                            await _send_json_locked(
+                                websocket,
+                                active_turn.send_lock,
+                                {"type": "error", "code": "tts_unavailable"},
+                            )
                     if stt_factory is not None and stt_session is None:
                         try:
                             candidate = stt_factory()
@@ -533,12 +817,18 @@ async def handle_interview_ws(
                                 closing_event=closing_event,
                                 stt_failed_event=stt_failed_event,
                                 llm_chain=llm_chain,
+                                tts_session=tts_session,
+                                active_turn=active_turn,
                                 history=history,
                                 opener_history=opener_history,
                                 max_reply_words=settings.llm_max_reply_words,
                             )
                         )
-                    await websocket.send_json({"type": "status", "state": "listening"})
+                    await _send_json_locked(
+                        websocket,
+                        active_turn.send_lock,
+                        {"type": "status", "state": "listening"},
+                    )
                 elif client_msg.type == "end_of_speech":
                     if stt_factory is not None:
                         marks.end_of_speech = time.monotonic()
@@ -583,6 +873,22 @@ async def handle_interview_ws(
                     audio_frames.clear()
                     buffered_bytes = 0
                     await websocket.send_json({"type": "status", "state": "listening"})
+                elif client_msg.type == "barge_in":
+                    logger.info("ws_barge_in session_id=%s", session_id)
+                    await _cancel_active_turn(active_turn)
+                    if tts_session is not None:
+                        with suppress(Exception):
+                            await tts_session.clear()
+                    await _send_json_locked(
+                        websocket,
+                        active_turn.send_lock,
+                        {"type": "audio_end"},
+                    )
+                    await _send_json_locked(
+                        websocket,
+                        active_turn.send_lock,
+                        {"type": "status", "state": "listening"},
+                    )
                 elif client_msg.type == "end":
                     logger.info("ws_end session_id=%s", session_id)
                     closing_event.set()
@@ -593,6 +899,7 @@ async def handle_interview_ws(
         logger.info("ws_disconnected session_id=%s", session_id)
     finally:
         closing_event.set()
+        await _cancel_active_turn(active_turn)
         if reader_task is not None:
             reader_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -600,4 +907,7 @@ async def handle_interview_ws(
         if stt_session is not None:
             with suppress(Exception):
                 await stt_session.__aexit__(None, None, None)
+        if tts_session is not None:
+            with suppress(Exception):
+                await tts_session.close()
         await registry.release(session_id)

@@ -17,6 +17,7 @@ from app.ingest.resume_parser import (
 from app.log_filters import install_access_log_redaction
 from app.voice.llm_client import LlmChain, build_llm_chain_entries
 from app.voice.stt_stream import DeepgramSttConfig, DeepgramSttSession, SttSessionFactory
+from app.voice.tts_stream import DeepgramTtsConfig, DeepgramTtsSession, TtsSessionFactory
 from app.voice.ws_handler import LlmChainProtocol, handle_interview_ws
 
 
@@ -147,6 +148,24 @@ def get_llm_chain(
     return existing
 
 
+def get_tts_factory(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> TtsSessionFactory | None:
+    """Return Deepgram TTS factory when DEEPGRAM_API_KEY and TTS_VOICE are configured."""
+    if settings.tts_provider.strip().lower() != "deepgram":
+        return None
+    api_key = (
+        settings.deepgram_api_key.get_secret_value().strip()
+        if settings.deepgram_api_key is not None
+        else ""
+    )
+    voice = settings.tts_voice.strip() if settings.tts_voice is not None else ""
+    if not api_key or not voice:
+        return None
+    config = DeepgramTtsConfig(api_key=api_key, voice=voice)
+    return lambda: DeepgramTtsSession(config)
+
+
 @app.websocket("/ws/interview/{session_id}")
 async def interview_ws_endpoint(
     websocket: WebSocket,
@@ -154,6 +173,7 @@ async def interview_ws_endpoint(
     settings: Annotated[Settings, Depends(get_settings)],
     stt_factory: Annotated[SttSessionFactory | None, Depends(get_stt_factory)],
     llm_chain: Annotated[LlmChainProtocol | None, Depends(get_llm_chain)],
+    tts_factory: Annotated[TtsSessionFactory | None, Depends(get_tts_factory)],
 ) -> None:
     """Handle live voice WebSocket session for a given interview session_id."""
     await handle_interview_ws(
@@ -162,4 +182,5 @@ async def interview_ws_endpoint(
         settings=settings,
         stt_factory=stt_factory,
         llm_chain=llm_chain,
+        tts_factory=tts_factory,
     )
