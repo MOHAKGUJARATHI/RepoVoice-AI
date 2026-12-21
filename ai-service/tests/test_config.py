@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+from pydantic import ValidationError
 from pytest import MonkeyPatch
 
 from app.config import Settings
@@ -16,6 +18,7 @@ def test_settings_have_no_default_secrets(
         "GEMINI_API_KEY",
         "DEEPGRAM_API_KEY",
         "CARTESIA_API_KEY",
+        "TTS_SPEED",
         "LIVE_LLM_MODEL",
         "FALLBACK_LLM_MODEL",
         "GRAPH_BUILDER_MODEL",
@@ -31,6 +34,9 @@ def test_settings_have_no_default_secrets(
     assert settings.gemini_api_key is None
     assert settings.deepgram_api_key is None
     assert settings.cartesia_api_key is None
+    assert settings.tts_speed is None
+    assert settings.tts_sample_rate == 16000
+    assert settings.llm_chunk_mode == "sentence"
     assert settings.live_llm_model is None
     assert settings.fallback_llm_model is None
     assert settings.graph_builder_model is None
@@ -48,8 +54,52 @@ def test_settings_reads_env_vars(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GROQ_API_KEY", "test-groq-value")
     monkeypatch.setenv("AI_SERVICE_PORT", "8080")
+    monkeypatch.setenv("TTS_SPEED", "0.95")
+    monkeypatch.setenv("TTS_SAMPLE_RATE", "24000")
+    monkeypatch.setenv("LLM_CHUNK_MODE", "clause")
 
     settings = Settings()
     assert settings.groq_api_key is not None
     assert settings.groq_api_key.get_secret_value() == "test-groq-value"
     assert settings.ai_service_port == 8080
+    assert settings.tts_speed == 0.95
+    assert settings.tts_sample_rate == 24000
+    assert settings.llm_chunk_mode == "clause"
+
+
+@pytest.mark.parametrize("valid_speed", ["", "0.7", "0.9", "0.95", "1.0", "1.05", "1.5"])
+def test_settings_valid_tts_speed(
+    monkeypatch: MonkeyPatch,
+    tmp_path: Path,
+    valid_speed: str,
+) -> None:
+    """Valid Aura-2 speeds (and blank -> None) pass validation."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TTS_SPEED", valid_speed)
+    settings = Settings()
+    expected = None if valid_speed == "" else float(valid_speed)
+    assert settings.tts_speed == expected
+
+
+@pytest.mark.parametrize("bad_speed", ["0.65", "1.55", "0.93", "1.02"])
+def test_settings_invalid_tts_speed_rejected(
+    monkeypatch: MonkeyPatch,
+    tmp_path: Path,
+    bad_speed: str,
+) -> None:
+    """Speeds outside 0.7-1.5 or off 0.05 increments fail validation."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TTS_SPEED", bad_speed)
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_settings_invalid_tts_sample_rate_rejected(
+    monkeypatch: MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Unsupported linear16 streaming sample rates fail validation."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TTS_SAMPLE_RATE", "22050")
+    with pytest.raises(ValidationError):
+        Settings()

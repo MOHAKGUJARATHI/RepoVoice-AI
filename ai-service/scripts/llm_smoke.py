@@ -13,7 +13,6 @@ if str(_AI_SERVICE_ROOT) not in sys.path:
 from app.config import get_settings  # noqa: E402
 from app.voice.answer_kind import is_non_answer  # noqa: E402
 from app.voice.llm_client import LlmChain, LlmUnavailableError, build_llm_chain_entries  # noqa: E402
-from app.voice.openers import choose_opener  # noqa: E402
 from app.voice.prompts import build_messages  # noqa: E402
 from app.voice.reply_parser import ClauseChunker, ReplyParser  # noqa: E402
 from app.voice.sample_node import SAMPLE_WEBHOOK_NODE  # noqa: E402
@@ -43,7 +42,6 @@ async def run_smoke(*, model_index: int | None, simulate_429: bool) -> None:
         suggested_state="CLARIFY",
         history=[],
         candidate_answer=SAMPLE_CANDIDATE_ANSWER,
-        opener=choose_opener("CLARIFY", []),
         non_answer=is_non_answer(SAMPLE_CANDIDATE_ANSWER),
     )
 
@@ -57,7 +55,10 @@ async def run_smoke(*, model_index: int | None, simulate_429: bool) -> None:
             return
 
         parser = ReplyParser(suggested_state="CLARIFY")
-        chunker = ClauseChunker(max_words=settings.llm_max_reply_words)
+        chunker = ClauseChunker(
+            max_words=settings.llm_max_reply_words,
+            mode=settings.llm_chunk_mode,
+        )
         chunks: list[str] = []
         first_chunk_ms: float | None = None
         try:

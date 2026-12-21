@@ -86,6 +86,8 @@ class TtsSessionProtocol(Protocol):
     @property
     def connect_ms(self) -> float | None: ...
     @property
+    def sample_rate(self) -> int: ...
+    @property
     def flush_budget(self) -> FlushBudget: ...
     async def connect(self) -> None: ...
     def speak(self, text: str) -> AsyncIterator[bytes]: ...
@@ -106,6 +108,7 @@ class DeepgramTtsConfig:
     encoding: str = TTS_ENCODING
     sample_rate: int = TTS_SAMPLE_RATE
     container: str = TTS_CONTAINER
+    speed: float | None = None
 
 
 def build_deepgram_speak_url(config: DeepgramTtsConfig) -> str:
@@ -115,6 +118,7 @@ def build_deepgram_speak_url(config: DeepgramTtsConfig) -> str:
     - TTS WebSocket API: https://developers.deepgram.com/docs/tts-websocket
     - Streaming speak reference: https://developers.deepgram.com/reference/text-to-speech/speak-streaming
     - Aura-2 voices: https://developers.deepgram.com/docs/tts-models
+    - Speed control: https://developers.deepgram.com/docs/tts-voice-controls
     """
     params = {
         "model": config.voice,
@@ -122,6 +126,8 @@ def build_deepgram_speak_url(config: DeepgramTtsConfig) -> str:
         "sample_rate": str(config.sample_rate),
         "container": config.container,
     }
+    if config.speed is not None:
+        params["speed"] = f"{config.speed:g}"
     return f"wss://api.deepgram.com/v1/speak?{urlencode(params)}"
 
 
@@ -160,6 +166,11 @@ class DeepgramTtsSession:
     def connect_ms(self) -> float | None:
         """Return WebSocket handshake latency in ms from the most recent connect."""
         return self._connect_ms
+
+    @property
+    def sample_rate(self) -> int:
+        """Return configured PCM output sample rate in Hz."""
+        return self._config.sample_rate
 
     @property
     def flush_budget(self) -> FlushBudget:

@@ -109,6 +109,7 @@ async def _receive_events(
     reply_chunks: list[str] = []
     reply_done_msg: str | None = None
     latency_msg: str | None = None
+    latency_question_msg: str | None = None
     audio_start_msg: str | None = None
     audio_end_msg: str | None = None
     error_msgs: list[str] = []
@@ -152,6 +153,8 @@ async def _receive_events(
                 audio_end_msg = raw_msg
             elif msg_type == "latency":
                 latency_msg = raw_msg
+            elif msg_type == "latency_question":
+                latency_question_msg = raw_msg
             elif msg_type == "error":
                 error_msgs.append(raw_msg)
                 if parsed.get("code") == "stt_unavailable":
@@ -185,6 +188,7 @@ async def _receive_events(
         "audio_start_msg": audio_start_msg,
         "audio_end_msg": audio_end_msg,
         "latency_msg": latency_msg,
+        "latency_question_msg": latency_question_msg,
         "error_msgs": error_msgs,
         "statuses": statuses,
         "reply_pcm": bytes(reply_pcm),
@@ -305,12 +309,18 @@ async def run_smoke(
     print(f"statuses: {result['statuses']}")
     latency_msg = result["latency_msg"]
     print(f"latency_msg: {latency_msg}")
+    latency_question_msg = result["latency_question_msg"]
+    print(f"latency_question_msg: {latency_question_msg}")
     if isinstance(latency_msg, str):
         latency_data = json.loads(latency_msg)
         print(f"first_token_ms: {latency_data.get('llm_ms')}")
         print(f"first_chunk_ms: {latency_data.get('llm_first_chunk_ms')}")
         print(f"tts_ms: {latency_data.get('tts_ms')}")
+        print(f"opener_ms: {latency_data.get('opener_ms')}")
         print(f"total_ms: {latency_data.get('total_ms')}")
+    if isinstance(latency_question_msg, str):
+        lq_data = json.loads(latency_question_msg)
+        print(f"first_question_audio_ms: {lq_data.get('first_question_audio_ms')}")
     print(f"client_eos_to_first_audio_ms: {result['client_ttfb_ms']}")
     if barge_in_after_ms is not None:
         print(

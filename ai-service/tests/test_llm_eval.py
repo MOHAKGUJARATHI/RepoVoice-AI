@@ -3,6 +3,7 @@ from app.voice.sample_node import SAMPLE_WEBHOOK_NODE
 from scripts.llm_eval import (
     CHECK_NAMES,
     check_no_answer_leak,
+    check_no_you_mentioned,
     check_opener_diversity,
     check_supportive_only_for_nonanswer,
     compute_pass_rates,
@@ -144,3 +145,13 @@ def test_supportive_only_for_nonanswer() -> None:
         expected_signals=SAMPLE_WEBHOOK_NODE.expected_signals,
     )
     assert bad_checks["supportive_only_for_nonanswer"] is False
+
+
+def test_no_you_mentioned_check() -> None:
+    """Flag 'In your answer', 'you mentioned', 'you said', 'you asked' anywhere in reply."""
+    assert "no_you_mentioned" in CHECK_NAMES
+    assert check_no_you_mentioned("In your answer, why parse JSON first?") is False
+    assert check_no_you_mentioned("Wait, you mentioned express.json - why?") is False
+    assert check_no_you_mentioned("Earlier you said raw bytes stay intact?") is False
+    assert check_no_you_mentioned("After you asked about HMAC, what broke?") is False
+    assert check_no_you_mentioned("Why parse JSON before checking the signature?") is True

@@ -2,6 +2,7 @@ import re
 from typing import Literal
 
 ReplyState = Literal["CLARIFY", "EDGE_CASE", "TRADE_OFF", "SCALE_STRESS", "PIVOT"]
+ChunkMode = Literal["sentence", "clause"]
 VALID_STATES: tuple[ReplyState, ...] = (
     "CLARIFY",
     "EDGE_CASE",
@@ -16,6 +17,9 @@ _FIRST_CLAUSE_FALLBACK_WORDS = 14
 # A "." only counts as a sentence boundary when followed by whitespace (end-of-stream is flushed).
 _FIRST_CLAUSE_BOUNDARY_RE = re.compile(r"\.(?=\s)|[,?!;—]")
 _SENTENCE_BOUNDARY_RE = re.compile(r"\.(?=\s)|[?!]")
+_ABBREV_PREFIXES: frozenset[str] = frozenset(
+    {"e.g", "i.e", "etc", "vs", "mr", "mrs", "ms", "dr"}
+)
 _LEADING_BULLET_RE = re.compile(r"^\s*(?:[-*•]+|\d+\.)\s+", re.MULTILINE)
 _MARKDOWN_AND_QUOTES_RE = re.compile(r"[*`#~\"“”]+")
 _MULTI_SPACE_RE = re.compile(r"\s+")
@@ -26,6 +30,22 @@ def _strip_spoken_artifacts(text: str) -> str:
     cleaned = _LEADING_BULLET_RE.sub("", text)
     cleaned = _MARKDOWN_AND_QUOTES_RE.sub("", cleaned)
     return cleaned
+
+
+def _find_sentence_boundary_end(text: str) -> int | None:
+    """Find end index of the first real sentence boundary, ignoring abbreviations and dots."""
+    for match in _SENTENCE_BOUNDARY_RE.finditer(text):
+        ch = match.group(0)
+        if ch == ".":
+            before = text[: match.start()]
+            # Skip multi-dot ellipsis like "..." (another dot immediately precedes this one).
+            if before.endswith("."):
+                continue
+            token_match = re.search(r"([A-Za-z.]+)$", before)
+            if token_match is not None and token_match.group(1).lower() in _ABBREV_PREFIXES:
+                continue
+        return match.end()
+    return None
 
 
 class ReplyParser:
@@ -84,14 +104,20 @@ class ReplyParser:
 class ClauseChunker:
     """Splits streamed spoken text into TTS-ready chunks with a hard total word cap."""
 
-    def __init__(self, max_words: int = 35) -> None:
+    def __init__(self, max_words: int = 35, mode: ChunkMode = "sentence") -> None:
         if max_words < 1:
             raise ValueError("max_words must be >= 1")
         self._max_words = max_words
+        self._mode: ChunkMode = mode
         self._buffer = ""
         self._emitted_first = False
         self._words_emitted = 0
         self._reached_limit = False
+
+    @property
+    def mode(self) -> ChunkMode:
+        """Active chunking mode ('sentence' or 'clause')."""
+        return self._mode
 
     @property
     def words_emitted(self) -> int:
@@ -130,7 +156,9 @@ class ClauseChunker:
         chunks: list[str] = []
 
         while not self._reached_limit:
-            if not self._emitted_first:
+            if self._mode == "sentence":
+                emitted = self._try_emit_sentence_mode_chunk()
+            elif not self._emitted_first:
                 emitted = self._try_emit_first_chunk()
             else:
                 emitted = self._try_emit_sentence_chunk()
@@ -139,6 +167,27 @@ class ClauseChunker:
             chunks.append(emitted)
 
         return chunks
+
+    def _try_emit_sentence_mode_chunk(self) -> str | None:
+        stripped = self._buffer.lstrip()
+        if not stripped:
+            return None
+
+        boundary_end = _find_sentence_boundary_end(stripped)
+        if boundary_end is not None:
+            candidate = stripped[:boundary_end]
+            self._buffer = stripped[boundary_end:]
+            return self._emit(candidate)
+
+        remaining = self._max_words - self._words_emitted
+        words = stripped.split()
+        if remaining > 0 and (
+            len(words) > remaining or (len(words) == remaining and stripped[-1].isspace())
+        ):
+            chunk_text = " ".join(words[:remaining])
+            self._buffer = ""
+            return self._emit(chunk_text)
+        return None
 
     def _try_emit_first_chunk(self) -> str | None:
         stripped = self._buffer.lstrip()
@@ -157,7 +206,6 @@ class ClauseChunker:
             len(words) == _FIRST_CLAUSE_FALLBACK_WORDS and stripped[-1].isspace()
         ):
             chunk_text = " ".join(words[:_FIRST_CLAUSE_FALLBACK_WORDS])
-            # Advance buffer past the 14th word while preserving trailing whitespace/punctuation.
             cut_pos = 0
             for _ in range(_FIRST_CLAUSE_FALLBACK_WORDS):
                 match = re.search(r"\S+", stripped[cut_pos:])
@@ -172,11 +220,11 @@ class ClauseChunker:
         stripped = self._buffer.lstrip()
         if not stripped:
             return None
-        match = _SENTENCE_BOUNDARY_RE.search(stripped)
-        if match is None:
+        boundary_end = _find_sentence_boundary_end(stripped)
+        if boundary_end is None:
             return None
-        candidate = stripped[: match.end()]
-        self._buffer = stripped[match.end() :]
+        candidate = stripped[:boundary_end]
+        self._buffer = stripped[boundary_end:]
         return self._emit(candidate)
 
     def flush(self) -> list[str]:
