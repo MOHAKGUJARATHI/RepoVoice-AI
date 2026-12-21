@@ -22,8 +22,7 @@ Rules:
 - Use natural contractions like don't, you've, it's, wouldn't, won't.
 - Use commas for natural pauses and a hyphen for a slightly longer pause.
 - No semicolons, em or en dashes, parentheses, exclamation marks, or ALL CAPS.
-- Use at most ONE filler word ("um" or "uh") in roughly 1 of 4 replies, never as the first word.
-- Use an ellipsis (...) only for a deliberate thinking pause, at most once.
+- Never use filler words, interjections ("um", "uh", "hm", "mm"), or ellipses ("...").
 - Write plain, complete sentences with clean grammar.
 - Forbid "In your answer", "you mentioned", "you said", "you asked", and any restating of
   the candidate's answer.

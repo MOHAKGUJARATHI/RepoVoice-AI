@@ -4,8 +4,15 @@ from collections.abc import Sequence
 
 from app.voice.reply_parser import ReplyState
 
-# Blind-safe openers spoken before the LLM finishes: none imply agreement or disagreement.
-BLIND_SAFE_OPENERS: tuple[str, ...] = ("Hm.", "Okay.", "Mm.", "Alright.", "So,", "")
+# Blind-safe openers spoken before the LLM finishes (no fillers or agreement/disagreement).
+BLIND_SAFE_OPENERS: tuple[str, ...] = (
+    "Okay.",
+    "Alright.",
+    "So,",
+    "Okay, so",
+    "Let's see.",
+    "",
+)
 
 OPENER_POOLS: dict[ReplyState, tuple[str, ...]] = {
     "CLARIFY": BLIND_SAFE_OPENERS,
@@ -15,7 +22,7 @@ OPENER_POOLS: dict[ReplyState, tuple[str, ...]] = {
     "PIVOT": BLIND_SAFE_OPENERS,
 }
 
-# Longest-first matching for canonical opener extraction.
+# Longest-first matching so "Okay, so" matches before "Okay.".
 KNOWN_OPENERS: tuple[str, ...] = tuple(
     sorted(
         {opener for pool in OPENER_POOLS.values() for opener in pool if opener},

@@ -55,6 +55,7 @@ OPENER_VARIANTS = (
     ("hm_ellipsis", "Hm..."),
     ("um", "Um,"),
     ("okay_so", "Okay, so"),
+    ("lets_see", "Let's see."),
 )
 
 # Aura-2 speed range is 0.7-1.5 in 0.05 increments:
