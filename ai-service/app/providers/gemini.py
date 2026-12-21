@@ -2,9 +2,9 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
-from app.providers import ChatMessage, ProviderStreamError, parse_retry_after
+from app.providers import ChatMessage, ProviderStreamError, StreamMeta, parse_retry_after
 
 
 class GeminiPart(BaseModel):
@@ -25,15 +25,27 @@ class GeminiContent(BaseModel):
 class GeminiCandidate(BaseModel):
     """Candidate item in a Gemini SSE response chunk."""
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
     content: GeminiContent = GeminiContent()
+    finish_reason: str | None = Field(default=None, alias="finishReason")
+
+
+class GeminiUsageMetadata(BaseModel):
+    """Token usage metadata in Gemini SSE response chunks."""
+
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+    prompt_token_count: int | None = Field(default=None, alias="promptTokenCount")
+    candidates_token_count: int | None = Field(default=None, alias="candidatesTokenCount")
+    thoughts_token_count: int | None = Field(default=None, alias="thoughtsTokenCount")
+    total_token_count: int | None = Field(default=None, alias="totalTokenCount")
 
 
 class GeminiChunk(BaseModel):
     """Top-level Gemini SSE response chunk."""
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
     candidates: list[GeminiCandidate] = []
+    usage_metadata: GeminiUsageMetadata | None = Field(default=None, alias="usageMetadata")
 
 
 def gemini_thinking_config(model: str) -> tuple[dict[str, object] | None, str]:
@@ -97,7 +109,11 @@ def build_gemini_request(
     return url, params, headers, payload, thinking_label
 
 
-def parse_gemini_sse_line(line: str) -> str | None:
+def parse_gemini_sse_line(
+    line: str,
+    *,
+    meta: StreamMeta | None = None,
+) -> str | None:
     """Parse one Gemini SSE line into text delta, skipping thought parts.
 
     Official docs: https://ai.google.dev/api/generate-content#method:-models.streamgeneratecontent
@@ -108,6 +124,14 @@ def parse_gemini_sse_line(line: str) -> str | None:
     if not data_str:
         return None
     chunk = GeminiChunk.model_validate_json(data_str)
+    if meta is not None:
+        if chunk.candidates and chunk.candidates[0].finish_reason is not None:
+            meta.finish_reason = chunk.candidates[0].finish_reason
+        if chunk.usage_metadata is not None:
+            meta.prompt_tokens = chunk.usage_metadata.prompt_token_count
+            meta.completion_tokens = chunk.usage_metadata.candidates_token_count
+            meta.reasoning_tokens = chunk.usage_metadata.thoughts_token_count
+            meta.total_tokens = chunk.usage_metadata.total_token_count
     if not chunk.candidates:
         return None
     texts = [
@@ -126,6 +150,7 @@ async def stream_gemini_chat(
     *,
     max_output_tokens: int,
     extensions: dict[str, Any] | None = None,
+    meta: StreamMeta | None = None,
 ) -> AsyncIterator[str]:
     """Stream text deltas from Gemini's streamGenerateContent SSE endpoint.
 
@@ -147,6 +172,12 @@ async def stream_gemini_chat(
         json=payload,
         extensions=extensions,
     ) as resp:
+        if meta is not None:
+            meta.rate_limit_headers = {
+                k.lower(): v
+                for k, v in resp.headers.items()
+                if k.lower().startswith("x-ratelimit-")
+            }
         if resp.status_code >= 400:
             raise ProviderStreamError(
                 provider="gemini",
@@ -154,6 +185,6 @@ async def stream_gemini_chat(
                 retry_after_seconds=parse_retry_after(resp.headers.get("retry-after")),
             )
         async for line in resp.aiter_lines():
-            text = parse_gemini_sse_line(line)
+            text = parse_gemini_sse_line(line, meta=meta)
             if text:
                 yield text

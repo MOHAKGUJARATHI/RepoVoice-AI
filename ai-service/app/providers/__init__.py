@@ -1,3 +1,4 @@
+from dataclasses import dataclass, field
 from typing import Literal
 
 from pydantic import BaseModel
@@ -8,6 +9,31 @@ class ChatMessage(BaseModel):
 
     role: Literal["system", "user", "assistant"]
     content: str
+
+
+def _empty_str_dict() -> dict[str, str]:
+    return {}
+
+
+@dataclass
+class StreamMeta:
+    """Non-content telemetry captured during an LLM streaming call."""
+
+    finish_reason: str | None = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    total_tokens: int | None = None
+    rate_limit_headers: dict[str, str] = field(default_factory=_empty_str_dict)
+
+    def format_summary(self) -> str:
+        """Render finish_reason and token usage as a compact non-secret string."""
+        return (
+            f"finish={self.finish_reason} "
+            f"prompt={self.prompt_tokens} "
+            f"completion={self.completion_tokens} "
+            f"reasoning={self.reasoning_tokens}"
+        )
 
 
 class ProviderStreamError(RuntimeError):

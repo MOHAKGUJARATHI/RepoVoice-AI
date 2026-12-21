@@ -3,20 +3,22 @@ import logging
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, cast
 
 import httpx
 
 from app.config import Settings
-from app.providers import ChatMessage, ProviderStreamError
+from app.providers import ChatMessage, ProviderStreamError, StreamMeta
 from app.providers.gemini import stream_gemini_chat
 from app.providers.groq import stream_groq_chat
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_COOLDOWN_SECONDS = 30.0
-DEFAULT_MAX_OUTPUT_TOKENS = 256
+# Leave ample headroom for reasoning tokens (e.g. gpt-oss-120b can spend 200+ tokens reasoning
+# even at reasoning_effort="low"). Reply length is enforced by ClauseChunker(max_words=...).
+DEFAULT_MAX_OUTPUT_TOKENS = 1024
 
 
 class LlmUnavailableError(RuntimeError):
@@ -28,10 +30,12 @@ class LlmUnavailableError(RuntimeError):
         *,
         reasons: tuple[str, ...] = (),
         retry_after_seconds: float | None = None,
+        last_meta: StreamMeta | None = None,
     ) -> None:
         super().__init__(message)
         self.reasons = reasons
         self.retry_after_seconds = retry_after_seconds
+        self.last_meta = last_meta
 
 
 @dataclass(frozen=True)
@@ -56,6 +60,7 @@ class ActiveLlmStream:
     first_token: str
     first_token_ms: float
     _iterator: AsyncIterator[str]
+    meta: StreamMeta = field(default_factory=StreamMeta)
     _closed: bool = False
 
     async def chunks(self) -> AsyncIterator[str]:
@@ -182,7 +187,13 @@ class LlmChain:
             duration,
         )
 
-    def _open_stream(self, entry: LlmChainEntry, messages: list[ChatMessage]) -> AsyncIterator[str]:
+    def _open_stream(
+        self,
+        entry: LlmChainEntry,
+        messages: list[ChatMessage],
+        *,
+        meta: StreamMeta,
+    ) -> AsyncIterator[str]:
         if entry.provider == "groq":
             return stream_groq_chat(
                 client=self._client,
@@ -192,6 +203,7 @@ class LlmChain:
                 max_completion_tokens=self._max_output_tokens,
                 reasoning_effort="low",
                 include_reasoning=False,
+                meta=meta,
             )
         return stream_gemini_chat(
             client=self._client,
@@ -199,6 +211,7 @@ class LlmChain:
             model=entry.model,
             messages=messages,
             max_output_tokens=self._max_output_tokens,
+            meta=meta,
         )
 
     async def start_stream(self, messages: list[ChatMessage]) -> ActiveLlmStream:
@@ -211,6 +224,7 @@ class LlmChain:
 
         reasons: list[str] = []
         min_retry_after: float | None = None
+        last_meta: StreamMeta | None = None
 
         def _track_retry_after(seconds: float | None) -> None:
             nonlocal min_retry_after
@@ -240,13 +254,15 @@ class LlmChain:
                 continue
 
             t_start = self._clock()
-            stream_iter = self._open_stream(entry, messages)
+            meta = StreamMeta()
+            stream_iter = self._open_stream(entry, messages, meta=meta)
             try:
                 first_token = await asyncio.wait_for(
                     stream_iter.__anext__(),
                     timeout=self._first_token_timeout_s,
                 )
             except StopAsyncIteration:
+                last_meta = meta
                 logger.info(
                     "llm_failover provider=%s model=%s reason=empty_stream",
                     entry.provider,
@@ -256,6 +272,7 @@ class LlmChain:
                 continue
             except TimeoutError:
                 await _safe_aclose(stream_iter)
+                last_meta = meta
                 logger.info(
                     "llm_failover provider=%s model=%s reason=first_token_timeout",
                     entry.provider,
@@ -267,6 +284,7 @@ class LlmChain:
                 continue
             except ProviderStreamError as exc:
                 await _safe_aclose(stream_iter)
+                last_meta = meta
                 if exc.status_code == 429:
                     self._record_cooldown(entry, exc.retry_after_seconds)
                     logger.info(
@@ -328,6 +346,7 @@ class LlmChain:
                 first_token=first_token,
                 first_token_ms=first_token_ms,
                 _iterator=stream_iter,
+                meta=meta,
             )
 
         summary = "; ".join(reasons)
@@ -335,6 +354,7 @@ class LlmChain:
             f"All configured LLM models failed or are in cooldown: {summary}",
             reasons=tuple(reasons),
             retry_after_seconds=min_retry_after,
+            last_meta=last_meta,
         )
 
     async def aclose(self) -> None:
