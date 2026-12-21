@@ -25,6 +25,7 @@ class TurnTimer:
     tts_first_chunk_sent: float | None = None
     tts_first_byte: float | None = None
     first_audio_sent: float | None = None
+    question_audio_started: float | None = None
 
     def mark_end_of_speech(self, ts: float | None = None) -> None:
         """Record monotonic timestamp when end_of_speech is received."""
@@ -51,8 +52,12 @@ class TurnTimer:
         self.tts_first_byte = time.monotonic() if ts is None else ts
 
     def mark_first_audio_sent(self, ts: float | None = None) -> None:
-        """Record monotonic timestamp when first output audio frame is sent."""
+        """Record monotonic timestamp when first output audio frame (opener or reply) is sent."""
         self.first_audio_sent = time.monotonic() if ts is None else ts
+
+    def mark_question_audio_started(self, ts: float | None = None) -> None:
+        """Record monotonic timestamp when first LLM question audio frame is sent."""
+        self.question_audio_started = time.monotonic() if ts is None else ts
 
     @property
     def stt_ms(self) -> float | None:
@@ -77,6 +82,16 @@ class TurnTimer:
         return _diff_ms(self.llm_first_token, self.first_audio_sent)
 
     @property
+    def opener_ms(self) -> float | None:
+        """Return signed (first_audio_sent - stt_final) in ms, or None."""
+        return _signed_diff_ms(self.stt_final, self.first_audio_sent)
+
+    @property
+    def first_question_audio_ms(self) -> float | None:
+        """Return signed (question_audio_started - end_of_speech) in ms, or None."""
+        return _signed_diff_ms(self.end_of_speech, self.question_audio_started)
+
+    @property
     def total_ms(self) -> float | None:
         """Return signed end-of-speech to first-audio-sent latency in ms, or None."""
         return _signed_diff_ms(self.end_of_speech, self.first_audio_sent)
@@ -89,5 +104,14 @@ class TurnTimer:
             "llm_ms": self.llm_ms,
             "llm_first_chunk_ms": self.llm_first_chunk_ms,
             "tts_ms": self.tts_ms,
+            "opener_ms": self.opener_ms,
+            "first_question_audio_ms": self.first_question_audio_ms,
             "total_ms": self.total_ms,
+        }
+
+    def to_question_latency_payload(self) -> dict[str, str | float | None]:
+        """Build the follow-up latency message emitted when question audio starts."""
+        return {
+            "type": "latency_question",
+            "first_question_audio_ms": self.first_question_audio_ms,
         }
