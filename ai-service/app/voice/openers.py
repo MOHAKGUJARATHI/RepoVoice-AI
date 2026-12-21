@@ -1,10 +1,11 @@
 import random
+import re
 from collections.abc import Sequence
 
 from app.voice.reply_parser import ReplyState
 
 OPENER_POOLS: dict[ReplyState, tuple[str, ...]] = {
-    "CLARIFY": ("Hm.", "Okay.", "Mm.", "Sorry,", ""),
+    "CLARIFY": ("Hm.", "Okay.", "Mm.", ""),
     "EDGE_CASE": ("Hold on,", "Okay, but", "Hm.", ""),
     "TRADE_OFF": ("Hold on,", "Okay, but", "Hm.", ""),
     "SCALE_STRESS": ("Hold on,", "Okay, but", "Hm.", ""),
@@ -18,6 +19,11 @@ KNOWN_OPENERS: tuple[str, ...] = tuple(
         key=len,
         reverse=True,
     )
+)
+
+_LEADING_SUPPORT_RE = re.compile(
+    r"^\s*that(?:'s|\s+is)\s+fine[.!,]?\s*",
+    re.IGNORECASE,
 )
 
 
@@ -39,7 +45,7 @@ def choose_opener(
 
 def extract_opener(reply_text: str) -> str:
     """Return the matched canonical opener at the start of reply_text, or '' for none."""
-    stripped = reply_text.lstrip()
+    stripped = _LEADING_SUPPORT_RE.sub("", reply_text.lstrip(), count=1)
     lowered = stripped.lower()
     for opener in KNOWN_OPENERS:
         op_lower = opener.lower()

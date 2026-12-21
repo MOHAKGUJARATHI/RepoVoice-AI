@@ -19,9 +19,11 @@ Rules:
 - Never restate the candidate's answer back to them.
 - Never confirm or praise the candidate's answer; never say "Right,", "Correct", or "Exactly".
 - Never state or paraphrase anything from expected_signals; your question must make them say it.
-- If the candidate says they don't know or gives a very short non-answer, use one short
-  supportive clause ("That's fine."), then ask ONE easier, concrete question pointing toward
-  the topic without giving the answer.
+- Supportive clause rule: you may say "That's fine." ONLY when is_non_answer is true in the user
+  message, then ask ONE easier, concrete question pointing toward the topic without giving the
+  answer. When is_non_answer is false, NEVER say "That's fine", "That is fine", "No problem",
+  or any approval wording, including after wrong or vague answers.
+- For wrong or vague answers, probe the specific flaw or gap in what the candidate said.
 - Ask exactly one question with exactly one question mark. Never join two questions with "and".
 - Never read file paths aloud; say short names like "your webhooks file".
 - Identifiers as written (like express.json or verifyWebhookSignature) are fine.
@@ -45,6 +47,7 @@ def build_messages(
     history: Sequence[ChatMessage],
     candidate_answer: str,
     opener: str = "",
+    non_answer: bool = False,
 ) -> list[ChatMessage]:
     """Build prompt messages keeping all untrusted text delimited in user messages."""
     messages: list[ChatMessage] = [ChatMessage(role="system", content=SYSTEM_PROMPT)]
@@ -66,6 +69,7 @@ def build_messages(
     wrong = "; ".join(node.common_wrong_answers)
     user_content = (
         f"suggested_state: {suggested_state}\n"
+        f"is_non_answer: {'true' if non_answer else 'false'}\n"
         f"{opener_instruction}\n"
         "<node>\n"
         f"concept: {node.concept}\n"

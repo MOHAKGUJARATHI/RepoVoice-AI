@@ -13,6 +13,7 @@ from pydantic import BaseModel, ValidationError
 
 from app.config import Settings
 from app.providers import ChatMessage
+from app.voice.answer_kind import is_non_answer
 from app.voice.llm_client import LlmUnavailableError
 from app.voice.openers import choose_opener, extract_opener
 from app.voice.prompts import MAX_HISTORY_TURNS, build_messages
@@ -162,6 +163,7 @@ async def _run_llm_turn(
         history=history,
         candidate_answer=candidate_text,
         opener=chosen_opener,
+        non_answer=is_non_answer(candidate_text),
     )
     try:
         stream = await llm_chain.start_stream(messages)
