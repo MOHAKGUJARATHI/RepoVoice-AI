@@ -236,7 +236,7 @@ def test_ws_opener_sent_before_llm_first_token_and_latency_order(
 ) -> None:
     """Opener speaks before LLM finishes starting; both latency messages arrive in order."""
     def _fixed_opener(_state: str, _hist: list[str]) -> str:
-        return "Hm."
+        return "Okay."
 
     monkeypatch.setattr("app.voice.ws_handler.choose_opener", _fixed_opener)
     opener_sent = asyncio.Event()

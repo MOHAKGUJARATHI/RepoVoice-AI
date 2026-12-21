@@ -64,8 +64,9 @@ def test_system_prompt_aura2_and_no_opener_rules() -> None:
     assert '"you said"' in sys_text
     assert '"you asked"' in sys_text
     assert "No semicolons, em or en dashes, parentheses, exclamation marks, or ALL CAPS" in sys_text
-    assert "filler word" in sys_text
-    assert "ellipsis" in sys_text
+    assert 'Never use filler words, interjections ("um", "uh", "hm", "mm"), or ellipses' in sys_text
+    assert "roughly 1 of 4" not in sys_text
+    assert "thinking pause" not in sys_text
     assert "12-25 words" in sys_text
     assert "is_non_answer: true" in msgs_non[-1].content
     assert "opener:" not in msgs_non[-1].content
