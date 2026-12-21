@@ -1,12 +1,18 @@
 import random
 
-from app.voice.openers import OPENER_POOLS, choose_opener, extract_opener
+from app.voice.openers import BLIND_SAFE_OPENERS, OPENER_POOLS, choose_opener, extract_opener
 
 
-def test_opener_pools_exclude_sorry() -> None:
-    """'Sorry,' is removed from every state opener pool."""
+def test_opener_pools_are_blind_safe_only() -> None:
+    """Every state pool uses strictly blind-safe openers with no agreement/disagreement."""
+    expected = {"Hm.", "Okay.", "Mm.", "Alright.", "So,", ""}
+    assert set(BLIND_SAFE_OPENERS) == expected
     for state, pool in OPENER_POOLS.items():
-        assert "Sorry," not in pool, f"Unexpected 'Sorry,' in {state} pool"
+        assert set(pool) == expected, f"Non-blind-safe entry in {state} pool: {pool}"
+        assert "Sorry," not in pool
+        assert "Got it." not in pool
+        assert "Hold on," not in pool
+        assert "Okay, but" not in pool
 
 
 def test_choose_opener_excludes_last_two_assistant_openers() -> None:
@@ -22,18 +28,10 @@ def test_choose_opener_excludes_last_two_assistant_openers() -> None:
 def test_choose_opener_excludes_empty_opener_when_recent() -> None:
     """Empty (no-opener) turns are tracked and avoided like word openers."""
     rng = random.Random(7)
-    history = ["", "Hold on,"]
+    history = ["", "Alright."]
     for _ in range(30):
         picked = choose_opener("EDGE_CASE", history, rng=rng)
-        assert picked in {"Okay, but", "Hm."}
-
-
-def test_choose_opener_state_pools_and_fallback() -> None:
-    """All states return valid pool items; PIVOT uses its own pool."""
-    rng = random.Random(1)
-    assert choose_opener("PIVOT", ["Alright.", "Okay."], rng=rng) in {"Got it.", ""}
-    assert choose_opener("TRADE_OFF", ["Hold on,", "Okay, but"], rng=rng) in {"Hm.", ""}
-    assert choose_opener("SCALE_STRESS", [], rng=rng) in OPENER_POOLS["SCALE_STRESS"]
+        assert picked in {"Hm.", "Okay.", "Mm.", "So,"}
 
 
 def test_extract_opener_skips_leading_supportive_clause() -> None:
@@ -41,8 +39,8 @@ def test_extract_opener_skips_leading_supportive_clause() -> None:
     assert extract_opener("That's fine. Mm. What happens on retry?") == "Mm."
     assert extract_opener("That is fine. Hm. How do you verify it?") == "Hm."
     assert extract_opener("That's fine. What happens on retry?") == ""
-    assert extract_opener("Okay, but what happens on retry?") == "Okay, but"
+    assert extract_opener("So, why mount it there?") == "So,"
+    assert extract_opener("Alright. Next question?") == "Alright."
     assert extract_opener("okay. What happens on retry?") == "Okay."
-    assert extract_opener("Hold on, why mount it there?") == "Hold on,"
     assert extract_opener("What happens if Stripe retries?") == ""
     assert extract_opener("Okayish question?") == ""

@@ -51,7 +51,7 @@ class _FakeWs:
 
 
 def test_build_deepgram_speak_url() -> None:
-    """Speak URL includes model voice, linear16, 16000 Hz, and container=none."""
+    """Speak URL includes model, linear16, sample_rate, container=none, and optional speed."""
     url = build_deepgram_speak_url(DeepgramTtsConfig(api_key="k", voice="aura-2-thalia-en"))
     parsed = urlparse(url)
     assert parsed.scheme == "wss"
@@ -62,6 +62,19 @@ def test_build_deepgram_speak_url() -> None:
     assert params["encoding"] == ["linear16"]
     assert params["sample_rate"] == ["16000"]
     assert params["container"] == ["none"]
+    assert "speed" not in params
+
+    url_speed = build_deepgram_speak_url(
+        DeepgramTtsConfig(
+            api_key="k",
+            voice="aura-2-thalia-en",
+            sample_rate=24000,
+            speed=0.95,
+        )
+    )
+    params_speed = parse_qs(urlparse(url_speed).query)
+    assert params_speed["sample_rate"] == ["24000"]
+    assert params_speed["speed"] == ["0.95"]
 
 
 def test_flush_budget_window_and_expiry() -> None:

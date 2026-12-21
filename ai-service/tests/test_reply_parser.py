@@ -50,7 +50,7 @@ def test_reply_parser_invalid_format_falls_back_to_suggested_state() -> None:
 
 def test_clause_chunker_first_chunk_min_six_words_and_boundary() -> None:
     """First chunk emits at >=6 words with clause boundary; next chunk at sentence boundary."""
-    chunker = ClauseChunker(max_words=35)
+    chunker = ClauseChunker(max_words=35, mode="clause")
     assert chunker.feed("Too short, ") == []
     first = chunker.feed("Wait, you didn't check raw bytes, ")
     assert first == ["Too short, Wait, you didn't check raw bytes,"]
@@ -61,7 +61,7 @@ def test_clause_chunker_first_chunk_min_six_words_and_boundary() -> None:
 
 def test_clause_chunker_fourteen_word_fallback_without_boundary() -> None:
     """First chunk emits at 14 words when no clause boundary appears."""
-    chunker = ClauseChunker(max_words=35)
+    chunker = ClauseChunker(max_words=35, mode="clause")
     text = (
         "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen"
     )
@@ -73,7 +73,7 @@ def test_clause_chunker_fourteen_word_fallback_without_boundary() -> None:
 
 def test_clause_chunker_fourteen_word_fallback_does_not_split_partial_word() -> None:
     """Streaming token splits on word 14 wait for a boundary before emitting."""
-    chunker = ClauseChunker(max_words=35)
+    chunker = ClauseChunker(max_words=35, mode="clause")
     first_part = "one two three four five six seven eight nine ten eleven twelve thirteen H"
     assert chunker.feed(first_part) == []
     chunks = chunker.feed("MAC and more")
@@ -101,7 +101,7 @@ def test_clause_chunker_enforces_word_cap_and_strips_markdown() -> None:
 
 def test_clause_chunker_does_not_split_inside_dotted_identifiers_or_versions() -> None:
     """Dots inside express.json, orders.ts, e.g., and v1.2 never act as sentence boundaries."""
-    chunker = ClauseChunker(max_words=35)
+    chunker = ClauseChunker(max_words=35, mode="clause")
     text = (
         "Why call express.json inside orders.ts for v1.2 routes, "
         "e.g., before raw HMAC checks run? That breaks signatures."
@@ -132,3 +132,33 @@ def test_clause_chunker_keeps_dotted_identifier_split_across_stream_chunks() -> 
         "Next question?",
     ]
     assert chunker.flush() == []
+
+
+def test_sentence_mode_never_splits_on_comma_or_dash_or_14_words() -> None:
+    """Default sentence mode holds commas, dashes, and >14 words until a sentence end."""
+    chunker = ClauseChunker(max_words=35)
+    assert chunker.mode == "sentence"
+    assert chunker.feed("one two three four five six, ") == []
+    assert chunker.feed("seven eight nine - ten eleven twelve thirteen fourteen fifteen ") == []
+    out = chunker.feed("sixteen? Next sentence")
+    assert out == [
+        "one two three four five six, seven eight nine - ten eleven twelve thirteen fourteen "
+        "fifteen sixteen?"
+    ]
+    assert chunker.flush() == ["Next sentence"]
+
+
+def test_sentence_mode_ignores_identifiers_abbreviations_and_flushes_at_cap() -> None:
+    """express.json, e.g., orders.ts, v1.2, and ellipsis do not split; word cap flushes."""
+    chunker = ClauseChunker(max_words=35)
+    assert chunker.feed("Use express.json in orders.ts, e.g. for v1.2 routes...") == []
+    out = chunker.feed(" Does that fail? Second.")
+    assert out == ["Use express.json in orders.ts, e.g. for v1.2 routes... Does that fail?"]
+    assert chunker.flush() == ["Second."]
+
+    capped = ClauseChunker(max_words=6)
+    assert capped.feed("one two three four five") == []
+    cap_chunks = capped.feed(" six seven eight")
+    assert cap_chunks == ["one two three four five six"]
+    assert capped.reached_limit is True
+    assert capped.flush() == []
