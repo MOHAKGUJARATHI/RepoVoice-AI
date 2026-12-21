@@ -11,6 +11,7 @@ if str(_AI_SERVICE_ROOT) not in sys.path:
     sys.path.insert(0, str(_AI_SERVICE_ROOT))
 
 from app.config import get_settings  # noqa: E402
+from app.voice.answer_kind import is_non_answer  # noqa: E402
 from app.voice.llm_client import LlmChain, LlmUnavailableError, build_llm_chain_entries  # noqa: E402
 from app.voice.openers import choose_opener  # noqa: E402
 from app.voice.prompts import build_messages  # noqa: E402
@@ -43,6 +44,7 @@ async def run_smoke(*, model_index: int | None, simulate_429: bool) -> None:
         history=[],
         candidate_answer=SAMPLE_CANDIDATE_ANSWER,
         opener=choose_opener("CLARIFY", []),
+        non_answer=is_non_answer(SAMPLE_CANDIDATE_ANSWER),
     )
 
     t_start = time.monotonic()
@@ -50,7 +52,8 @@ async def run_smoke(*, model_index: int | None, simulate_429: bool) -> None:
         try:
             stream = await chain.start_stream(messages)
         except LlmUnavailableError as exc:
-            print(f"unavailable: {exc}")
+            meta_str = exc.last_meta.format_summary() if exc.last_meta is not None else "no_meta"
+            print(f"unavailable: {exc} ({meta_str})")
             return
 
         parser = ReplyParser(suggested_state="CLARIFY")
@@ -100,6 +103,7 @@ async def run_smoke(*, model_index: int | None, simulate_429: bool) -> None:
         print(f"first_token_ms: {stream.first_token_ms}")
         print(f"first_chunk_ms: {first_chunk_ms}")
         print(f"total_ms: {total_ms}")
+        print(f"usage: {stream.meta.format_summary()}")
     finally:
         await chain.aclose()
 

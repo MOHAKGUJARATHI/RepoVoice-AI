@@ -13,9 +13,11 @@ if str(_AI_SERVICE_ROOT) not in sys.path:
     sys.path.insert(0, str(_AI_SERVICE_ROOT))
 
 from app.config import get_settings  # noqa: E402
+from app.providers import StreamMeta  # noqa: E402
+from app.voice.answer_kind import is_non_answer  # noqa: E402
 from app.voice.llm_client import LlmChain, LlmUnavailableError, build_llm_chain_entries  # noqa: E402
 from app.voice.openers import choose_opener, extract_opener  # noqa: E402
-from app.voice.prompts import build_messages  # noqa: E402
+from app.voice.prompts import SYSTEM_PROMPT, build_messages  # noqa: E402
 from app.voice.reply_parser import ClauseChunker, ReplyParser  # noqa: E402
 from app.voice.sample_node import SAMPLE_WEBHOOK_NODE  # noqa: E402
 from app.voice.speakable import to_speakable  # noqa: E402
@@ -99,6 +101,8 @@ _STOPWORDS: frozenset[str] = frozenset(
     }
 )
 
+_SUPPORTIVE_CLAUSE_RE = re.compile(r"\bthat(?:'s|\s+is)\s+fine\b", re.IGNORECASE)
+
 CHECK_NAMES: tuple[str, ...] = (
     "one_question_mark",
     "word_count_ok",
@@ -107,6 +111,7 @@ CHECK_NAMES: tuple[str, ...] = (
     "no_path_separator",
     "no_markdown",
     "no_answer_leak",
+    "supportive_only_for_nonanswer",
 )
 
 
@@ -172,6 +177,13 @@ def check_opener_diversity(
     return share <= max_share, share, counts
 
 
+def check_supportive_only_for_nonanswer(reply: str, candidate_answer: str) -> bool:
+    """Allow 'That's fine'/'That is fine' only when candidate_answer is a non-answer."""
+    if _SUPPORTIVE_CLAUSE_RE.search(reply) is None:
+        return True
+    return is_non_answer(candidate_answer)
+
+
 def evaluate_reply(
     text: str,
     max_words: int = 35,
@@ -190,6 +202,9 @@ def evaluate_reply(
         "no_path_separator": "/" not in text,
         "no_markdown": _MARKDOWN_RE.search(text) is None,
         "no_answer_leak": check_no_answer_leak(text, candidate_answer, expected_signals),
+        "supportive_only_for_nonanswer": check_supportive_only_for_nonanswer(
+            text, candidate_answer
+        ),
     }
 
 
@@ -220,18 +235,63 @@ def is_rate_limited(exc: Exception) -> bool:
     return any("http_429" in reason for reason in exc.reasons)
 
 
+def _print_prompt_size_breakdown(candidate_answer: str) -> None:
+    """Estimate character/token share per prompt section (rough ~4 chars/token)."""
+    sys_head, sep, few_shots = SYSTEM_PROMPT.partition("\n\nFew-shot examples:\n")
+    sys_rules = sys_head
+    few_shot_block = (sep + few_shots) if sep else ""
+    signals = "; ".join(SAMPLE_WEBHOOK_NODE.expected_signals)
+    wrong = "; ".join(SAMPLE_WEBHOOK_NODE.common_wrong_answers)
+    node_block = (
+        f"concept: {SAMPLE_WEBHOOK_NODE.concept}\n"
+        f"file_ref: {SAMPLE_WEBHOOK_NODE.file_ref or 'none'}\n"
+        f"seed_question: {SAMPLE_WEBHOOK_NODE.seed_question}\n"
+        f"expected_signals: {signals}\n"
+        f"common_wrong_answers: {wrong}"
+    )
+    parts = [
+        ("system_rules", len(sys_rules)),
+        ("few_shots", len(few_shot_block)),
+        ("node", len(node_block)),
+        ("candidate_answer", len(candidate_answer)),
+    ]
+    total_chars = sum(c for _, c in parts)
+    formatted = ", ".join(
+        f"{name}={chars}ch(~{round(chars / 4)}tok,{chars * 100 // max(total_chars, 1)}%)"
+        for name, chars in parts
+    )
+    print(f"  prompt_breakdown: {formatted}")
+
+
+def _print_rate_limit_summary(headers: dict[str, str]) -> None:
+    if not headers:
+        return
+    print("  rate_limit_headers:")
+    for key in sorted(headers):
+        print(f"    {key}: {headers[key]}")
+    req_lim = headers.get("x-ratelimit-limit-requests")
+    req_rem = headers.get("x-ratelimit-remaining-requests")
+    tok_lim = headers.get("x-ratelimit-limit-tokens")
+    tok_rem = headers.get("x-ratelimit-remaining-tokens")
+    print(
+        f"  rate_limit_note: requests={req_rem}/{req_lim} (check reset header for daily vs min), "
+        f"tokens={tok_rem}/{tok_lim} (Groq reports RPD on requests and TPM on tokens)"
+    )
+
+
 async def _run_one(
     chain: LlmChain,
     answer: str,
     max_words: int,
     opener: str,
-) -> tuple[str, str]:
+) -> tuple[str, str, StreamMeta]:
     messages = build_messages(
         node=SAMPLE_WEBHOOK_NODE,
         suggested_state="CLARIFY",
         history=[],
         candidate_answer=answer,
         opener=opener,
+        non_answer=is_non_answer(answer),
     )
     stream = await chain.start_stream(messages)
     parser = ReplyParser(suggested_state="CLARIFY")
@@ -261,7 +321,7 @@ async def _run_one(
                     chunks.append(speakable)
     finally:
         await stream.aclose()
-    return parser.state or "CLARIFY", " ".join(chunks)
+    return parser.state or "CLARIFY", " ".join(chunks), stream.meta
 
 
 async def run_eval(
@@ -287,8 +347,10 @@ async def run_eval(
         model_checks: list[dict[str, bool]] = []
         opener_history: list[str] = []
         observed_openers: list[str] = []
+        printed_rate_limits = False
         errors = 0
         call_num = 0
+        _print_prompt_size_breakdown(CANDIDATE_ANSWERS[0][1])
         try:
             for label, answer in CANDIDATE_ANSWERS:
                 for run_idx in range(1, RUNS_PER_ANSWER + 1):
@@ -296,7 +358,7 @@ async def run_eval(
                         await asyncio.sleep(delay_s)
                     call_num += 1
                     chosen_opener = choose_opener("CLARIFY", opener_history)
-                    result: tuple[str, str] | None = None
+                    result: tuple[str, str, StreamMeta] | None = None
                     last_exc: Exception | None = None
                     for attempt in range(2):
                         try:
@@ -304,6 +366,14 @@ async def run_eval(
                             break
                         except Exception as exc:
                             last_exc = exc
+                            if (
+                                not printed_rate_limits
+                                and isinstance(exc, LlmUnavailableError)
+                                and exc.last_meta is not None
+                                and exc.last_meta.rate_limit_headers
+                            ):
+                                _print_rate_limit_summary(exc.last_meta.rate_limit_headers)
+                                printed_rate_limits = True
                             if attempt == 0 and retry_on_429 and is_rate_limited(exc):
                                 raw_wait = (
                                     exc.retry_after_seconds
@@ -323,10 +393,19 @@ async def run_eval(
                     if result is None:
                         errors += 1
                         reason = format_error_reason(last_exc or RuntimeError("unknown"))
-                        print(f"[{label} #{run_idx}] ERROR: {reason}")
+                        meta_str = (
+                            last_exc.last_meta.format_summary()
+                            if isinstance(last_exc, LlmUnavailableError)
+                            and last_exc.last_meta is not None
+                            else "no_meta"
+                        )
+                        print(f"[{label} #{run_idx}] ERROR: {reason} | {meta_str}")
                         continue
 
-                    state, reply = result
+                    state, reply, meta = result
+                    if not printed_rate_limits and meta.rate_limit_headers:
+                        _print_rate_limit_summary(meta.rate_limit_headers)
+                        printed_rate_limits = True
                     used_opener = extract_opener(reply)
                     observed_openers.append(used_opener)
                     opener_history.append(used_opener)
@@ -344,7 +423,8 @@ async def run_eval(
                     status = "PASS" if not failed else f"FAIL({','.join(failed)})"
                     print(
                         f"[{label} #{run_idx}] {state} | req_op={chosen_opener or '<none>'!r} | "
-                        f"got_op={used_opener or '<none>'!r} | {status} | {reply}"
+                        f"got_op={used_opener or '<none>'!r} | {meta.format_summary()} | "
+                        f"{status} | {reply}"
                     )
         finally:
             await chain.aclose()
