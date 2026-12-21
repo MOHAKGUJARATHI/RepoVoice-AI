@@ -103,3 +103,38 @@ def test_settings_invalid_tts_sample_rate_rejected(
     monkeypatch.setenv("TTS_SAMPLE_RATE", "22050")
     with pytest.raises(ValidationError):
         Settings()
+
+
+def test_settings_validates_tts_engine_voice_prefix_and_fallback(
+    monkeypatch: MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """TTS_VOICE must match TTS_ENGINE prefix and TTS_FALLBACK_VOICE must be Aura."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TTS_ENGINE", "flux")
+    monkeypatch.setenv("TTS_VOICE", "aura-2-thalia-en")
+    with pytest.raises(ValidationError, match="expected prefix 'flux-'"):
+        Settings()
+
+    monkeypatch.setenv("TTS_ENGINE", "aura")
+    monkeypatch.setenv("TTS_VOICE", "flux-naveen-en")
+    with pytest.raises(ValidationError, match="expected prefix 'aura-'"):
+        Settings()
+
+    monkeypatch.setenv("TTS_ENGINE", "flux")
+    monkeypatch.setenv("TTS_VOICE", "flux-naveen-en")
+    monkeypatch.setenv("TTS_FALLBACK_VOICE", "flux-haley-en")
+    with pytest.raises(ValidationError, match="Aura model string"):
+        Settings()
+
+    monkeypatch.setenv("TTS_FALLBACK_VOICE", "aura-2-thalia-en")
+    monkeypatch.setenv("TTS_SPEED", "0.55")
+    ok = Settings()
+    assert ok.tts_engine == "flux"
+    assert ok.tts_voice == "flux-naveen-en"
+    assert ok.tts_fallback_voice == "aura-2-thalia-en"
+    assert ok.tts_speed == 0.55
+
+    monkeypatch.setenv("TTS_SPEED", "0.45")
+    with pytest.raises(ValidationError, match=r"0\.5 and 1\.5 for Flux"):
+        Settings()
