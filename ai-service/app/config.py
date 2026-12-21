@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     cartesia_api_key: SecretStr | None = None
 
     tts_provider: str = "deepgram"
+    tts_voice: str | None = None
 
     stt_model: str | None = None
     stt_language: str | None = None

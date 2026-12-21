@@ -22,6 +22,8 @@ class TurnTimer:
     stt_final: float | None = None
     llm_first_token: float | None = None
     llm_first_chunk: float | None = None
+    tts_first_chunk_sent: float | None = None
+    tts_first_byte: float | None = None
     first_audio_sent: float | None = None
 
     def mark_end_of_speech(self, ts: float | None = None) -> None:
@@ -39,6 +41,14 @@ class TurnTimer:
     def mark_llm_first_chunk(self, ts: float | None = None) -> None:
         """Record monotonic timestamp when first ClauseChunker chunk is emitted."""
         self.llm_first_chunk = time.monotonic() if ts is None else ts
+
+    def mark_tts_first_chunk_sent(self, ts: float | None = None) -> None:
+        """Record monotonic timestamp when the first chunk is sent to TTS."""
+        self.tts_first_chunk_sent = time.monotonic() if ts is None else ts
+
+    def mark_tts_first_byte(self, ts: float | None = None) -> None:
+        """Record monotonic timestamp when the first audio byte arrives from TTS."""
+        self.tts_first_byte = time.monotonic() if ts is None else ts
 
     def mark_first_audio_sent(self, ts: float | None = None) -> None:
         """Record monotonic timestamp when first output audio frame is sent."""
@@ -61,13 +71,15 @@ class TurnTimer:
 
     @property
     def tts_ms(self) -> float | None:
-        """Return TTS TTFB stage duration in ms, or None if marks are missing."""
+        """Return TTS TTFB from first chunk sent to first audio byte received, or None."""
+        if self.tts_first_chunk_sent is not None and self.tts_first_byte is not None:
+            return _diff_ms(self.tts_first_chunk_sent, self.tts_first_byte)
         return _diff_ms(self.llm_first_token, self.first_audio_sent)
 
     @property
     def total_ms(self) -> float | None:
-        """Return end-of-speech to first-audio-sent latency in ms, or None if missing."""
-        return _diff_ms(self.end_of_speech, self.first_audio_sent)
+        """Return signed end-of-speech to first-audio-sent latency in ms, or None."""
+        return _signed_diff_ms(self.end_of_speech, self.first_audio_sent)
 
     def to_latency_payload(self) -> dict[str, str | float | None]:
         """Build the JSON-serializable server latency message."""

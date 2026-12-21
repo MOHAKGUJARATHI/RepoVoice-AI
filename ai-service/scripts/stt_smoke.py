@@ -5,8 +5,11 @@ import asyncio
 import json
 import struct
 import sys
+import time
+import wave
 from contextlib import suppress
 from pathlib import Path
+from typing import cast
 
 import httpx
 from websockets.asyncio.client import ClientConnection
@@ -32,7 +35,8 @@ TRAILING_SILENCE_SECONDS = 1.5
 TRAILING_SILENCE_BYTES = int(SAMPLE_RATE_HZ * 2 * CHANNELS * TRAILING_SILENCE_SECONDS)
 SILENCE_THRESHOLD = 300
 KEEP_TRAILING_MS = 50
-RECEIVE_TIMEOUT_S = 15.0
+RECEIVE_TIMEOUT_S = 20.0
+REPLY_WAV_PATH = _AI_SERVICE_ROOT / "tmp_audio" / "stt_smoke_reply.wav"
 
 
 def trim_trailing_silence(
@@ -57,6 +61,15 @@ def trim_trailing_silence(
     return struct.pack(f"<{end_idx}h", *samples[:end_idx])
 
 
+def _write_wav(path: Path, pcm: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(CHANNELS)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE_HZ)
+        wf.writeframes(pcm)
+
+
 async def fetch_tts_pcm(api_key: str, text: str) -> bytes:
     """Fetch 16 kHz mono linear16 raw PCM from Deepgram TTS REST API.
 
@@ -78,47 +91,115 @@ async def fetch_tts_pcm(api_key: str, text: str) -> bytes:
         return resp.content
 
 
+async def _send_barge_in_later(ws: ClientConnection, delay_ms: int, sent_flag: list[bool]) -> None:
+    await asyncio.sleep(delay_ms / 1000.0)
+    await ws.send(json.dumps({"type": "barge_in"}))
+    sent_flag.append(True)
+    print(f"barge_in_sent_after_ms: {delay_ms}")
+
+
 async def _receive_events(
     ws: ClientConnection,
     done_event: asyncio.Event,
-) -> tuple[int, str | None, list[str], str | None, str | None, str | None]:
+    eos_sent_ts: list[float],
+    barge_in_after_ms: int | None,
+) -> dict[str, object]:
     interim_count = 0
     final_utterance: str | None = None
     reply_chunks: list[str] = []
     reply_done_msg: str | None = None
     latency_msg: str | None = None
-    error_msg: str | None = None
+    audio_start_msg: str | None = None
+    audio_end_msg: str | None = None
+    error_msgs: list[str] = []
+    statuses: list[str] = []
+    reply_pcm = bytearray()
+    first_audio_ts: float | None = None
+    barge_in_task: asyncio.Task[None] | None = None
+    barge_in_sent: list[bool] = []
+    frames_after_barge_in = 0
 
-    while not done_event.is_set():
-        raw_msg = await asyncio.wait_for(ws.recv(), timeout=RECEIVE_TIMEOUT_S)
-        if isinstance(raw_msg, bytes):
-            continue
-        parsed = json.loads(raw_msg)
-        msg_type = parsed.get("type")
-        if msg_type == "transcript" and parsed.get("final") is False:
-            interim_count += 1
-        elif msg_type == "utterance":
-            text = parsed.get("text")
-            if isinstance(text, str):
-                final_utterance = text
-        elif msg_type == "reply_chunk":
-            reply_chunks.append(raw_msg)
-        elif msg_type == "reply_done":
-            reply_done_msg = raw_msg
-        elif msg_type == "latency":
-            latency_msg = raw_msg
-            if final_utterance is not None:
-                done_event.set()
-                break
-        elif msg_type == "error":
-            error_msg = raw_msg
-            done_event.set()
-            break
+    try:
+        while not done_event.is_set():
+            raw_msg = await asyncio.wait_for(ws.recv(), timeout=RECEIVE_TIMEOUT_S)
+            if isinstance(raw_msg, bytes):
+                if first_audio_ts is None:
+                    first_audio_ts = time.monotonic()
+                    if barge_in_after_ms is not None and barge_in_task is None:
+                        barge_in_task = asyncio.create_task(
+                            _send_barge_in_later(ws, barge_in_after_ms, barge_in_sent)
+                        )
+                if barge_in_sent:
+                    frames_after_barge_in += 1
+                reply_pcm.extend(raw_msg)
+                continue
 
-    return interim_count, final_utterance, reply_chunks, reply_done_msg, latency_msg, error_msg
+            parsed = json.loads(raw_msg)
+            msg_type = parsed.get("type")
+            if msg_type == "transcript" and parsed.get("final") is False:
+                interim_count += 1
+            elif msg_type == "utterance":
+                text = parsed.get("text")
+                if isinstance(text, str):
+                    final_utterance = text
+            elif msg_type == "reply_chunk":
+                reply_chunks.append(raw_msg)
+            elif msg_type == "reply_done":
+                reply_done_msg = raw_msg
+            elif msg_type == "audio_start":
+                audio_start_msg = raw_msg
+            elif msg_type == "audio_end":
+                audio_end_msg = raw_msg
+            elif msg_type == "latency":
+                latency_msg = raw_msg
+            elif msg_type == "error":
+                error_msgs.append(raw_msg)
+                if parsed.get("code") == "stt_unavailable":
+                    done_event.set()
+                    break
+            elif msg_type == "status":
+                state = str(parsed.get("state"))
+                statuses.append(state)
+                if state == "listening" and (
+                    audio_end_msg is not None
+                    or (latency_msg is not None and audio_start_msg is None)
+                    or barge_in_sent
+                ):
+                    done_event.set()
+                    break
+    finally:
+        if barge_in_task is not None and not barge_in_task.done():
+            barge_in_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await barge_in_task
+
+    client_ttfb_ms: float | None = None
+    if eos_sent_ts and first_audio_ts is not None:
+        client_ttfb_ms = round((first_audio_ts - eos_sent_ts[0]) * 1000.0, 1)
+
+    return {
+        "interim_count": interim_count,
+        "final_utterance": final_utterance,
+        "reply_chunks": reply_chunks,
+        "reply_done_msg": reply_done_msg,
+        "audio_start_msg": audio_start_msg,
+        "audio_end_msg": audio_end_msg,
+        "latency_msg": latency_msg,
+        "error_msgs": error_msgs,
+        "statuses": statuses,
+        "reply_pcm": bytes(reply_pcm),
+        "client_ttfb_ms": client_ttfb_ms,
+        "barge_in_sent": bool(barge_in_sent),
+        "frames_after_barge_in": frames_after_barge_in,
+    }
 
 
-async def run_smoke(*, send_end_of_speech: bool = True, sentence: str = TEST_SENTENCE) -> None:
+async def run_smoke(
+    *,
+    send_end_of_speech: bool = True,
+    sentence: str = TEST_SENTENCE,
+    barge_in_after_ms: int | None = None,
+) -> None:
     """Stream trimmed Deepgram TTS PCM + silence through local /ws/interview/{session_id}."""
     settings = get_settings()
     secret = (
@@ -165,7 +246,10 @@ async def run_smoke(*, send_end_of_speech: bool = True, sentence: str = TEST_SEN
         print(f"status_msg: {start_ack}")
 
         done_event = asyncio.Event()
-        recv_task = asyncio.create_task(_receive_events(ws, done_event))
+        eos_sent_ts: list[float] = []
+        recv_task = asyncio.create_task(
+            _receive_events(ws, done_event, eos_sent_ts, barge_in_after_ms)
+        )
         try:
             for frame in speech_frames:
                 if done_event.is_set():
@@ -174,6 +258,7 @@ async def run_smoke(*, send_end_of_speech: bool = True, sentence: str = TEST_SEN
                 await asyncio.sleep(FRAME_DURATION_MS / 1000.0)
 
             if send_end_of_speech and not done_event.is_set():
+                eos_sent_ts.append(time.monotonic())
                 await ws.send(json.dumps({"type": "end_of_speech"}))
 
             for frame in silence_frames:
@@ -182,14 +267,7 @@ async def run_smoke(*, send_end_of_speech: bool = True, sentence: str = TEST_SEN
                 await ws.send(frame)
                 await asyncio.sleep(FRAME_DURATION_MS / 1000.0)
 
-            (
-                interim_count,
-                final_utterance,
-                reply_chunks,
-                reply_done_msg,
-                latency_msg,
-                error_msg,
-            ) = await asyncio.wait_for(recv_task, timeout=RECEIVE_TIMEOUT_S)
+            result = await asyncio.wait_for(recv_task, timeout=RECEIVE_TIMEOUT_S)
         finally:
             if not recv_task.done():
                 recv_task.cancel()
@@ -198,11 +276,14 @@ async def run_smoke(*, send_end_of_speech: bool = True, sentence: str = TEST_SEN
             with suppress(Exception):
                 await ws.send(json.dumps({"type": "end"}))
 
-    if error_msg is not None:
-        print(f"error_msg: {error_msg}")
-    print(f"interim_count: {interim_count}")
-    print(f"final_utterance: {final_utterance}")
+    error_msgs = cast(list[str], result["error_msgs"])
+    for err in error_msgs:
+        print(f"error_msg: {err}")
+
+    print(f"interim_count: {result['interim_count']}")
+    print(f"final_utterance: {result['final_utterance']}")
     chunk_texts: list[str] = []
+    reply_chunks = cast(list[str], result["reply_chunks"])
     for idx, chunk in enumerate(reply_chunks, start=1):
         print(f"reply_chunk[{idx}]: {chunk}")
         chunk_text = json.loads(chunk).get("text")
@@ -210,18 +291,37 @@ async def run_smoke(*, send_end_of_speech: bool = True, sentence: str = TEST_SEN
             chunk_texts.append(chunk_text)
     if chunk_texts:
         print(f"full_reply: {' '.join(chunk_texts)}")
-    if reply_done_msg is not None:
-        print(f"reply_done: {reply_done_msg}")
+    if result["reply_done_msg"] is not None:
+        print(f"reply_done: {result['reply_done_msg']}")
+    if result["audio_start_msg"] is not None:
+        print(f"audio_start: {result['audio_start_msg']}")
+    reply_pcm = result["reply_pcm"]
+    if isinstance(reply_pcm, bytes) and reply_pcm:
+        _write_wav(REPLY_WAV_PATH, reply_pcm)
+        duration_s = round(len(reply_pcm) / (SAMPLE_RATE_HZ * 2), 2)
+        print(f"audio_bytes: {len(reply_pcm)} duration_s: {duration_s} saved_wav: {REPLY_WAV_PATH}")
+    if result["audio_end_msg"] is not None:
+        print(f"audio_end: {result['audio_end_msg']}")
+    print(f"statuses: {result['statuses']}")
+    latency_msg = result["latency_msg"]
     print(f"latency_msg: {latency_msg}")
-    if latency_msg is not None:
+    if isinstance(latency_msg, str):
         latency_data = json.loads(latency_msg)
         print(f"first_token_ms: {latency_data.get('llm_ms')}")
         print(f"first_chunk_ms: {latency_data.get('llm_first_chunk_ms')}")
+        print(f"tts_ms: {latency_data.get('tts_ms')}")
+        print(f"total_ms: {latency_data.get('total_ms')}")
+    print(f"client_eos_to_first_audio_ms: {result['client_ttfb_ms']}")
+    if barge_in_after_ms is not None:
+        print(
+            f"barge_in_sent: {result['barge_in_sent']} "
+            f"frames_after_barge_in: {result['frames_after_barge_in']}"
+        )
 
 
 def main() -> None:
-    """Entrypoint for streaming STT smoke check."""
-    parser = argparse.ArgumentParser(description="Streaming STT smoke test")
+    """Entrypoint for streaming STT+LLM+TTS smoke check."""
+    parser = argparse.ArgumentParser(description="Streaming STT+LLM+TTS smoke test")
     parser.add_argument(
         "--no-end-of-speech",
         action="store_true",
@@ -233,11 +333,18 @@ def main() -> None:
         default=TEST_SENTENCE,
         help="Override the test sentence synthesized via Deepgram TTS.",
     )
+    parser.add_argument(
+        "--barge-in-after-ms",
+        type=int,
+        default=None,
+        help="Send barge_in N ms after receiving the first binary audio frame.",
+    )
     args = parser.parse_args()
     asyncio.run(
         run_smoke(
             send_end_of_speech=not bool(args.no_end_of_speech),
             sentence=str(args.sentence),
+            barge_in_after_ms=args.barge_in_after_ms,
         )
     )
 

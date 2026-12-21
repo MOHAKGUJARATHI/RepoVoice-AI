@@ -58,3 +58,23 @@ def test_turn_timer_stt_ms_is_signed_and_unclamped() -> None:
     timer.mark_end_of_speech(10.125)
     assert timer.stt_ms == -125.0
     assert timer.to_latency_payload()["stt_ms"] == -125.0
+
+
+def test_turn_timer_tts_first_chunk_and_first_byte_and_signed_total() -> None:
+    """tts_ms measures tts_first_chunk_sent -> tts_first_byte; total_ms is signed."""
+    timer = TurnTimer()
+    timer.mark_end_of_speech(10.000)
+    timer.mark_stt_final(10.300)
+    timer.mark_llm_first_token(10.750)
+    timer.mark_llm_first_chunk(10.800)
+    timer.mark_tts_first_chunk_sent(10.810)
+    timer.mark_tts_first_byte(11.160)
+    timer.mark_first_audio_sent(11.165)
+
+    assert timer.tts_ms == 350.0
+    assert timer.total_ms == 1165.0
+
+    neg_timer = TurnTimer()
+    neg_timer.mark_first_audio_sent(10.000)
+    neg_timer.mark_end_of_speech(10.050)
+    assert neg_timer.total_ms == -50.0
