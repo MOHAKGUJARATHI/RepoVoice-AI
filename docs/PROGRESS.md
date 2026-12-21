@@ -12,9 +12,11 @@
 | T2.1 | voice WS skeleton | done | |
 | T2.2 | streaming STT integration | done | |
 | T2.3 | hardcoded graph + live LLM turn | done | |
-| T2.4 | streaming TTS integration | todo | |
+| T2.4 | streaming TTS integration | done | |
 | T2.5 | client VAD + echo handling | todo | |
-| T2.6 | pre-warm connections in the lobby (STT socket, LLM keepalive) | todo | |
+| T2.6 | pre-warm connections in the lobby (STT socket, TTS socket, LLM keepalive) | todo | |
+| T2.7 | prompt-tuning follow-ups: normalize opener extraction ("Okay," equals "Okay."), add supportive_when_nonanswer check (non-answers should get a supportive clause and an EASIER question), print first_chunk_ms and reasoning tokens per run in llm_eval | todo | |
+| T2.8 | pre-synthesized audio cache and backchannel clips | todo | |
 
 ## Log
 - 2026-12-18: T0.1 ai-service scaffold done (FastAPI /health, pydantic-settings config, ruff, pyright strict, pytest).
@@ -33,3 +35,4 @@
 - 2026-12-19: T2.2 streaming Deepgram STT done (DeepgramSttSession, UtteranceAssembler, signed stt_ms, ws_handler injection, stt_smoke.py, 54 pytest tests).
 - 2026-12-19: T2.3 streaming LLM reply done (shared Groq/Gemini providers, LlmChain failover+cooldown, ReplyParser, ClauseChunker, prompts with untrusted delimiters, ws_handler wiring, llm_smoke.py, 88 pytest tests; live stt_ms=313.0ms, llm_ms=547.0ms).
 - 2026-12-19: Added T2.6 (pre-warm STT socket and LLM keepalive in lobby) to backlog after observing first-run `stt_ms` outlier of `1344 ms` vs `390-406 ms` warm.
+- 2026-12-21: T2.4 streaming Deepgram Aura TTS done (`DeepgramTtsSession`, `FlushBudget` guard at 16/60s, `to_speakable` vs `to_caption_text`, `audio_start`/`audio_end`, `barge_in` via `Clear`, `tts_smoke.py`, `tts_voice_samples.py`, 134 pytest tests; live `total_ms` `1297.0-1500.0 ms`, `tts_ms=328.0 ms`, warm TTS median `406.0 ms` / P90 `549.8 ms`). Updated T2.6 to include TTS socket; added T2.7 and T2.8 to backlog.
