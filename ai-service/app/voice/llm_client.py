@@ -22,6 +22,17 @@ DEFAULT_MAX_OUTPUT_TOKENS = 256
 class LlmUnavailableError(RuntimeError):
     """Raised when every model in the LLM failover chain fails or is cooling down."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        reasons: tuple[str, ...] = (),
+        retry_after_seconds: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reasons = reasons
+        self.retry_after_seconds = retry_after_seconds
+
 
 @dataclass(frozen=True)
 class LlmChainEntry:
@@ -193,11 +204,27 @@ class LlmChain:
     async def start_stream(self, messages: list[ChatMessage]) -> ActiveLlmStream:
         """Try chain entries until the first token arrives; never switch after first token."""
         if not self._entries:
-            raise LlmUnavailableError("No LLM entries configured")
+            raise LlmUnavailableError(
+                "No LLM entries configured",
+                reasons=("no_entries_configured",),
+            )
+
+        reasons: list[str] = []
+        min_retry_after: float | None = None
+
+        def _track_retry_after(seconds: float | None) -> None:
+            nonlocal min_retry_after
+            if seconds is None or seconds <= 0.0:
+                return
+            if min_retry_after is None or seconds < min_retry_after:
+                min_retry_after = seconds
 
         for idx, entry in enumerate(self._entries):
-            if self.cooldown_remaining(entry) > 0.0:
+            remaining = self.cooldown_remaining(entry)
+            if remaining > 0.0:
                 logger.info("llm_skip_cooldown provider=%s model=%s", entry.provider, entry.model)
+                reasons.append(f"{entry.provider}:{entry.model}=cooldown({remaining:.1f}s)")
+                _track_retry_after(remaining)
                 continue
 
             if idx in self._simulate_429_indices:
@@ -208,6 +235,8 @@ class LlmChain:
                     entry.provider,
                     entry.model,
                 )
+                reasons.append(f"{entry.provider}:{entry.model}=simulated_429")
+                _track_retry_after(DEFAULT_COOLDOWN_SECONDS)
                 continue
 
             t_start = self._clock()
@@ -223,6 +252,7 @@ class LlmChain:
                     entry.provider,
                     entry.model,
                 )
+                reasons.append(f"{entry.provider}:{entry.model}=empty_stream")
                 continue
             except TimeoutError:
                 await _safe_aclose(stream_iter)
@@ -230,6 +260,9 @@ class LlmChain:
                     "llm_failover provider=%s model=%s reason=first_token_timeout",
                     entry.provider,
                     entry.model,
+                )
+                reasons.append(
+                    f"{entry.provider}:{entry.model}=timeout({self._first_token_timeout_s:.2f}s)"
                 )
                 continue
             except ProviderStreamError as exc:
@@ -241,6 +274,19 @@ class LlmChain:
                         entry.provider,
                         entry.model,
                     )
+                    wait_s = (
+                        exc.retry_after_seconds
+                        if exc.retry_after_seconds is not None
+                        else DEFAULT_COOLDOWN_SECONDS
+                    )
+                    if exc.retry_after_seconds is not None:
+                        reasons.append(
+                            f"{entry.provider}:{entry.model}=http_429"
+                            f"(retry_after={exc.retry_after_seconds:.1f}s)"
+                        )
+                    else:
+                        reasons.append(f"{entry.provider}:{entry.model}=http_429")
+                    _track_retry_after(wait_s)
                     continue
                 if 500 <= exc.status_code < 600:
                     logger.info(
@@ -249,6 +295,7 @@ class LlmChain:
                         entry.model,
                         exc.status_code,
                     )
+                    reasons.append(f"{entry.provider}:{entry.model}=http_{exc.status_code}")
                     continue
                 logger.info(
                     "llm_failover provider=%s model=%s reason=http_%d",
@@ -256,14 +303,16 @@ class LlmChain:
                     entry.model,
                     exc.status_code,
                 )
+                reasons.append(f"{entry.provider}:{entry.model}=http_{exc.status_code}")
                 continue
-            except httpx.TransportError:
+            except httpx.TransportError as exc:
                 await _safe_aclose(stream_iter)
                 logger.info(
                     "llm_failover provider=%s model=%s reason=transport_error",
                     entry.provider,
                     entry.model,
                 )
+                reasons.append(f"{entry.provider}:{entry.model}={type(exc).__name__}")
                 continue
 
             first_token_ms = round(max(0.0, (self._clock() - t_start) * 1000.0), 2)
@@ -281,7 +330,12 @@ class LlmChain:
                 _iterator=stream_iter,
             )
 
-        raise LlmUnavailableError("All configured LLM models failed or are in cooldown")
+        summary = "; ".join(reasons)
+        raise LlmUnavailableError(
+            f"All configured LLM models failed or are in cooldown: {summary}",
+            reasons=tuple(reasons),
+            retry_after_seconds=min_retry_after,
+        )
 
     async def aclose(self) -> None:
         """Close the underlying shared HTTP client."""

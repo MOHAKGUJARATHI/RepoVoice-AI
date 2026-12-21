@@ -14,6 +14,7 @@ from pydantic import BaseModel, ValidationError
 from app.config import Settings
 from app.providers import ChatMessage
 from app.voice.llm_client import LlmUnavailableError
+from app.voice.openers import choose_opener, extract_opener
 from app.voice.prompts import MAX_HISTORY_TURNS, build_messages
 from app.voice.reply_parser import ClauseChunker, ReplyParser, ReplyState
 from app.voice.sample_node import SAMPLE_WEBHOOK_NODE
@@ -150,14 +151,17 @@ async def _run_llm_turn(
     timer: TurnTimer,
     llm_chain: LlmChainProtocol,
     history: list[ChatMessage],
+    opener_history: list[str],
     max_reply_words: int,
 ) -> None:
     """Stream one LLM reply turn and append the exchange to bounded session history."""
+    chosen_opener = choose_opener(_PLACEHOLDER_SUGGESTED_STATE, opener_history)
     messages = build_messages(
         node=SAMPLE_WEBHOOK_NODE,
         suggested_state=_PLACEHOLDER_SUGGESTED_STATE,
         history=history,
         candidate_answer=candidate_text,
+        opener=chosen_opener,
     )
     try:
         stream = await llm_chain.start_stream(messages)
@@ -223,6 +227,9 @@ async def _run_llm_turn(
         history.append(ChatMessage(role="assistant", content=f"{final_state}|{reply_text}"))
         if len(history) > MAX_HISTORY_TURNS:
             del history[: len(history) - MAX_HISTORY_TURNS]
+        opener_history.append(extract_opener(reply_text))
+        if len(opener_history) > MAX_HISTORY_TURNS:
+            del opener_history[: len(opener_history) - MAX_HISTORY_TURNS]
 
 
 async def _read_stt_events(
@@ -234,6 +241,7 @@ async def _read_stt_events(
     stt_failed_event: asyncio.Event,
     llm_chain: LlmChainProtocol | None,
     history: list[ChatMessage],
+    opener_history: list[str],
     max_reply_words: int,
 ) -> None:
     interim_count = 0
@@ -276,6 +284,7 @@ async def _read_stt_events(
                         timer=timer,
                         llm_chain=llm_chain,
                         history=history,
+                        opener_history=opener_history,
                         max_reply_words=max_reply_words,
                     )
             else:
@@ -394,6 +403,7 @@ async def handle_interview_ws(
     stt_failed_event = asyncio.Event()
     marks = _TurnMarks()
     history: list[ChatMessage] = []
+    opener_history: list[str] = []
 
     try:
         await websocket.accept()
@@ -522,6 +532,7 @@ async def handle_interview_ws(
                                 stt_failed_event=stt_failed_event,
                                 llm_chain=llm_chain,
                                 history=history,
+                                opener_history=opener_history,
                                 max_reply_words=settings.llm_max_reply_words,
                             )
                         )
