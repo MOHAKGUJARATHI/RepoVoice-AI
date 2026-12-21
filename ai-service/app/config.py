@@ -55,6 +55,7 @@ class Settings(BaseSettings):
     client_port: int = 5173
     client_origin: str = "http://localhost:5173"
     ws_token_ttl_seconds: int = 60
+    dev_token_endpoint: bool = False
     server_port: int = 4000
     ai_service_port: int = 8000
 
