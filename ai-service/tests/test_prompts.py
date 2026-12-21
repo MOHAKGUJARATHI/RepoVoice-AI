@@ -52,17 +52,41 @@ def test_build_messages_caps_history_at_six_turns() -> None:
 
 
 def test_system_prompt_contains_human_spoken_rules() -> None:
-    """System prompt forbids restating openers, multiple questions, and raw file paths."""
+    """System prompt enforces human rules, anti-leakage, non-answer guidance, and no openers."""
     messages = build_messages(
         node=SAMPLE_WEBHOOK_NODE,
         suggested_state="CLARIFY",
         history=[],
         candidate_answer="For security.",
+        opener="Hm.",
     )
     sys_text = messages[0].content
+    user_text = messages[-1].content
     assert '"You said"' in sys_text
     assert '"You mentioned"' in sys_text
     assert '"You asked"' in sys_text
+    assert '"Right,"' in sys_text
+    assert '"Correct"' in sys_text
+    assert '"Exactly"' in sys_text
+    assert "expected_signals" in sys_text
+    assert '"That\'s fine."' in sys_text
+    assert "plain, complete sentences" in sys_text
     assert "exactly one question mark" in sys_text
     assert "12-25 words" in sys_text
     assert "short names" in sys_text
+
+    # No opener pool examples leaked into system prompt text.
+    for leaked in ("Hm.", "Okay.", "Mm.", "Sorry,", "Hold on,", "Okay, but", "Alright.", "Got it."):
+        assert leaked not in sys_text
+
+    # Per-turn opener instruction is passed in user message.
+    assert 'Start your reply immediately after "|" with exactly "Hm."' in user_text
+
+    empty_msgs = build_messages(
+        node=SAMPLE_WEBHOOK_NODE,
+        suggested_state="CLARIFY",
+        history=[],
+        candidate_answer="For security.",
+        opener="",
+    )
+    assert "Do not add any opener phrase" in empty_msgs[-1].content

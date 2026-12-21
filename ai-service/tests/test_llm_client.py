@@ -122,10 +122,35 @@ async def test_failover_on_5xx_connect_error_and_all_fail() -> None:
 
     fail_chain = LlmChain(_entries(), transport=httpx.MockTransport(_all_500))
     try:
-        with pytest.raises(LlmUnavailableError):
+        with pytest.raises(LlmUnavailableError) as exc_info:
             await fail_chain.start_stream(msgs)
+        err = exc_info.value
+        assert len(err.reasons) == 3
+        assert "groq:groq-primary=http_500" in err.reasons
+        assert "groq:groq-secondary=http_500" in err.reasons
+        assert "gemini:gemini-fallback=http_500" in err.reasons
+        assert "secret-groq-key" not in str(err)
+        assert "secret-gemini-key" not in str(err)
     finally:
         await fail_chain.aclose()
+
+
+async def test_429_sets_retry_after_on_unavailable_error() -> None:
+    """When all entries return 429, LlmUnavailableError reports retry_after_seconds and reason."""
+
+    def _all_429(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, headers={"Retry-After": "9"})
+
+    chain = LlmChain(_entries()[:1], transport=httpx.MockTransport(_all_429))
+    try:
+        with pytest.raises(LlmUnavailableError) as exc_info:
+            await chain.start_stream([ChatMessage(role="user", content="secret answer")])
+        err = exc_info.value
+        assert err.retry_after_seconds == 9.0
+        assert err.reasons == ("groq:groq-primary=http_429(retry_after=9.0s)",)
+        assert "secret answer" not in str(err)
+    finally:
+        await chain.aclose()
 
 
 async def test_failover_on_first_token_timeout() -> None:
