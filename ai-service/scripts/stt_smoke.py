@@ -20,7 +20,10 @@ if str(_AI_SERVICE_ROOT) not in sys.path:
 from app.config import get_settings  # noqa: E402
 from app.voice.ws_auth import mint_ws_token  # noqa: E402
 
-TEST_SENTENCE = "Tell me about the payment webhook in your project."
+TEST_SENTENCE = (
+    "I parse the body with express dot json first, "
+    "then I verify the signature using the secret from the environment."
+)
 SAMPLE_RATE_HZ = 16000
 CHANNELS = 1
 FRAME_DURATION_MS = 20
@@ -78,9 +81,11 @@ async def fetch_tts_pcm(api_key: str, text: str) -> bytes:
 async def _receive_events(
     ws: ClientConnection,
     done_event: asyncio.Event,
-) -> tuple[int, str | None, str | None, str | None]:
+) -> tuple[int, str | None, list[str], str | None, str | None, str | None]:
     interim_count = 0
     final_utterance: str | None = None
+    reply_chunks: list[str] = []
+    reply_done_msg: str | None = None
     latency_msg: str | None = None
     error_msg: str | None = None
 
@@ -96,6 +101,10 @@ async def _receive_events(
             text = parsed.get("text")
             if isinstance(text, str):
                 final_utterance = text
+        elif msg_type == "reply_chunk":
+            reply_chunks.append(raw_msg)
+        elif msg_type == "reply_done":
+            reply_done_msg = raw_msg
         elif msg_type == "latency":
             latency_msg = raw_msg
             if final_utterance is not None:
@@ -106,10 +115,10 @@ async def _receive_events(
             done_event.set()
             break
 
-    return interim_count, final_utterance, latency_msg, error_msg
+    return interim_count, final_utterance, reply_chunks, reply_done_msg, latency_msg, error_msg
 
 
-async def run_smoke(*, send_end_of_speech: bool = True) -> None:
+async def run_smoke(*, send_end_of_speech: bool = True, sentence: str = TEST_SENTENCE) -> None:
     """Stream trimmed Deepgram TTS PCM + silence through local /ws/interview/{session_id}."""
     settings = get_settings()
     secret = (
@@ -127,7 +136,7 @@ async def run_smoke(*, send_end_of_speech: bool = True) -> None:
     if not dg_key:
         raise RuntimeError("DEEPGRAM_API_KEY is required to run stt_smoke.py")
 
-    raw_pcm = await fetch_tts_pcm(dg_key, TEST_SENTENCE)
+    raw_pcm = await fetch_tts_pcm(dg_key, sentence)
     speech_pcm = trim_trailing_silence(raw_pcm)
     silence_pcm = b"\x00" * TRAILING_SILENCE_BYTES
     speech_frames = [
@@ -173,9 +182,14 @@ async def run_smoke(*, send_end_of_speech: bool = True) -> None:
                 await ws.send(frame)
                 await asyncio.sleep(FRAME_DURATION_MS / 1000.0)
 
-            interim_count, final_utterance, latency_msg, error_msg = await asyncio.wait_for(
-                recv_task, timeout=RECEIVE_TIMEOUT_S
-            )
+            (
+                interim_count,
+                final_utterance,
+                reply_chunks,
+                reply_done_msg,
+                latency_msg,
+                error_msg,
+            ) = await asyncio.wait_for(recv_task, timeout=RECEIVE_TIMEOUT_S)
         finally:
             if not recv_task.done():
                 recv_task.cancel()
@@ -188,7 +202,21 @@ async def run_smoke(*, send_end_of_speech: bool = True) -> None:
         print(f"error_msg: {error_msg}")
     print(f"interim_count: {interim_count}")
     print(f"final_utterance: {final_utterance}")
+    chunk_texts: list[str] = []
+    for idx, chunk in enumerate(reply_chunks, start=1):
+        print(f"reply_chunk[{idx}]: {chunk}")
+        chunk_text = json.loads(chunk).get("text")
+        if isinstance(chunk_text, str):
+            chunk_texts.append(chunk_text)
+    if chunk_texts:
+        print(f"full_reply: {' '.join(chunk_texts)}")
+    if reply_done_msg is not None:
+        print(f"reply_done: {reply_done_msg}")
     print(f"latency_msg: {latency_msg}")
+    if latency_msg is not None:
+        latency_data = json.loads(latency_msg)
+        print(f"first_token_ms: {latency_data.get('llm_ms')}")
+        print(f"first_chunk_ms: {latency_data.get('llm_first_chunk_ms')}")
 
 
 def main() -> None:
@@ -199,8 +227,19 @@ def main() -> None:
         action="store_true",
         help="Skip sending end_of_speech to measure raw Deepgram endpointing.",
     )
+    parser.add_argument(
+        "--sentence",
+        type=str,
+        default=TEST_SENTENCE,
+        help="Override the test sentence synthesized via Deepgram TTS.",
+    )
     args = parser.parse_args()
-    asyncio.run(run_smoke(send_end_of_speech=not bool(args.no_end_of_speech)))
+    asyncio.run(
+        run_smoke(
+            send_end_of_speech=not bool(args.no_end_of_speech),
+            sentence=str(args.sentence),
+        )
+    )
 
 
 if __name__ == "__main__":

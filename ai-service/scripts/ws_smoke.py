@@ -7,6 +7,7 @@ import struct
 import sys
 from pathlib import Path
 
+import httpx
 from websockets.asyncio.client import connect as ws_connect
 from websockets.typing import Origin
 
@@ -51,6 +52,15 @@ async def run_smoke() -> None:
     )
     if not secret:
         raise RuntimeError("SERVICE_TOKEN is required in environment/.env to run ws_smoke.py")
+
+    health_url = f"http://127.0.0.1:{settings.ai_service_port}/health"
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        resp = await client.get(health_url)
+        resp.raise_for_status()
+        health_data = resp.json()
+    if health_data.get("voice_mode") == "stt":
+        print("server is in STT mode, loopback is disabled; use scripts/stt_smoke.py")
+        raise SystemExit(1)
 
     session_id = "smoke-session"
     token = mint_ws_token(

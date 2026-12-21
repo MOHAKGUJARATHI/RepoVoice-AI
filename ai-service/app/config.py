@@ -26,7 +26,10 @@ class Settings(BaseSettings):
     stt_utterance_end_ms: int = 1000
 
     live_llm_model: str | None = None
+    live_llm_model_secondary: str | None = None
     fallback_llm_model: str | None = None
+    llm_first_token_timeout_ms: int = 1200
+    llm_max_reply_words: int = 35
     graph_builder_model: str | None = None
     grader_model: str | None = None
 
