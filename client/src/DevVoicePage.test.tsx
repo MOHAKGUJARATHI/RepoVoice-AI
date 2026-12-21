@@ -1,0 +1,154 @@
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import {
+  DevVoicePage,
+  type CaptureLike,
+  type PlayerLike,
+  type SocketLike,
+} from "./DevVoicePage";
+import type { VoiceSocketOptions } from "./voice/socket";
+
+afterEach(() => {
+  cleanup();
+});
+
+describe("DevVoicePage", () => {
+  it("renders controls, headphones reminder, and wires Start to fakes", async () => {
+    let socketOpts: VoiceSocketOptions | null = null;
+    const fakeSocket: SocketLike = {
+      connect: vi.fn(() => Promise.resolve()),
+      sendAudio: vi.fn(),
+      sendEndOfSpeech: vi.fn(),
+      sendBargeIn: vi.fn(),
+      close: vi.fn(),
+    };
+    const fakeCapture: CaptureLike = {
+      start: vi.fn(() => Promise.resolve()),
+      setRedemptionMs: vi.fn(),
+      stop: vi.fn(() => Promise.resolve()),
+    };
+    const fakePlayer: PlayerLike = {
+      unlock: vi.fn(() => Promise.resolve()),
+      configure: vi.fn(),
+      setStartBufferMs: vi.fn(),
+      enqueue: vi.fn(),
+      stop: vi.fn(),
+      isPlaying: () => false,
+      getFirstPlaybackStartMs: () => 1950,
+      getPostGapPlaybackStartMs: () => null,
+      getLastGapPrevEndMs: () => null,
+      resetTurn: vi.fn(),
+      dispose: vi.fn(() => Promise.resolve()),
+    };
+
+    render(
+      <DevVoicePage
+        createSocket={(opts) => {
+          socketOpts = opts;
+          return fakeSocket;
+        }}
+        createCapture={() => fakeCapture}
+        createPlayer={() => fakePlayer}
+      />,
+    );
+
+    expect(screen.getByText(/headphones/i)).toBeInTheDocument();
+    expect(screen.getByTestId("voice-status")).toHaveTextContent(
+      "disconnected",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => {
+      expect(fakePlayer.unlock).toHaveBeenCalledTimes(1);
+      expect(fakeCapture.start).toHaveBeenCalledTimes(1);
+      expect(fakeSocket.connect).toHaveBeenCalledTimes(1);
+    });
+
+    act(() => {
+      socketOpts?.onMessage({ type: "status", state: "listening" });
+      socketOpts?.onMessage({
+        type: "transcript",
+        text: "testing mic",
+        final: false,
+      });
+      socketOpts?.onMessage({
+        type: "reply_chunk",
+        text: "Okay.",
+        state: "CLARIFY",
+        kind: "opener",
+      });
+      socketOpts?.onMessage({
+        type: "latency_question",
+        first_question_audio_ms: 1720,
+      });
+      socketOpts?.onMessage({ type: "audio_end" });
+    });
+
+    expect(screen.getByTestId("voice-status")).toHaveTextContent("listening");
+    expect(screen.getByText("testing mic")).toBeInTheDocument();
+    expect(screen.getByText("Okay.")).toBeInTheDocument();
+    expect(screen.getByText("1720 ms")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("voice-status")).toHaveTextContent(
+        "disconnected",
+      );
+    });
+  });
+
+  it("shows a friendly error when microphone permission is denied", async () => {
+    const fakePlayer: PlayerLike = {
+      unlock: vi.fn(() => Promise.resolve()),
+      configure: vi.fn(),
+      setStartBufferMs: vi.fn(),
+      enqueue: vi.fn(),
+      stop: vi.fn(),
+      isPlaying: () => false,
+      getFirstPlaybackStartMs: () => null,
+      getPostGapPlaybackStartMs: () => null,
+      getLastGapPrevEndMs: () => null,
+      resetTurn: vi.fn(),
+      dispose: vi.fn(() => Promise.resolve()),
+    };
+    const deniedCapture: CaptureLike = {
+      start: vi.fn(() =>
+        Promise.reject(
+          new Error("Microphone permission denied. Allow mic access."),
+        ),
+      ),
+      setRedemptionMs: vi.fn(),
+      stop: vi.fn(() => Promise.resolve()),
+    };
+
+    render(
+      <DevVoicePage
+        createCapture={() => deniedCapture}
+        createPlayer={() => fakePlayer}
+        createSocket={() => ({
+          connect: vi.fn(() => Promise.resolve()),
+          sendAudio: vi.fn(),
+          sendEndOfSpeech: vi.fn(),
+          sendBargeIn: vi.fn(),
+          close: vi.fn(),
+        })}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        /Microphone permission denied/i,
+      );
+      expect(screen.getByTestId("voice-status")).toHaveTextContent("error");
+    });
+  });
+});
