@@ -1,0 +1,322 @@
+export type VoiceStatus = "listening" | "thinking" | "speaking";
+
+export interface LatencyPayload {
+  type: "latency";
+  stt_ms: number | null;
+  llm_ms: number | null;
+  llm_first_chunk_ms: number | null;
+  tts_ms: number | null;
+  opener_ms: number | null;
+  first_question_audio_ms: number | null;
+  total_ms: number | null;
+}
+
+export type ServerMessage =
+  | { type: "status"; state: VoiceStatus }
+  | { type: "transcript"; text: string; final: boolean }
+  | { type: "utterance"; text: string }
+  | { type: "reply_chunk"; text: string; state: string; kind?: "opener" }
+  | { type: "reply_done"; model: string }
+  | LatencyPayload
+  | { type: "latency_question"; first_question_audio_ms: number | null }
+  | {
+      type: "audio_start";
+      encoding: string;
+      sample_rate: number;
+      channels: number;
+    }
+  | { type: "audio_end" }
+  | { type: "error"; code: string }
+  | { type: "warning"; code: string };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function asNullableNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * Safely parse a raw WebSocket JSON frame into a typed ServerMessage union.
+ * Returns null for malformed JSON, unknown types, or invalid shapes.
+ */
+export function parseServerMessage(raw: string): ServerMessage | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed) || typeof parsed["type"] !== "string") {
+    return null;
+  }
+
+  switch (parsed["type"]) {
+    case "status": {
+      const state = parsed["state"];
+      if (
+        state === "listening" ||
+        state === "thinking" ||
+        state === "speaking"
+      ) {
+        return { type: "status", state };
+      }
+      return null;
+    }
+    case "transcript": {
+      if (
+        typeof parsed["text"] === "string" &&
+        typeof parsed["final"] === "boolean"
+      ) {
+        return {
+          type: "transcript",
+          text: parsed["text"],
+          final: parsed["final"],
+        };
+      }
+      return null;
+    }
+    case "utterance": {
+      if (typeof parsed["text"] === "string") {
+        return { type: "utterance", text: parsed["text"] };
+      }
+      return null;
+    }
+    case "reply_chunk": {
+      if (
+        typeof parsed["text"] === "string" &&
+        typeof parsed["state"] === "string"
+      ) {
+        if (parsed["kind"] === "opener") {
+          return {
+            type: "reply_chunk",
+            text: parsed["text"],
+            state: parsed["state"],
+            kind: "opener",
+          };
+        }
+        return {
+          type: "reply_chunk",
+          text: parsed["text"],
+          state: parsed["state"],
+        };
+      }
+      return null;
+    }
+    case "reply_done": {
+      if (typeof parsed["model"] === "string") {
+        return { type: "reply_done", model: parsed["model"] };
+      }
+      return null;
+    }
+    case "latency": {
+      return {
+        type: "latency",
+        stt_ms: asNullableNumber(parsed["stt_ms"]),
+        llm_ms: asNullableNumber(parsed["llm_ms"]),
+        llm_first_chunk_ms: asNullableNumber(parsed["llm_first_chunk_ms"]),
+        tts_ms: asNullableNumber(parsed["tts_ms"]),
+        opener_ms: asNullableNumber(parsed["opener_ms"]),
+        first_question_audio_ms: asNullableNumber(
+          parsed["first_question_audio_ms"],
+        ),
+        total_ms: asNullableNumber(parsed["total_ms"]),
+      };
+    }
+    case "latency_question": {
+      return {
+        type: "latency_question",
+        first_question_audio_ms: asNullableNumber(
+          parsed["first_question_audio_ms"],
+        ),
+      };
+    }
+    case "audio_start": {
+      if (
+        typeof parsed["encoding"] === "string" &&
+        typeof parsed["sample_rate"] === "number" &&
+        typeof parsed["channels"] === "number"
+      ) {
+        return {
+          type: "audio_start",
+          encoding: parsed["encoding"],
+          sample_rate: parsed["sample_rate"],
+          channels: parsed["channels"],
+        };
+      }
+      return null;
+    }
+    case "audio_end":
+      return { type: "audio_end" };
+    case "error": {
+      if (typeof parsed["code"] === "string") {
+        return { type: "error", code: parsed["code"] };
+      }
+      return null;
+    }
+    case "warning": {
+      if (typeof parsed["code"] === "string") {
+        return { type: "warning", code: parsed["code"] };
+      }
+      return null;
+    }
+    default:
+      return null;
+  }
+}
+
+export interface WebSocketLike {
+  binaryType: BinaryType;
+  readonly readyState: number;
+  onopen: ((ev: Event) => void) | null;
+  onmessage: ((ev: MessageEvent) => void) | null;
+  onerror: ((ev: Event) => void) | null;
+  onclose: ((ev: CloseEvent) => void) | null;
+  send(data: string | ArrayBufferLike | ArrayBufferView): void;
+  close(code?: number, reason?: string): void;
+}
+
+export interface VoiceSocketOptions {
+  apiBaseUrl: string;
+  wsBaseUrl: string;
+  sessionId: string;
+  onOpen?: () => void;
+  onMessage: (message: ServerMessage) => void;
+  onAudio: (pcm: Uint8Array) => void;
+  onClose?: () => void;
+  onError?: (reason: string) => void;
+  fetchFn?: typeof fetch;
+  wsFactory?: (url: string) => WebSocketLike;
+}
+
+const WS_OPEN = 1;
+
+/**
+ * Direct WebSocket client for FastAPI /ws/interview/{session_id}.
+ * Fetches a fresh single-use token from GET /dev/ws-token for every connect.
+ * Does not auto-reconnect and never logs tokens, transcripts, or audio.
+ */
+export class VoiceSocketClient {
+  private readonly options: VoiceSocketOptions;
+  private readonly fetchFn: typeof fetch;
+  private readonly wsFactory: (url: string) => WebSocketLike;
+  private ws: WebSocketLike | null = null;
+  private manuallyClosed = false;
+
+  constructor(options: VoiceSocketOptions) {
+    this.options = options;
+    this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
+    this.wsFactory = options.wsFactory ?? ((url) => new WebSocket(url));
+  }
+
+  async connect(): Promise<void> {
+    this.manuallyClosed = false;
+    const baseApi = this.options.apiBaseUrl.replace(/\/+$/, "");
+    const baseWs = this.options.wsBaseUrl.replace(/\/+$/, "");
+    const sessionId = encodeURIComponent(this.options.sessionId);
+
+    const tokenResp = await this.fetchFn(
+      `${baseApi}/dev/ws-token?session_id=${sessionId}`,
+      {
+        method: "GET",
+      },
+    );
+    if (!tokenResp.ok) {
+      throw new Error(
+        `Failed to fetch dev WS token (HTTP ${tokenResp.status})`,
+      );
+    }
+    const tokenJson: unknown = await tokenResp.json();
+    if (
+      !isRecord(tokenJson) ||
+      typeof tokenJson["token"] !== "string" ||
+      !tokenJson["token"]
+    ) {
+      throw new Error("Invalid token response from /dev/ws-token");
+    }
+
+    const encodedToken = encodeURIComponent(tokenJson["token"]);
+    const wsUrl = `${baseWs}/ws/interview/${sessionId}?token=${encodedToken}`;
+    const ws = this.wsFactory(wsUrl);
+    ws.binaryType = "arraybuffer";
+    this.ws = ws;
+
+    ws.onopen = () => {
+      this.sendJson({ type: "start" });
+      this.options.onOpen?.();
+    };
+
+    ws.onmessage = (ev: MessageEvent) => {
+      if (typeof ev.data === "string") {
+        const msg = parseServerMessage(ev.data);
+        if (msg !== null) {
+          this.options.onMessage(msg);
+        }
+        return;
+      }
+      if (ev.data instanceof ArrayBuffer) {
+        this.options.onAudio(new Uint8Array(ev.data));
+        return;
+      }
+      if (ArrayBuffer.isView(ev.data)) {
+        this.options.onAudio(
+          new Uint8Array(
+            ev.data.buffer,
+            ev.data.byteOffset,
+            ev.data.byteLength,
+          ),
+        );
+      }
+    };
+
+    ws.onerror = () => {
+      this.options.onError?.("WebSocket connection error.");
+    };
+
+    ws.onclose = () => {
+      this.ws = null;
+      if (!this.manuallyClosed) {
+        this.options.onClose?.();
+      }
+    };
+  }
+
+  private sendJson(payload: Record<string, string>): void {
+    if (this.ws !== null && this.ws.readyState === WS_OPEN) {
+      this.ws.send(JSON.stringify(payload));
+    }
+  }
+
+  sendAudio(pcmFrame: Uint8Array): void {
+    if (this.ws !== null && this.ws.readyState === WS_OPEN) {
+      const copy = new Uint8Array(pcmFrame.byteLength);
+      copy.set(pcmFrame);
+      this.ws.send(copy.buffer);
+    }
+  }
+
+  sendEndOfSpeech(): void {
+    this.sendJson({ type: "end_of_speech" });
+  }
+
+  sendBargeIn(): void {
+    this.sendJson({ type: "barge_in" });
+  }
+
+  sendEnd(): void {
+    this.sendJson({ type: "end" });
+  }
+
+  close(): void {
+    this.manuallyClosed = true;
+    const active = this.ws;
+    this.ws = null;
+    if (active !== null) {
+      if (active.readyState === WS_OPEN) {
+        active.send(JSON.stringify({ type: "end" }));
+      }
+      active.close(1000, "client stop");
+    }
+  }
+}

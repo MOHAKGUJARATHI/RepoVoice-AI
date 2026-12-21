@@ -1,0 +1,498 @@
+import { useEffect, useRef, useState } from "react";
+
+import {
+  DEFAULT_REDEMPTION_MS,
+  VoiceCapture,
+  type VoiceCaptureOptions,
+} from "./voice/capture";
+import {
+  MetricsHistory,
+  computeClientTotalMs,
+  computeGapMs,
+  type MetricsSummary,
+  type TurnMetrics,
+} from "./voice/metrics";
+import {
+  DEFAULT_START_BUFFER_MS,
+  PcmPlayer,
+  type PcmPlayerOptions,
+} from "./voice/playback";
+import {
+  VoiceSocketClient,
+  type LatencyPayload,
+  type ServerMessage,
+  type VoiceSocketOptions,
+} from "./voice/socket";
+
+export type UiStatus =
+  | "disconnected"
+  | "connecting"
+  | "listening"
+  | "thinking"
+  | "speaking"
+  | "error";
+
+export interface SocketLike {
+  connect(): Promise<void>;
+  sendAudio(frame: Uint8Array): void;
+  sendEndOfSpeech(): void;
+  sendBargeIn(): void;
+  close(): void;
+}
+
+export interface CaptureLike {
+  start(): Promise<void>;
+  setRedemptionMs(ms: number): void;
+  stop(): Promise<void>;
+}
+
+export interface PlayerLike {
+  unlock(): Promise<void>;
+  configure(sampleRate: number, startBufferMs?: number): void;
+  setStartBufferMs(ms: number): void;
+  enqueue(bytes: Uint8Array): void;
+  stop(): void;
+  isPlaying(): boolean;
+  getFirstPlaybackStartMs(): number | null;
+  getPostGapPlaybackStartMs(): number | null;
+  getLastGapPrevEndMs(): number | null;
+  resetTurn(): void;
+  dispose(): Promise<void>;
+}
+
+export interface DevVoicePageProps {
+  apiBaseUrl?: string;
+  wsBaseUrl?: string;
+  sessionId?: string;
+  createSocket?: (options: VoiceSocketOptions) => SocketLike;
+  createCapture?: (options: VoiceCaptureOptions) => CaptureLike;
+  createPlayer?: (options: PcmPlayerOptions) => PlayerLike;
+}
+
+const DEFAULT_API_BASE = "http://127.0.0.1:8000";
+const DEFAULT_WS_BASE = "ws://127.0.0.1:8000";
+const DEFAULT_SESSION_ID = "dev-voice-session";
+
+const STATUS_BADGE_CLASSES: Record<UiStatus, string> = {
+  disconnected: "bg-slate-800 text-slate-300 border-slate-700",
+  connecting: "bg-amber-950 text-amber-300 border-amber-700",
+  listening: "bg-emerald-950 text-emerald-300 border-emerald-700",
+  thinking: "bg-sky-950 text-sky-300 border-sky-700",
+  speaking: "bg-indigo-950 text-indigo-300 border-indigo-700",
+  error: "bg-rose-950 text-rose-300 border-rose-700",
+};
+
+function formatMs(value: number | null | undefined): string {
+  if (value === null || value === undefined) {
+    return "—";
+  }
+  return `${Math.round(value * 10) / 10} ms`;
+}
+
+export function DevVoicePage({
+  apiBaseUrl = DEFAULT_API_BASE,
+  wsBaseUrl = DEFAULT_WS_BASE,
+  sessionId = DEFAULT_SESSION_ID,
+  createSocket = (opts) => new VoiceSocketClient(opts),
+  createCapture = (opts) => new VoiceCapture(opts),
+  createPlayer = (opts) => new PcmPlayer(opts),
+}: DevVoicePageProps) {
+  const [status, setStatus] = useState<UiStatus>("disconnected");
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [warningMsg, setWarningMsg] = useState<string | null>(null);
+  const [interimText, setInterimText] = useState<string>("");
+  const [utteranceText, setUtteranceText] = useState<string>("");
+  const [captionText, setCaptionText] = useState<string>("");
+  const [lastLatency, setLastLatency] = useState<LatencyPayload | null>(null);
+  const [lastQuestionMs, setLastQuestionMs] = useState<number | null>(null);
+  const [redemptionMs, setRedemptionMs] = useState<number>(
+    DEFAULT_REDEMPTION_MS,
+  );
+  const [startBufferMs, setStartBufferMs] = useState<number>(
+    DEFAULT_START_BUFFER_MS,
+  );
+  const [lastTurn, setLastTurn] = useState<TurnMetrics | null>(null);
+  const [summary, setSummary] = useState<MetricsSummary>({
+    count: 0,
+    medianMs: null,
+    p90Ms: null,
+  });
+
+  const socketRef = useRef<SocketLike | null>(null);
+  const captureRef = useRef<CaptureLike | null>(null);
+  const playerRef = useRef<PlayerLike | null>(null);
+  const metricsRef = useRef<MetricsHistory>(new MetricsHistory(50));
+  const turnCounterRef = useRef<number>(0);
+  const endOfSpeechMsRef = useRef<number | null>(null);
+  const currentFirstQuestionMsRef = useRef<number | null>(null);
+  const currentGapMsRef = useRef<number | null>(null);
+  const activeRef = useRef<boolean>(false);
+
+  const commitTurnMetrics = () => {
+    const player = playerRef.current;
+    const firstPlayMs = player ? player.getFirstPlaybackStartMs() : null;
+    const clientTotalMs = computeClientTotalMs(
+      endOfSpeechMsRef.current,
+      firstPlayMs,
+    );
+    if (clientTotalMs === null && currentFirstQuestionMsRef.current === null) {
+      return;
+    }
+    turnCounterRef.current += 1;
+    const record: TurnMetrics = {
+      turnIndex: turnCounterRef.current,
+      clientTotalMs,
+      firstQuestionAudioMs: currentFirstQuestionMsRef.current,
+      gapMs: currentGapMsRef.current,
+    };
+    metricsRef.current.add(record);
+    setLastTurn(record);
+    setSummary(metricsRef.current.summary());
+  };
+
+  const cleanup = async () => {
+    activeRef.current = false;
+    const capture = captureRef.current;
+    captureRef.current = null;
+    if (capture !== null) {
+      await capture.stop();
+    }
+    const socket = socketRef.current;
+    socketRef.current = null;
+    if (socket !== null) {
+      socket.close();
+    }
+    const player = playerRef.current;
+    playerRef.current = null;
+    if (player !== null) {
+      await player.dispose();
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      void cleanup();
+    };
+  }, []);
+
+  const handleServerMessage = (msg: ServerMessage) => {
+    switch (msg.type) {
+      case "status":
+        setStatus(msg.state);
+        break;
+      case "transcript":
+        setInterimText(msg.text);
+        break;
+      case "utterance":
+        setUtteranceText(msg.text);
+        setInterimText("");
+        setCaptionText("");
+        currentFirstQuestionMsRef.current = null;
+        currentGapMsRef.current = null;
+        playerRef.current?.resetTurn();
+        break;
+      case "reply_chunk":
+        setCaptionText((prev) => (prev ? `${prev} ${msg.text}` : msg.text));
+        break;
+      case "reply_done":
+        break;
+      case "audio_start":
+        playerRef.current?.configure(msg.sample_rate, startBufferMs);
+        break;
+      case "audio_end":
+        commitTurnMetrics();
+        break;
+      case "latency":
+        setLastLatency(msg);
+        if (msg.first_question_audio_ms !== null) {
+          currentFirstQuestionMsRef.current = msg.first_question_audio_ms;
+          setLastQuestionMs(msg.first_question_audio_ms);
+        }
+        break;
+      case "latency_question":
+        currentFirstQuestionMsRef.current = msg.first_question_audio_ms;
+        setLastQuestionMs(msg.first_question_audio_ms);
+        break;
+      case "warning":
+        setWarningMsg(`Warning: ${msg.code}`);
+        break;
+      case "error":
+        setErrorMsg(`Server error: ${msg.code}`);
+        if (msg.code === "stt_unavailable") {
+          setStatus("error");
+        }
+        break;
+    }
+  };
+
+  const handleStart = async () => {
+    if (activeRef.current) {
+      return;
+    }
+    setErrorMsg(null);
+    setWarningMsg(null);
+    setInterimText("");
+    setUtteranceText("");
+    setCaptionText("");
+    setLastLatency(null);
+    setLastQuestionMs(null);
+    setStatus("connecting");
+    activeRef.current = true;
+
+    const player = createPlayer({
+      startBufferMs,
+      onGapPlaybackStart: (prevEndWallMs, newStartWallMs) => {
+        const gap = computeGapMs(prevEndWallMs, newStartWallMs);
+        if (gap !== null) {
+          currentGapMsRef.current = gap;
+        }
+      },
+    });
+    playerRef.current = player;
+
+    try {
+      await player.unlock();
+    } catch {
+      await cleanup();
+      setStatus("error");
+      setErrorMsg("Unable to unlock browser audio playback.");
+      return;
+    }
+
+    const socket = createSocket({
+      apiBaseUrl,
+      wsBaseUrl,
+      sessionId,
+      onMessage: handleServerMessage,
+      onAudio: (pcm) => {
+        player.enqueue(pcm);
+      },
+      onClose: () => {
+        if (activeRef.current) {
+          void cleanup();
+          setStatus("disconnected");
+        }
+      },
+      onError: (reason) => {
+        setErrorMsg(reason);
+        setStatus("error");
+      },
+    });
+    socketRef.current = socket;
+
+    const capture = createCapture({
+      redemptionMs,
+      isAiPlaying: () => player.isPlaying(),
+      onAudioFrame: (frame) => {
+        socket.sendAudio(frame);
+      },
+      onEndOfSpeech: (sentAtMs) => {
+        endOfSpeechMsRef.current = sentAtMs;
+        socket.sendEndOfSpeech();
+      },
+      onBargeIn: () => {
+        player.stop();
+        socket.sendBargeIn();
+        setCaptionText("");
+      },
+    });
+    captureRef.current = capture;
+
+    try {
+      await capture.start();
+    } catch (err) {
+      await cleanup();
+      setStatus("error");
+      setErrorMsg(
+        err instanceof Error ? err.message : "Microphone access failed.",
+      );
+      return;
+    }
+
+    try {
+      await socket.connect();
+    } catch (err) {
+      await cleanup();
+      setStatus("error");
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : "Unable to connect to voice WebSocket.",
+      );
+    }
+  };
+
+  const handleStop = async () => {
+    await cleanup();
+    setStatus("disconnected");
+  };
+
+  const handleRedemptionChange = (raw: string) => {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 50 && parsed <= 2000) {
+      setRedemptionMs(parsed);
+      captureRef.current?.setRedemptionMs(parsed);
+    }
+  };
+
+  const handleBufferChange = (raw: string) => {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 500) {
+      setStartBufferMs(parsed);
+      playerRef.current?.setStartBufferMs(parsed);
+    }
+  };
+
+  const isActive = status !== "disconnected" && status !== "error";
+
+  return (
+    <section className="mx-auto flex w-full max-w-3xl flex-col gap-6 rounded-2xl border border-slate-800 bg-slate-900/70 p-6 shadow-xl">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <p className="text-sm text-slate-400">
+            Dev voice console — use headphones to prevent speaker echo into the
+            mic.
+          </p>
+        </div>
+        <span
+          data-testid="voice-status"
+          className={`rounded-full border px-3 py-1 text-xs font-semibold uppercase tracking-wide ${STATUS_BADGE_CLASSES[status]}`}
+        >
+          {status}
+        </span>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-3">
+        <button
+          type="button"
+          onClick={() => void handleStart()}
+          disabled={isActive}
+          className="rounded-lg bg-emerald-500 px-5 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          Start
+        </button>
+        <button
+          type="button"
+          onClick={() => void handleStop()}
+          disabled={!isActive}
+          className="rounded-lg border border-slate-600 bg-slate-800 px-5 py-2.5 text-sm font-semibold text-slate-100 transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          Stop
+        </button>
+        <label className="ml-auto flex items-center gap-2 text-xs text-slate-300">
+          redemptionMs
+          <input
+            type="number"
+            min={50}
+            max={2000}
+            step={25}
+            value={redemptionMs}
+            onChange={(e) => handleRedemptionChange(e.target.value)}
+            className="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+          />
+        </label>
+        <label className="flex items-center gap-2 text-xs text-slate-300">
+          startBufferMs
+          <input
+            type="number"
+            min={0}
+            max={500}
+            step={10}
+            value={startBufferMs}
+            onChange={(e) => handleBufferChange(e.target.value)}
+            className="w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+          />
+        </label>
+      </div>
+
+      {warningMsg && (
+        <div
+          role="status"
+          className="rounded-lg border border-amber-700 bg-amber-950/60 px-4 py-2 text-sm text-amber-200"
+        >
+          {warningMsg}
+        </div>
+      )}
+
+      {errorMsg && (
+        <div
+          role="alert"
+          className="rounded-lg border border-rose-700 bg-rose-950/60 px-4 py-2 text-sm text-rose-200"
+        >
+          {errorMsg}
+        </div>
+      )}
+
+      <div className="grid gap-4 md:grid-cols-2">
+        <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+          <h2 className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">
+            Transcript (You)
+          </h2>
+          <p className="min-h-12 text-sm text-slate-200">
+            {interimText || utteranceText || "Waiting for speech..."}
+          </p>
+        </div>
+        <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+          <h2 className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">
+            Live Captions (Interviewer)
+          </h2>
+          <p className="min-h-12 text-sm text-slate-100">
+            {captionText || "Interviewer reply captions appear here."}
+          </p>
+        </div>
+      </div>
+
+      <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+        <h2 className="mb-3 text-xs font-semibold uppercase tracking-wide text-slate-400">
+          Turn Latency Metrics
+        </h2>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-sm">
+            <thead>
+              <tr className="border-b border-slate-800 text-xs text-slate-400">
+                <th className="pb-2 pr-4">Metric</th>
+                <th className="pb-2 pr-4">Last Turn</th>
+                <th className="pb-2 pr-4">Median ({summary.count})</th>
+                <th className="pb-2">P90 ({summary.count})</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/70 text-slate-200">
+              <tr>
+                <td className="py-2 pr-4">client_total_ms</td>
+                <td className="py-2 pr-4">
+                  {formatMs(lastTurn?.clientTotalMs)}
+                </td>
+                <td className="py-2 pr-4">{formatMs(summary.medianMs)}</td>
+                <td className="py-2">{formatMs(summary.p90Ms)}</td>
+              </tr>
+              <tr>
+                <td className="py-2 pr-4">first_question_audio_ms</td>
+                <td className="py-2 pr-4">
+                  {formatMs(lastTurn?.firstQuestionAudioMs ?? lastQuestionMs)}
+                </td>
+                <td className="py-2 pr-4">—</td>
+                <td className="py-2">—</td>
+              </tr>
+              <tr>
+                <td className="py-2 pr-4">gap_ms (opener → question)</td>
+                <td className="py-2 pr-4">{formatMs(lastTurn?.gapMs)}</td>
+                <td className="py-2 pr-4">—</td>
+                <td className="py-2">—</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        {lastLatency && (
+          <p className="mt-3 font-mono text-xs text-slate-400">
+            server latency: stt={formatMs(lastLatency.stt_ms)} llm=
+            {formatMs(lastLatency.llm_ms)} chunk=
+            {formatMs(lastLatency.llm_first_chunk_ms)} tts=
+            {formatMs(lastLatency.tts_ms)} opener=
+            {formatMs(lastLatency.opener_ms)} total=
+            {formatMs(lastLatency.total_ms)}
+          </p>
+        )}
+      </div>
+    </section>
+  );
+}
