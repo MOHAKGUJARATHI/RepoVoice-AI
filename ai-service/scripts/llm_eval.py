@@ -18,7 +18,7 @@ from app.voice.answer_kind import is_non_answer  # noqa: E402
 from app.voice.llm_client import LlmChain, LlmUnavailableError, build_llm_chain_entries  # noqa: E402
 from app.voice.openers import choose_opener, extract_opener  # noqa: E402
 from app.voice.prompts import SYSTEM_PROMPT, build_messages  # noqa: E402
-from app.voice.reply_parser import ClauseChunker, ReplyParser  # noqa: E402
+from app.voice.reply_parser import ChunkMode, ClauseChunker, ReplyParser  # noqa: E402
 from app.voice.sample_node import SAMPLE_WEBHOOK_NODE  # noqa: E402
 from app.voice.speakable import to_speakable  # noqa: E402
 
@@ -70,6 +70,10 @@ BANNED_PHRASES: tuple[str, ...] = (
     "thats a great point",
 )
 _FORBIDDEN_OPENERS_RE = re.compile(r"^\s*(?:you said|you mentioned|you asked)\b", re.IGNORECASE)
+_YOU_MENTIONED_RE = re.compile(
+    r"\b(?:in your answer|you mentioned|you said|you asked)\b",
+    re.IGNORECASE,
+)
 _MARKDOWN_RE = re.compile(r"[*`#]|^\s*[-•]\s+", re.MULTILINE)
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:[.-][a-z0-9]+)*")
 _STOPWORDS: frozenset[str] = frozenset(
@@ -108,6 +112,7 @@ CHECK_NAMES: tuple[str, ...] = (
     "word_count_ok",
     "no_banned_phrases",
     "no_restating_opener",
+    "no_you_mentioned",
     "no_path_separator",
     "no_markdown",
     "no_answer_leak",
@@ -184,6 +189,11 @@ def check_supportive_only_for_nonanswer(reply: str, candidate_answer: str) -> bo
     return is_non_answer(candidate_answer)
 
 
+def check_no_you_mentioned(reply: str) -> bool:
+    """True when reply avoids 'In your answer', 'you mentioned', 'you said', 'you asked'."""
+    return _YOU_MENTIONED_RE.search(reply) is None
+
+
 def evaluate_reply(
     text: str,
     max_words: int = 35,
@@ -199,6 +209,7 @@ def evaluate_reply(
         "word_count_ok": 0 < word_count <= max_words,
         "no_banned_phrases": not any(phrase in lowered for phrase in BANNED_PHRASES),
         "no_restating_opener": _FORBIDDEN_OPENERS_RE.search(text) is None,
+        "no_you_mentioned": check_no_you_mentioned(text),
         "no_path_separator": "/" not in text,
         "no_markdown": _MARKDOWN_RE.search(text) is None,
         "no_answer_leak": check_no_answer_leak(text, candidate_answer, expected_signals),
@@ -283,19 +294,18 @@ async def _run_one(
     chain: LlmChain,
     answer: str,
     max_words: int,
-    opener: str,
+    chunk_mode: ChunkMode = "sentence",
 ) -> tuple[str, str, StreamMeta]:
     messages = build_messages(
         node=SAMPLE_WEBHOOK_NODE,
         suggested_state="CLARIFY",
         history=[],
         candidate_answer=answer,
-        opener=opener,
         non_answer=is_non_answer(answer),
     )
     stream = await chain.start_stream(messages)
     parser = ReplyParser(suggested_state="CLARIFY")
-    chunker = ClauseChunker(max_words=max_words)
+    chunker = ClauseChunker(max_words=max_words, mode=chunk_mode)
     chunks: list[str] = []
     try:
         async for delta in stream.chunks():
@@ -362,7 +372,12 @@ async def run_eval(
                     last_exc: Exception | None = None
                     for attempt in range(2):
                         try:
-                            result = await _run_one(chain, answer, max_words, chosen_opener)
+                            result = await _run_one(
+                                chain,
+                                answer,
+                                max_words,
+                                chunk_mode=settings.llm_chunk_mode,
+                            )
                             break
                         except Exception as exc:
                             last_exc = exc
