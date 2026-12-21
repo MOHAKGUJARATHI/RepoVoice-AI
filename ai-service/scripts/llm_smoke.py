@@ -12,6 +12,7 @@ if str(_AI_SERVICE_ROOT) not in sys.path:
 
 from app.config import get_settings  # noqa: E402
 from app.voice.llm_client import LlmChain, LlmUnavailableError, build_llm_chain_entries  # noqa: E402
+from app.voice.openers import choose_opener  # noqa: E402
 from app.voice.prompts import build_messages  # noqa: E402
 from app.voice.reply_parser import ClauseChunker, ReplyParser  # noqa: E402
 from app.voice.sample_node import SAMPLE_WEBHOOK_NODE  # noqa: E402
@@ -41,6 +42,7 @@ async def run_smoke(*, model_index: int | None, simulate_429: bool) -> None:
         suggested_state="CLARIFY",
         history=[],
         candidate_answer=SAMPLE_CANDIDATE_ANSWER,
+        opener=choose_opener("CLARIFY", []),
     )
 
     t_start = time.monotonic()
