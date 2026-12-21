@@ -1,9 +1,22 @@
 import hmac
+import re
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile, WebSocket, status
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    WebSocket,
+    status,
+)
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from app.config import Settings, get_settings
@@ -20,7 +33,11 @@ from app.voice.stt_stream import DeepgramSttConfig, DeepgramSttSession, SttSessi
 from app.voice.tts_base import TtsSessionFactory
 from app.voice.tts_flux import DeepgramFluxTtsConfig, DeepgramFluxTtsSession
 from app.voice.tts_stream import DeepgramTtsConfig, DeepgramTtsSession
+from app.voice.ws_auth import mint_ws_token
 from app.voice.ws_handler import LlmChainProtocol, handle_interview_ws
+
+_DEV_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_LOCALHOST_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1"})
 
 
 class HealthResponse(BaseModel):
@@ -38,6 +55,12 @@ class ScanResumeResponse(BaseModel):
     filtered_out: list[FilteredLink]
     page_count: int
     char_count: int
+
+
+class DevWsTokenResponse(BaseModel):
+    """HTTP response payload for GET /dev/ws-token (dev only)."""
+
+    token: str
 
 
 def verify_service_token(
@@ -76,6 +99,12 @@ async def _lifespan(target_app: FastAPI) -> AsyncGenerator[None]:
 
 install_access_log_redaction()
 app = FastAPI(title="RepoVoice AI Service", lifespan=_lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[get_settings().client_origin],
+    allow_methods=["GET"],
+    allow_headers=["*"],
+)
 
 
 @app.get("/health", response_model=HealthResponse)
@@ -87,6 +116,48 @@ async def health(
         "stt" if get_stt_factory(settings) is not None else "loopback"
     )
     return HealthResponse(status="ok", service="ai-service", voice_mode=voice_mode)
+
+
+@app.get("/dev/ws-token", response_model=DevWsTokenResponse)
+async def dev_ws_token(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+    session_id: Annotated[str, Query(min_length=1, max_length=64)],
+) -> DevWsTokenResponse:
+    """Mint a single-use WS token for local dev voice testing (removed in T1.2)."""
+    if not settings.dev_token_endpoint:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+
+    client_host = request.client.host if request.client is not None else ""
+    if client_host not in _LOCALHOST_HOSTS:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Dev token endpoint is restricted to localhost",
+        )
+
+    if not _DEV_SESSION_ID_RE.match(session_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid session_id",
+        )
+
+    secret = (
+        settings.service_token.get_secret_value().strip()
+        if settings.service_token is not None
+        else ""
+    )
+    if not secret:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="SERVICE_TOKEN is not configured",
+        )
+
+    token = mint_ws_token(
+        session_id=session_id,
+        secret=secret,
+        ttl_seconds=settings.ws_token_ttl_seconds,
+    )
+    return DevWsTokenResponse(token=token)
 
 
 @app.post(
