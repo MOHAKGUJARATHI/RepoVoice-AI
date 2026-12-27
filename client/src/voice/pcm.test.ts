@@ -4,6 +4,7 @@ import {
   PCM_FRAME_BYTES,
   PCM_FRAME_SAMPLES,
   PcmFramer,
+  PcmSampleAligner,
   float32ToInt16LE,
   int16LEToFloat32,
 } from "./pcm";
@@ -48,5 +49,22 @@ describe("pcm", () => {
     framer.push(new Float32Array(100));
     framer.reset();
     expect(framer.flush()).toEqual([]);
+  });
+});
+
+describe("PcmSampleAligner", () => {
+  it("carries trailing odd bytes across frames and drops dangling byte on flush", () => {
+    const aligner = new PcmSampleAligner();
+    const out1 = aligner.push(new Uint8Array([1, 2, 3]));
+    expect(Array.from(out1)).toEqual([1, 2]);
+    const out2 = aligner.push(new Uint8Array([4, 5, 6]));
+    expect(Array.from(out2)).toEqual([3, 4, 5, 6]);
+    expect(aligner.getOddFrameCount()).toBe(2);
+    expect(aligner.flush()).toBe(0);
+
+    expect(Array.from(aligner.push(new Uint8Array([9])))).toEqual([]);
+    expect(aligner.flush()).toBe(1);
+    expect(aligner.getDroppedByteCount()).toBe(1);
+    expect(Array.from(aligner.push(new Uint8Array()))).toEqual([]);
   });
 });

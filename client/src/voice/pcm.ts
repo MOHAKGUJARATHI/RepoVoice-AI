@@ -75,3 +75,64 @@ export class PcmFramer {
     this.pending = new Uint8Array(0);
   }
 }
+
+/**
+ * Buffers any trailing odd byte across incoming s16le PCM frames so misaligned
+ * network/provider chunks can never shift subsequent 16-bit samples.
+ */
+export class PcmSampleAligner {
+  private carry: number | null = null;
+  private oddFrames = 0;
+  private droppedBytes = 0;
+
+  /** Align bytes to even 2-byte sample boundaries, carrying any trailing odd byte. */
+  push(bytes: Uint8Array): Uint8Array {
+    if (bytes.byteLength === 0) {
+      return new Uint8Array(0);
+    }
+    if (bytes.byteLength % 2 === 1) {
+      this.oddFrames += 1;
+    }
+    const totalLen = bytes.byteLength + (this.carry !== null ? 1 : 0);
+    const evenLen = totalLen & ~1;
+    const merged = new Uint8Array(totalLen);
+    let offset = 0;
+    if (this.carry !== null) {
+      merged[0] = this.carry;
+      offset = 1;
+    }
+    merged.set(bytes, offset);
+
+    if (evenLen === totalLen) {
+      this.carry = null;
+      return merged;
+    }
+    this.carry = merged[totalLen - 1] ?? null;
+    return merged.slice(0, evenLen);
+  }
+
+  getOddFrameCount(): number {
+    return this.oddFrames;
+  }
+
+  getDroppedByteCount(): number {
+    return this.droppedBytes;
+  }
+
+  /** Drop any dangling odd byte at end of turn and return number of bytes dropped. */
+  flush(): number {
+    if (this.carry === null) {
+      return 0;
+    }
+    this.carry = null;
+    this.droppedBytes += 1;
+    return 1;
+  }
+
+  /** Reset carry byte and counters for a new turn. */
+  reset(): void {
+    this.carry = null;
+    this.oddFrames = 0;
+    this.droppedBytes = 0;
+  }
+}

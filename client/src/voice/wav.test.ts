@@ -4,6 +4,7 @@ import { int16LEToFloat32 } from "./pcm";
 import {
   buildClipFilename,
   buildReferenceTxt,
+  encodePcm16MonoWav,
   encodeWav16kMono,
   REFERENCE_SENTENCES,
 } from "./wav";
@@ -67,5 +68,16 @@ describe("wav helpers", () => {
     }
     const txtLines = buildReferenceTxt().trim().split("\n");
     expect(txtLines).toEqual([...REFERENCE_SENTENCES]);
+  });
+
+  it("wraps exact raw PCM bytes in a 16-bit mono WAV header without altering samples", () => {
+    const raw = new Uint8Array([0x12, 0x34, 0xfe, 0xff, 0x00, 0x80]);
+    const wav = encodePcm16MonoWav(raw, 24000);
+    const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+    expect(wav.byteLength).toBe(44 + raw.byteLength);
+    expect(view.getUint32(24, true)).toBe(24000);
+    expect(view.getUint16(22, true)).toBe(1);
+    expect(view.getUint16(34, true)).toBe(16);
+    expect(Array.from(wav.slice(44))).toEqual(Array.from(raw));
   });
 });
