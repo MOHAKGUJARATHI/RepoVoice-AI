@@ -2,6 +2,7 @@
 
 Official docs:
 - Live streaming: https://developers.deepgram.com/reference/speech-to-text/listen-streaming
+- Pre-recorded REST: https://developers.deepgram.com/reference/speech-to-text/listen-pre-recorded
 - Keyterm Prompting: https://developers.deepgram.com/docs/keyterm
 - Smart Format: https://developers.deepgram.com/docs/smart-format
 - Models & languages: https://developers.deepgram.com/docs/models-languages-overview
@@ -20,11 +21,15 @@ import sys
 import time
 import wave
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+import httpx
+from pydantic import BaseModel, ConfigDict
 
 _AI_SERVICE_ROOT = Path(__file__).resolve().parent.parent
 if str(_AI_SERVICE_ROOT) not in sys.path:
@@ -37,8 +42,10 @@ from app.voice.stt_stream import (  # noqa: E402
     STT_SAMPLE_RATE,
     DeepgramSttConfig,
     DeepgramSttSession,
-    SttError,
+    InterimTranscript,
+    SttSessionProtocol,
     UtteranceComplete,
+    build_deepgram_listen_url,
 )
 from app.voice.stt_vocab import (  # noqa: E402
     BASE_TECH_TERMS,
@@ -52,6 +59,8 @@ FRAME_DURATION_S = 0.020
 FRAME_BYTES = int(STT_SAMPLE_RATE * FRAME_DURATION_S) * 2  # 640 bytes (320 s16le samples)
 TRAILING_SILENCE_MS = 300
 TRAILING_SILENCE_FRAMES = TRAILING_SILENCE_MS // 20  # 15 frames
+FINALIZE_WAIT_SECONDS = 2.0
+DEEPGRAM_REST_URL = "https://api.deepgram.com/v1/listen"
 OUT_DIR = _AI_SERVICE_ROOT / "tmp_audio"
 SYNTHETIC_DIR = OUT_DIR / "synthetic_clips"
 
@@ -113,7 +122,14 @@ class ClipResult:
     term_hits: int
     term_total: int
     stt_ms: float | None
+    interim_count: int = 0
+    no_transcript: bool = False
+    diagnostic: str | None = None
     error: str | None = None
+    rest_hypothesis: str | None = None
+    rest_wer: float | None = None
+    rest_edit_distance: int | None = None
+    rest_error: str | None = None
 
 
 def build_eval_variants(
@@ -135,6 +151,56 @@ def build_eval_variants(
     if "ALL" in wanted:
         return all_variants
     return [variant for variant in all_variants if variant.code in wanted]
+
+
+def describe_variant_query(
+    variant: EvalVariant,
+    model: str,
+    endpointing_ms: int = 300,
+    utterance_end_ms: int = 1000,
+) -> str:
+    """Format the exact WS query params for a variant (never includes API key)."""
+    cfg = DeepgramSttConfig(
+        api_key="redacted",
+        model=model,
+        language=variant.language,
+        endpointing_ms=endpointing_ms,
+        utterance_end_ms=utterance_end_ms,
+        keyterms=variant.keyterms,
+        smart_format=variant.smart_format,
+    )
+    qs = parse_qs(urlsplit(build_deepgram_listen_url(cfg)).query)
+    lang_val = qs.get("language", ["unset"])[0]
+    model_val = qs.get("model", ["unset"])[0]
+    smart_val = qs.get("smart_format", ["unset"])[0]
+    keyterm_count = len(qs.get("keyterm", []))
+    return (
+        f"model={model_val} language={lang_val} smart_format={smart_val} "
+        f"keyterm_count={keyterm_count}"
+    )
+
+
+def build_rest_listen_params(
+    model: str,
+    variant: EvalVariant,
+) -> list[tuple[str, str]]:
+    """Build Deepgram pre-recorded REST query params matching the streaming variant.
+
+    Official docs: https://developers.deepgram.com/reference/speech-to-text/listen-pre-recorded
+    """
+    params: list[tuple[str, str]] = [
+        ("model", model),
+        ("language", variant.language),
+        ("punctuate", "true"),
+        ("filler_words", "true"),
+    ]
+    if variant.smart_format:
+        params.append(("smart_format", "true"))
+    for term in variant.keyterms:
+        cleaned = term.strip()
+        if cleaned:
+            params.append(("keyterm", cleaned))
+    return params
 
 
 def parse_clip_filename(name: str) -> tuple[int, str] | None:
@@ -325,7 +391,61 @@ async def _generate_synthetic_clips(count: int, api_key: str, voice: str) -> Pat
     return SYNTHETIC_DIR
 
 
-async def _eval_single_clip(
+class _RestAlternative(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    transcript: str = ""
+
+
+class _RestChannel(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    alternatives: list[_RestAlternative] = []
+
+
+class _RestResults(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    channels: list[_RestChannel] = []
+
+
+class _RestResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    results: _RestResults = _RestResults()
+
+
+async def _eval_clip_rest(
+    client: httpx.AsyncClient,
+    clip: ClipInfo,
+    variant: EvalVariant,
+    api_key: str,
+    model: str,
+) -> tuple[str, float, int, str | None]:
+    """Call Deepgram pre-recorded REST endpoint with matching variant params.
+
+    Official docs: https://developers.deepgram.com/reference/speech-to-text/listen-pre-recorded
+    """
+    params = build_rest_listen_params(model, variant)
+    rest_url = f"{DEEPGRAM_REST_URL}?{urlencode(params)}"
+    try:
+        resp = await client.post(
+            rest_url,
+            headers={
+                "Authorization": f"Token {api_key}",
+                "Content-Type": "audio/wav",
+            },
+            content=clip.path.read_bytes(),
+        )
+        if resp.status_code != 200:
+            return "", 1.0, len(tokenize_for_eval(clip.reference)), f"http_{resp.status_code}"
+        parsed = _RestResponse.model_validate_json(resp.text)
+        transcript = ""
+        if parsed.results.channels and parsed.results.channels[0].alternatives:
+            transcript = parsed.results.channels[0].alternatives[0].transcript.strip()
+        wer, dist, _ = compute_wer(clip.reference, transcript)
+        return transcript, round(wer, 4), dist, None
+    except Exception as exc:
+        return "", 1.0, len(tokenize_for_eval(clip.reference)), type(exc).__name__
+
+
+async def eval_single_clip(
     clip: ClipInfo,
     pcm: bytes,
     variant: EvalVariant,
@@ -334,6 +454,10 @@ async def _eval_single_clip(
     endpointing_ms: int,
     utterance_end_ms: int,
     speed: float,
+    *,
+    session_factory: Callable[[DeepgramSttConfig], SttSessionProtocol] | None = None,
+    finalize_wait_s: float = FINALIZE_WAIT_SECONDS,
+    rest_client: httpx.AsyncClient | None = None,
 ) -> ClipResult:
     cfg = DeepgramSttConfig(
         api_key=api_key,
@@ -344,25 +468,33 @@ async def _eval_single_clip(
         keyterms=variant.keyterms,
         smart_format=variant.smart_format,
     )
+    factory = session_factory or DeepgramSttSession
     utterances: list[str] = []
+    interim_count = 0
     finalize_ts: float | None = None
     final_ts: float | None = None
+    finalize_done = asyncio.Event()
     err_code: str | None = None
     pace_s = FRAME_DURATION_S / speed if speed > 0 else 0.0
     silence_frame = b"\x00" * FRAME_BYTES
 
     try:
-        async with DeepgramSttSession(cfg) as session:
+        async with factory(cfg) as session:
 
             async def _reader() -> None:
-                nonlocal final_ts, err_code
+                nonlocal final_ts, err_code, interim_count
                 async for event in session.events():
-                    if isinstance(event, UtteranceComplete):
+                    if isinstance(event, InterimTranscript):
+                        interim_count += 1
+                    elif isinstance(event, UtteranceComplete):
                         utterances.append(event.text)
                         final_ts = time.monotonic()
-                    elif isinstance(event, SttError):
+                        if event.source == "finalize":
+                            finalize_done.set()
+                    else:
                         if event.code != "connection_closed":
                             err_code = event.code
+                        finalize_done.set()
                         break
 
             reader_task = asyncio.create_task(_reader())
@@ -383,10 +515,9 @@ async def _eval_single_clip(
                     if pace_s > 0:
                         await asyncio.sleep(pace_s)
 
-                # Wait briefly for Finalize response if still in flight.
-                wait_deadline = time.monotonic() + 2.0
-                while final_ts is None and err_code is None and time.monotonic() < wait_deadline:
-                    await asyncio.sleep(0.05)
+                # Always wait for the Finalize utterance (not just any earlier speech_final).
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(finalize_done.wait(), timeout=finalize_wait_s)
             finally:
                 reader_task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -395,11 +526,31 @@ async def _eval_single_clip(
         err_code = type(exc).__name__
 
     hyp = " ".join(part.strip() for part in utterances if part.strip())
+    no_transcript = hyp == ""
+    diagnostic: str | None = None
+    if no_transcript:
+        if err_code is not None:
+            diagnostic = f"error:{err_code}"
+        elif interim_count > 0:
+            diagnostic = "interims_only_empty_final"
+        else:
+            diagnostic = "no_events"
+
     wer, dist, ref_words = compute_wer(clip.reference, hyp)
     term_hits, term_total = compute_term_hit_rate(clip.reference, hyp)
     stt_ms: float | None = None
     if finalize_ts is not None and final_ts is not None:
         stt_ms = float(round((final_ts - finalize_ts) * 1000.0, 1))
+
+    rest_hyp: str | None = None
+    rest_wer: float | None = None
+    rest_dist: int | None = None
+    rest_err: str | None = None
+    if rest_client is not None:
+        rest_hyp, rest_wer, rest_dist, rest_err = await _eval_clip_rest(
+            rest_client, clip, variant, api_key, model
+        )
+
     return ClipResult(
         variant=variant.code,
         clip=clip.path.name,
@@ -413,70 +564,129 @@ async def _eval_single_clip(
         term_hits=term_hits,
         term_total=term_total,
         stt_ms=stt_ms,
+        interim_count=interim_count,
+        no_transcript=no_transcript,
+        diagnostic=diagnostic,
         error=err_code,
+        rest_hypothesis=rest_hyp,
+        rest_wer=rest_wer,
+        rest_edit_distance=rest_dist,
+        rest_error=rest_err,
     )
 
 
-def _summarize_group(rows: list[ClipResult]) -> tuple[float, float, float | None, int, int]:
+def _summarize_group(
+    rows: list[ClipResult],
+) -> tuple[float, float | None, float, float | None, int, int, int]:
     total_edits = sum(r.edit_distance for r in rows)
     total_ref_words = sum(r.ref_words for r in rows)
     wer = (total_edits / total_ref_words) if total_ref_words > 0 else 0.0
+
+    rest_rows = [r for r in rows if r.rest_edit_distance is not None]
+    if rest_rows:
+        rest_ref_words = sum(r.ref_words for r in rest_rows)
+        rest_edits = sum(
+            r.rest_edit_distance for r in rest_rows if r.rest_edit_distance is not None
+        )
+        rest_wer: float | None = (rest_edits / rest_ref_words) if rest_ref_words > 0 else 0.0
+    else:
+        rest_wer = None
+
     total_hits = sum(r.term_hits for r in rows)
     total_terms = sum(r.term_total for r in rows)
     term_rate = (total_hits / total_terms) if total_terms > 0 else 1.0
     latencies = [r.stt_ms for r in rows if r.stt_ms is not None]
     mean_stt = round(statistics.mean(latencies), 1) if latencies else None
+    no_tx_count = sum(1 for r in rows if r.no_transcript)
     err_count = sum(1 for r in rows if r.error is not None)
-    return wer, term_rate, mean_stt, len(rows), err_count
+    return wer, rest_wer, term_rate, mean_stt, len(rows), no_tx_count, err_count
 
 
-def _print_report(
+def _print_variant_table(
+    title: str | None,
     variants: list[EvalVariant],
-    results: list[ClipResult],
-    output_json: Path,
-) -> None:
+    rows_for_table: list[ClipResult],
+    show_rest: bool,
+) -> EvalVariant | None:
     by_variant: dict[str, list[ClipResult]] = defaultdict(list)
-    for row in results:
+    for row in rows_for_table:
         by_variant[row.variant].append(row)
 
-    print("\n| Variant | Config | Clips | WER | Tech-Term Hit | Mean stt_ms | Errors |")
-    print("| --- | --- | ---: | ---: | ---: | ---: | ---: |")
+    if title:
+        print(f"\n### Audio settings: {title}")
+    if show_rest:
+        print(
+            "\n| Variant | Config | Clips | Stream WER | REST WER | Tech-Term Hit | "
+            "Mean stt_ms | No transcript | Errors |"
+        )
+        print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    else:
+        print(
+            "\n| Variant | Config | Clips | WER | Tech-Term Hit | "
+            "Mean stt_ms | No transcript | Errors |"
+        )
+        print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+
     best_variant: EvalVariant | None = None
     best_wer = float("inf")
     for variant in variants:
         rows = by_variant.get(variant.code, [])
         if not rows:
             continue
-        wer, term_rate, mean_stt, count, err_count = _summarize_group(rows)
+        wer, rest_wer, term_rate, mean_stt, count, no_tx, err_count = _summarize_group(rows)
         stt_str = f"{mean_stt:.1f}" if mean_stt is not None else "n/a"
-        print(
-            f"| {variant.code} | {variant.label} | {count} | {wer * 100:.1f}% "
-            f"| {term_rate * 100:.1f}% | {stt_str} | {err_count} |"
-        )
+        if show_rest:
+            rest_str = f"{rest_wer * 100:.1f}%" if rest_wer is not None else "n/a"
+            print(
+                f"| {variant.code} | {variant.label} | {count} | {wer * 100:.1f}% "
+                f"| {rest_str} | {term_rate * 100:.1f}% | {stt_str} | {no_tx} | {err_count} |"
+            )
+        else:
+            print(
+                f"| {variant.code} | {variant.label} | {count} | {wer * 100:.1f}% "
+                f"| {term_rate * 100:.1f}% | {stt_str} | {no_tx} | {err_count} |"
+            )
         if wer < best_wer:
             best_wer = wer
             best_variant = variant
+    return best_variant
+
+
+def print_report(
+    variants: list[EvalVariant],
+    results: list[ClipResult],
+    output_json: Path,
+    model: str,
+    endpointing_ms: int,
+    utterance_end_ms: int,
+    show_rest: bool,
+) -> None:
+    print("\n### Query parameters per variant (API key redacted)")
+    for variant in variants:
+        qstr = describe_variant_query(
+            variant,
+            model=model,
+            endpointing_ms=endpointing_ms,
+            utterance_end_ms=utterance_end_ms,
+        )
+        print(f"- {variant.code} ({variant.label}): {qstr}")
 
     suffixes = sorted({row.audio_suffix for row in results})
+    by_variant: dict[str, list[ClipResult]] = defaultdict(list)
+    for row in results:
+        by_variant[row.variant].append(row)
+
+    best_variant: EvalVariant | None = None
     if len(suffixes) > 1:
-        print("\n### Breakdown by audio settings suffix")
-        print("| Variant | Audio Suffix | Clips | WER | Tech-Term Hit | Mean stt_ms |")
-        print("| --- | --- | ---: | ---: | ---: | ---: |")
-        for variant in variants:
-            for suffix in suffixes:
-                rows = [
-                    r
-                    for r in by_variant.get(variant.code, [])
-                    if r.audio_suffix == suffix
-                ]
-                if not rows:
-                    continue
-                wer, term_rate, mean_stt, count, _ = _summarize_group(rows)
-                stt_str = f"{mean_stt:.1f}" if mean_stt is not None else "n/a"
-                print(
-                    f"| {variant.code} | {suffix} | {count} | {wer * 100:.1f}% "
-                    f"| {term_rate * 100:.1f}% | {stt_str} |"
-                )
+        for suffix in suffixes:
+            subset = [r for r in results if r.audio_suffix == suffix]
+            candidate = _print_variant_table(suffix, variants, subset, show_rest)
+            if best_variant is None:
+                best_variant = candidate
+    else:
+        best_variant = _print_variant_table(
+            suffixes[0] if suffixes else None, variants, results, show_rest
+        )
 
     if best_variant is not None:
         best_rows = sorted(
@@ -484,11 +694,18 @@ def _print_report(
             key=lambda r: (r.wer, r.edit_distance),
             reverse=True,
         )[:5]
-        print(f"\n### Worst {len(best_rows)} clips for best variant ({best_variant.code}: "
-              f"{best_variant.label})")
+        print(
+            f"\n### Worst {len(best_rows)} clips for best variant ({best_variant.code}: "
+            f"{best_variant.label})"
+        )
         for row in best_rows:
             diff = format_word_diff(row.reference, row.hypothesis)
-            print(f"- {row.clip} (WER={row.wer * 100:.1f}%, stt_ms={row.stt_ms}): {diff}")
+            diag_note = f", diag={row.diagnostic}" if row.diagnostic else ""
+            rest_note = f", REST={row.rest_wer * 100:.1f}%" if row.rest_wer is not None else ""
+            print(
+                f"- {row.clip} (WER={row.wer * 100:.1f}%{rest_note}, "
+                f"stt_ms={row.stt_ms}{diag_note}): {diff}"
+            )
 
     print(f"\nSaved full JSON results to: {output_json}")
 
@@ -499,6 +716,7 @@ async def run_eval(
     synthetic_count: int | None,
     speed: float,
     selected_variants: Sequence[str] | None,
+    enable_rest: bool = False,
 ) -> None:
     """Run Deepgram STT variant evaluation across local or synthetic WAV clips."""
     settings = get_settings()
@@ -543,22 +761,39 @@ async def run_eval(
 
     print(
         f"Evaluating {len(clips)} clip(s) x {len(variants)} variant(s) "
-        f"on model={model}, keyterms={len(keyterms)}, speed={speed}x"
+        f"on model={model}, keyterms={len(keyterms)}, speed={speed}x, rest={enable_rest}"
     )
     results: list[ClipResult] = []
-    for variant in variants:
-        for clip in clips:
-            row = await _eval_single_clip(
-                clip=clip,
-                pcm=pcm_by_clip[clip.path],
-                variant=variant,
-                api_key=api_key,
-                model=model,
-                endpointing_ms=settings.stt_endpointing_ms,
-                utterance_end_ms=settings.stt_utterance_end_ms,
-                speed=speed,
-            )
-            results.append(row)
+    if enable_rest:
+        async with httpx.AsyncClient(timeout=30.0) as rest_client:
+            for variant in variants:
+                for clip in clips:
+                    row = await eval_single_clip(
+                        clip=clip,
+                        pcm=pcm_by_clip[clip.path],
+                        variant=variant,
+                        api_key=api_key,
+                        model=model,
+                        endpointing_ms=settings.stt_endpointing_ms,
+                        utterance_end_ms=settings.stt_utterance_end_ms,
+                        speed=speed,
+                        rest_client=rest_client,
+                    )
+                    results.append(row)
+    else:
+        for variant in variants:
+            for clip in clips:
+                row = await eval_single_clip(
+                    clip=clip,
+                    pcm=pcm_by_clip[clip.path],
+                    variant=variant,
+                    api_key=api_key,
+                    model=model,
+                    endpointing_ms=settings.stt_endpointing_ms,
+                    utterance_end_ms=settings.stt_utterance_end_ms,
+                    speed=speed,
+                )
+                results.append(row)
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
@@ -567,6 +802,7 @@ async def run_eval(
         "timestamp": ts,
         "model": model,
         "synthetic": synthetic_count is not None,
+        "rest_enabled": enable_rest,
         "keyterm_count": len(keyterms),
         "speed": speed,
         "variants": [
@@ -576,6 +812,12 @@ async def run_eval(
                 "language": v.language,
                 "use_keyterms": v.use_keyterms,
                 "smart_format": v.smart_format,
+                "query_summary": describe_variant_query(
+                    v,
+                    model=model,
+                    endpointing_ms=settings.stt_endpointing_ms,
+                    utterance_end_ms=settings.stt_utterance_end_ms,
+                ),
             }
             for v in variants
         ],
@@ -593,13 +835,28 @@ async def run_eval(
                 "term_hits": r.term_hits,
                 "term_total": r.term_total,
                 "stt_ms": r.stt_ms,
+                "interim_count": r.interim_count,
+                "no_transcript": r.no_transcript,
+                "diagnostic": r.diagnostic,
                 "error": r.error,
+                "rest_hypothesis": r.rest_hypothesis,
+                "rest_wer": r.rest_wer,
+                "rest_edit_distance": r.rest_edit_distance,
+                "rest_error": r.rest_error,
             }
             for r in results
         ],
     }
     out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    _print_report(variants, results, out_json)
+    print_report(
+        variants,
+        results,
+        out_json,
+        model=model,
+        endpointing_ms=settings.stt_endpointing_ms,
+        utterance_end_ms=settings.stt_utterance_end_ms,
+        show_rest=enable_rest,
+    )
 
 
 def main() -> None:
@@ -629,6 +886,11 @@ def main() -> None:
         default=None,
         help="Generate N synthetic Aura TTS clips for pipeline verification only.",
     )
+    parser.add_argument(
+        "--rest",
+        action="store_true",
+        help="Also evaluate every clip/variant via Deepgram pre-recorded REST endpoint.",
+    )
     args = parser.parse_args()
     selected = None if args.variants.strip().lower() == "all" else args.variants.split(",")
     asyncio.run(
@@ -637,6 +899,7 @@ def main() -> None:
             synthetic_count=args.synthetic,
             speed=float(args.speed),
             selected_variants=selected,
+            enable_rest=bool(args.rest),
         )
     )
 
