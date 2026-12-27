@@ -135,7 +135,7 @@ class TurnTimer:
 
     def to_question_latency_payload(
         self,
-        debug: dict[str, dict[str, float | None]] | None = None,
+        debug: dict[str, object] | None = None,
     ) -> dict[str, object]:
         """Build the follow-up latency message emitted when question audio starts."""
         payload: dict[str, object] = {

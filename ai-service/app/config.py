@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     tts_fallback_voice: str | None = None
     tts_speed: float | None = None
     tts_sample_rate: int = 16000
+    tts_pipelining: bool = True
 
     stt_model: str | None = None
     stt_language: str | None = None

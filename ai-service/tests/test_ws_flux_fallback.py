@@ -121,6 +121,10 @@ class _FakeTts:
     def flush_budget(self) -> FlushBudget:
         return self._flush_budget
 
+    @property
+    def reconnect_count(self) -> int:
+        return 0
+
     async def connect(self) -> None:
         if self._fail_connect:
             raise TtsUnavailableError(f"{self.name} connect failed")
