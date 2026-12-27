@@ -29,7 +29,9 @@ from app.ingest.resume_parser import (
 )
 from app.log_filters import install_access_log_redaction
 from app.voice.llm_client import LlmChain, build_llm_chain_entries
+from app.voice.sample_node import SAMPLE_WEBHOOK_NODE
 from app.voice.stt_stream import DeepgramSttConfig, DeepgramSttSession, SttSessionFactory
+from app.voice.stt_vocab import build_keyterms, extract_node_keyterms
 from app.voice.tts_base import TtsSessionFactory
 from app.voice.tts_flux import DeepgramFluxTtsConfig, DeepgramFluxTtsSession
 from app.voice.tts_stream import DeepgramTtsConfig, DeepgramTtsSession
@@ -196,12 +198,19 @@ def get_stt_factory(
     if not api_key or not model:
         return None
     language = settings.stt_language.strip() if settings.stt_language is not None else ""
+    keyterms = (
+        tuple(build_keyterms(extract_node_keyterms(SAMPLE_WEBHOOK_NODE)))
+        if settings.stt_keyterms_enabled
+        else ()
+    )
     config = DeepgramSttConfig(
         api_key=api_key,
         model=model,
         language=language or None,
         endpointing_ms=settings.stt_endpointing_ms,
         utterance_end_ms=settings.stt_utterance_end_ms,
+        keyterms=keyterms,
+        smart_format=settings.stt_smart_format,
     )
     return lambda: DeepgramSttSession(config)
 

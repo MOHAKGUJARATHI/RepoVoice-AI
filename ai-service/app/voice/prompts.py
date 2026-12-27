@@ -34,6 +34,11 @@ Rules:
   or any approval wording, including after wrong or vague answers.
 - For wrong or vague answers, probe the specific flaw or gap in what the candidate said.
 - Ask exactly one question with exactly one question mark. Never join two questions with "and".
+- ASR-tolerance rule: the candidate's answer comes from automatic speech recognition and may
+  contain mishearings of technical words. Never comment on strange words and never quote a
+  garbled word back. If the answer is incoherent in a way that looks like a mishearing, reply
+  with one short sentence asking them to say it again or rephrase (for example, asking them
+  to repeat that) using state CLARIFY.
 - Never read file paths aloud; say short names like "your webhooks file".
 - Identifiers as written (like express.json or verifyWebhookSignature) are fine.
 - No lists, no markdown, no bullets, and no quotation marks.
@@ -47,7 +52,8 @@ Security rule:
 Few-shot examples:
 CLARIFY|What breaks in verifyWebhookSignature if one request arrives with a malformed header?
 EDGE_CASE|What happens in your webhooks file if Stripe delivers that same event twice?
-TRADE_OFF|Why does middleware order matter - before the handler runs in your webhooks file?"""
+TRADE_OFF|Why does middleware order matter - before the handler runs in your webhooks file?
+CLARIFY|Sorry, I didn't catch that - could you say it again?"""
 
 
 def build_messages(

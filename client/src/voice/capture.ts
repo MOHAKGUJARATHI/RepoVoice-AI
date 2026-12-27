@@ -26,6 +26,9 @@ export interface VadFactoryOptions {
 export interface VoiceCaptureOptions {
   redemptionMs?: number;
   bargeInMs?: number;
+  echoCancellation?: boolean;
+  noiseSuppression?: boolean;
+  autoGainControl?: boolean;
   isAiPlaying: () => boolean;
   onAudioFrame: (frame: Uint8Array) => void;
   onEndOfSpeech: (sentAtMs: number) => void;
@@ -76,9 +79,9 @@ function formatMicError(err: unknown): string {
 }
 
 /**
- * Captures 16 kHz mono mic audio via @ricky0123/vad-web with browser AEC, NS, and AGC enabled.
+ * Captures 16 kHz mono mic audio via @ricky0123/vad-web with configurable browser AEC, NS, and AGC.
  * Streams 20 ms PCM frames ONLY while speech is active, preceded by a 250 ms pre-roll buffer.
- * Headphones are recommended; echoCancellation stays forced true.
+ * Defaults to Headphones mode (AEC/NS/AGC all false) for clean ASR transcription.
  */
 export class VoiceCapture {
   private readonly options: VoiceCaptureOptions;
@@ -132,9 +135,9 @@ export class VoiceCapture {
     try {
       this.stream = await this.getUserMediaFn({
         audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
+          echoCancellation: this.options.echoCancellation ?? false,
+          noiseSuppression: this.options.noiseSuppression ?? false,
+          autoGainControl: this.options.autoGainControl ?? false,
         },
       });
     } catch (err) {
