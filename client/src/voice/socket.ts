@@ -11,6 +11,18 @@ export interface LatencyPayload {
   total_ms: number | null;
 }
 
+export interface ChunkTimingDebug {
+  chunk_ready: number | null;
+  sent_to_tts: number | null;
+  tts_first_byte: number | null;
+  tts_done: number | null;
+}
+
+export interface LatencyQuestionDebug {
+  opener?: ChunkTimingDebug;
+  question?: ChunkTimingDebug;
+}
+
 export type ServerMessage =
   | { type: "status"; state: VoiceStatus }
   | { type: "transcript"; text: string; final: boolean }
@@ -18,7 +30,11 @@ export type ServerMessage =
   | { type: "reply_chunk"; text: string; state: string; kind?: "opener" }
   | { type: "reply_done"; model: string }
   | LatencyPayload
-  | { type: "latency_question"; first_question_audio_ms: number | null }
+  | {
+      type: "latency_question";
+      first_question_audio_ms: number | null;
+      debug?: LatencyQuestionDebug;
+    }
   | {
       type: "audio_start";
       encoding: string;
@@ -125,6 +141,38 @@ export function parseServerMessage(raw: string): ServerMessage | null {
       };
     }
     case "latency_question": {
+      const rawDebug = parsed["debug"];
+      if (isRecord(rawDebug)) {
+        const parseChunkTiming = (
+          val: unknown,
+        ): ChunkTimingDebug | undefined => {
+          if (!isRecord(val)) {
+            return undefined;
+          }
+          return {
+            chunk_ready: asNullableNumber(val["chunk_ready"]),
+            sent_to_tts: asNullableNumber(val["sent_to_tts"]),
+            tts_first_byte: asNullableNumber(val["tts_first_byte"]),
+            tts_done: asNullableNumber(val["tts_done"]),
+          };
+        };
+        const debug: LatencyQuestionDebug = {};
+        const openerDebug = parseChunkTiming(rawDebug["opener"]);
+        const questionDebug = parseChunkTiming(rawDebug["question"]);
+        if (openerDebug !== undefined) {
+          debug.opener = openerDebug;
+        }
+        if (questionDebug !== undefined) {
+          debug.question = questionDebug;
+        }
+        return {
+          type: "latency_question",
+          first_question_audio_ms: asNullableNumber(
+            parsed["first_question_audio_ms"],
+          ),
+          debug,
+        };
+      }
       return {
         type: "latency_question",
         first_question_audio_ms: asNullableNumber(
