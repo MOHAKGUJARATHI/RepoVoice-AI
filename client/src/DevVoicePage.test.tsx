@@ -23,6 +23,7 @@ afterEach(() => {
 describe("DevVoicePage", () => {
   it("renders controls, headphones reminder, and wires Start to fakes", async () => {
     let socketOpts: VoiceSocketOptions | null = null;
+    let capturedOpts: Record<string, unknown> | null = null;
     const fakeSocket: SocketLike = {
       connect: vi.fn(() => Promise.resolve()),
       sendAudio: vi.fn(),
@@ -55,7 +56,10 @@ describe("DevVoicePage", () => {
           socketOpts = opts;
           return fakeSocket;
         }}
-        createCapture={() => fakeCapture}
+        createCapture={(opts) => {
+          capturedOpts = opts as unknown as Record<string, unknown>;
+          return fakeCapture;
+        }}
         createPlayer={() => fakePlayer}
       />,
     );
@@ -65,11 +69,27 @@ describe("DevVoicePage", () => {
       "disconnected",
     );
 
+    const nsBox = screen.getByLabelText("noiseSuppression");
+    const agcBox = screen.getByLabelText("autoGainControl");
+    const ecBox = screen.getByLabelText("echoCancellation");
+    expect(nsBox).toBeChecked();
+    expect(agcBox).toBeChecked();
+    expect(ecBox).toBeChecked();
+
+    fireEvent.click(agcBox);
+    expect(agcBox).not.toBeChecked();
+
     fireEvent.click(screen.getByRole("button", { name: "Start" }));
     await waitFor(() => {
       expect(fakePlayer.unlock).toHaveBeenCalledTimes(1);
       expect(fakeCapture.start).toHaveBeenCalledTimes(1);
       expect(fakeSocket.connect).toHaveBeenCalledTimes(1);
+    });
+
+    expect(capturedOpts).toMatchObject({
+      noiseSuppression: true,
+      autoGainControl: false,
+      echoCancellation: true,
     });
 
     act(() => {

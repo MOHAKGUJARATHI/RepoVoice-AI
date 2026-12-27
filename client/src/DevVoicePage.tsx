@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 
 import {
+  TestClipRecorder,
+  type StartClipRecorderFn,
+  type TriggerDownloadFn,
+} from "./TestClipRecorder";
+import {
   DEFAULT_REDEMPTION_MS,
   VoiceCapture,
   type VoiceCaptureOptions,
@@ -67,6 +72,8 @@ export interface DevVoicePageProps {
   createSocket?: (options: VoiceSocketOptions) => SocketLike;
   createCapture?: (options: VoiceCaptureOptions) => CaptureLike;
   createPlayer?: (options: PcmPlayerOptions) => PlayerLike;
+  startClipRecorder?: StartClipRecorderFn;
+  triggerDownload?: TriggerDownloadFn;
 }
 
 const DEFAULT_API_BASE = "http://127.0.0.1:8000";
@@ -96,6 +103,8 @@ export function DevVoicePage({
   createSocket = (opts) => new VoiceSocketClient(opts),
   createCapture = (opts) => new VoiceCapture(opts),
   createPlayer = (opts) => new PcmPlayer(opts),
+  startClipRecorder,
+  triggerDownload,
 }: DevVoicePageProps) {
   const [status, setStatus] = useState<UiStatus>("disconnected");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -111,6 +120,9 @@ export function DevVoicePage({
   const [startBufferMs, setStartBufferMs] = useState<number>(
     DEFAULT_START_BUFFER_MS,
   );
+  const [noiseSuppression, setNoiseSuppression] = useState<boolean>(true);
+  const [autoGainControl, setAutoGainControl] = useState<boolean>(true);
+  const [echoCancellation, setEchoCancellation] = useState<boolean>(true);
   const [lastTurn, setLastTurn] = useState<TurnMetrics | null>(null);
   const [summary, setSummary] = useState<MetricsSummary>({
     count: 0,
@@ -282,6 +294,9 @@ export function DevVoicePage({
 
     const capture = createCapture({
       redemptionMs,
+      noiseSuppression,
+      autoGainControl,
+      echoCancellation,
       isAiPlaying: () => player.isPlaying(),
       onAudioFrame: (frame) => {
         socket.sendAudio(frame);
@@ -405,6 +420,37 @@ export function DevVoicePage({
         </label>
       </div>
 
+      <div className="flex flex-wrap items-center gap-5 text-xs text-slate-300">
+        <label className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            checked={noiseSuppression}
+            onChange={(e) => setNoiseSuppression(e.target.checked)}
+            className="rounded border-slate-700 bg-slate-950"
+          />
+          noiseSuppression
+        </label>
+        <label className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            checked={autoGainControl}
+            onChange={(e) => setAutoGainControl(e.target.checked)}
+            className="rounded border-slate-700 bg-slate-950"
+          />
+          autoGainControl
+        </label>
+        <label className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            checked={echoCancellation}
+            onChange={(e) => setEchoCancellation(e.target.checked)}
+            className="rounded border-slate-700 bg-slate-950"
+          />
+          echoCancellation
+        </label>
+        <span className="text-slate-500">Applies on next Start</span>
+      </div>
+
       {warningMsg && (
         <div
           role="status"
@@ -493,6 +539,12 @@ export function DevVoicePage({
           </p>
         )}
       </div>
+
+      <TestClipRecorder
+        audioSettings={{ noiseSuppression, autoGainControl, echoCancellation }}
+        {...(startClipRecorder ? { startRecorder: startClipRecorder } : {})}
+        {...(triggerDownload ? { triggerDownload } : {})}
+      />
     </section>
   );
 }
