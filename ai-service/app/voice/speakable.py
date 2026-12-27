@@ -36,6 +36,41 @@ def to_caption_text(text: str) -> str:
     return cleaned
 
 
+def _should_keep_initial_cap(first_word: str) -> bool:
+    """Keep initial capital for 'I', acronyms (HMAC, JSON), or identifiers."""
+    cleaned = first_word.strip("\"'`()[]{}.,?!:;")
+    if not cleaned:
+        return True
+    if cleaned == "I" or cleaned.startswith(("I'", "I\u2019")):
+        return True
+    if "." in cleaned or "_" in cleaned:
+        return True
+    if any(ch.isdigit() for ch in cleaned):
+        return True
+    # Acronyms (HMAC, JSON, API) or camelCase/PascalCase identifiers (MongoDB, UseEffect).
+    if len(cleaned) >= 2 and cleaned[:2].isupper():
+        return True
+    return any(ch.isupper() for ch in cleaned[1:])
+
+
+def polish_question_caption(opener: str, caption: str) -> str:
+    """Lowercase question caption's first letter after a continuation opener ('So,', 'Okay, so').
+
+    Leaves TTS text unchanged and preserves acronyms, 'I', dotted/underscore identifiers,
+    digits, and camelCase/PascalCase words.
+    """
+    if not caption:
+        return caption
+    op = opener.strip()
+    is_continuation = op.endswith(",") or op.lower().endswith(" so")
+    if not is_continuation:
+        return caption
+    first_word = caption.split(None, 1)[0]
+    if not caption[0].isupper() or _should_keep_initial_cap(first_word):
+        return caption
+    return caption[0].lower() + caption[1:]
+
+
 def to_speakable(text: str) -> str:
     """Normalize a reply chunk so TTS pronounces identifiers and punctuation naturally."""
     cleaned = to_caption_text(text)

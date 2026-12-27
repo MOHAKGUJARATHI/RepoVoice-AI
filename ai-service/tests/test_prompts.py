@@ -95,3 +95,4 @@ def test_system_prompt_includes_asr_tolerance_rule_and_few_shot() -> None:
     assert "never quote a" in sys_text.lower()
     assert "garbled word" in sys_text.lower()
     assert "CLARIFY|Sorry, I didn't catch that - could you say it again?" in sys_text
+    assert 'After a comma opener (such as "So," or "Okay, so")' in sys_text
