@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { float32ToInt16LE } from "./pcm";
 import {
+  nextAdaptiveStartBufferMs,
   PcmPlayer,
   type AudioBufferLike,
   type AudioBufferSourceNodeLike,
@@ -116,5 +117,33 @@ describe("PcmPlayer", () => {
     player.stop();
     expect(fakeCtx.sources.every((s) => s.stopped)).toBe(true);
     expect(player.isPlaying()).toBe(false);
+    expect(player.getUnderrunCount()).toBe(1);
+  });
+
+  it("handles odd-length PCM frames without shifting samples", () => {
+    const contexts: FakeAudioContext[] = [];
+    const player = new PcmPlayer({
+      defaultSampleRate: 16000,
+      startBufferMs: 60,
+      createContext: (sr) => {
+        const ctx = new FakeAudioContext(sr);
+        contexts.push(ctx);
+        return ctx;
+      },
+    });
+    // 3 bytes then 1 byte = 2 complete samples (4 bytes).
+    player.enqueue(new Uint8Array([1, 0, 2]));
+    player.enqueue(new Uint8Array([0]));
+    expect(player.getOddFrameCount()).toBe(2);
+    expect(contexts[0]?.sources).toHaveLength(2);
+  });
+
+  it("raises adaptive start buffer by 60 ms on underrun up to 300 ms and never lowers", () => {
+    expect(nextAdaptiveStartBufferMs(60, 0)).toBe(60);
+    expect(nextAdaptiveStartBufferMs(60, 1)).toBe(120);
+    expect(nextAdaptiveStartBufferMs(120, 3)).toBe(180);
+    expect(nextAdaptiveStartBufferMs(280, 1)).toBe(300);
+    expect(nextAdaptiveStartBufferMs(300, 2)).toBe(300);
+    expect(nextAdaptiveStartBufferMs(180, 0)).toBe(180);
   });
 });

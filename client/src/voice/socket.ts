@@ -21,6 +21,7 @@ export interface ChunkTimingDebug {
 export interface LatencyQuestionDebug {
   opener?: ChunkTimingDebug;
   question?: ChunkTimingDebug;
+  counters?: Record<string, number>;
 }
 
 export type ServerMessage =
@@ -159,11 +160,21 @@ export function parseServerMessage(raw: string): ServerMessage | null {
         const debug: LatencyQuestionDebug = {};
         const openerDebug = parseChunkTiming(rawDebug["opener"]);
         const questionDebug = parseChunkTiming(rawDebug["question"]);
+        const rawCounters = rawDebug["counters"];
         if (openerDebug !== undefined) {
           debug.opener = openerDebug;
         }
         if (questionDebug !== undefined) {
           debug.question = questionDebug;
+        }
+        if (isRecord(rawCounters)) {
+          const counters: Record<string, number> = {};
+          for (const [k, v] of Object.entries(rawCounters)) {
+            if (typeof v === "number" && Number.isFinite(v)) {
+              counters[k] = v;
+            }
+          }
+          debug.counters = counters;
         }
         return {
           type: "latency_question",
@@ -232,7 +243,7 @@ export interface VoiceSocketOptions {
   onOpen?: () => void;
   onMessage: (message: ServerMessage) => void;
   onAudio: (pcm: Uint8Array) => void;
-  onClose?: () => void;
+  onClose?: (code: number, reason: string) => void;
   onError?: (reason: string) => void;
   fetchFn?: typeof fetch;
   wsFactory?: (url: string) => WebSocketLike;
@@ -322,10 +333,10 @@ export class VoiceSocketClient {
       this.options.onError?.("WebSocket connection error.");
     };
 
-    ws.onclose = () => {
+    ws.onclose = (ev: CloseEvent) => {
       this.ws = null;
       if (!this.manuallyClosed) {
-        this.options.onClose?.();
+        this.options.onClose?.(ev.code, ev.reason);
       }
     };
   }
