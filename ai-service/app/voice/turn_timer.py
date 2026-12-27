@@ -15,6 +15,25 @@ def _signed_diff_ms(start: float | None, end: float | None) -> float | None:
 
 
 @dataclass
+class ChunkTiming:
+    """Monotonic per-chunk timing marks relative to stt_final (in ms)."""
+
+    chunk_ready: float | None = None
+    sent_to_tts: float | None = None
+    tts_first_byte: float | None = None
+    tts_done: float | None = None
+
+    def to_dict(self) -> dict[str, float | None]:
+        """Serialize timing marks as JSON-safe dict."""
+        return {
+            "chunk_ready": self.chunk_ready,
+            "sent_to_tts": self.sent_to_tts,
+            "tts_first_byte": self.tts_first_byte,
+            "tts_done": self.tts_done,
+        }
+
+
+@dataclass
 class TurnTimer:
     """Monotonic timestamps and stage durations (in ms) for one interview turn."""
 
@@ -109,9 +128,20 @@ class TurnTimer:
             "total_ms": self.total_ms,
         }
 
-    def to_question_latency_payload(self) -> dict[str, str | float | None]:
+    def ms_since_stt_final(self, ts: float | None = None) -> float | None:
+        """Return monotonic ms elapsed since stt_final, or None if unset."""
+        target = time.monotonic() if ts is None else ts
+        return _signed_diff_ms(self.stt_final, target)
+
+    def to_question_latency_payload(
+        self,
+        debug: dict[str, dict[str, float | None]] | None = None,
+    ) -> dict[str, object]:
         """Build the follow-up latency message emitted when question audio starts."""
-        return {
+        payload: dict[str, object] = {
             "type": "latency_question",
             "first_question_audio_ms": self.first_question_audio_ms,
         }
+        if debug is not None:
+            payload["debug"] = debug
+        return payload

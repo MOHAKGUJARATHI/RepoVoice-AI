@@ -171,16 +171,23 @@ class _FakeTtsSession:
     async def connect(self) -> None:
         self.connected = True
 
-    async def speak(self, text: str) -> AsyncIterator[bytes]:
+    async def send_speak(self, text: str) -> None:
         self.spoken_texts.append(text)
         if self._on_speak_release is not None:
             self._on_speak_release.set()
         self._flush_budget.record_flush()
         if self._fail_speak:
             raise TtsUnavailableError("tts down")
+
+    async def recv_chunk(self) -> AsyncIterator[bytes]:
         for frame in self._frames:
             if self._per_frame_delay_s > 0:
                 await asyncio.sleep(self._per_frame_delay_s)
+            yield frame
+
+    async def speak(self, text: str) -> AsyncIterator[bytes]:
+        await self.send_speak(text)
+        async for frame in self.recv_chunk():
             yield frame
 
     async def clear(self) -> None:

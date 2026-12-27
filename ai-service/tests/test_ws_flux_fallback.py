@@ -126,9 +126,11 @@ class _FakeTts:
             raise TtsUnavailableError(f"{self.name} connect failed")
         self.connected = True
 
-    async def speak(self, text: str) -> AsyncIterator[bytes]:
+    async def send_speak(self, text: str) -> None:
         self.spoken_texts.append(text)
         self._flush_budget.record_flush()
+
+    async def recv_chunk(self) -> AsyncIterator[bytes]:
         if self._delay_before_audio_s > 0:
             await asyncio.sleep(self._delay_before_audio_s)
         if self._fail_before_audio:
@@ -137,6 +139,11 @@ class _FakeTts:
         if self._fail_mid_chunk:
             raise TtsUnavailableError(f"{self.name} mid-chunk error")
         for frame in self._frames[1:]:
+            yield frame
+
+    async def speak(self, text: str) -> AsyncIterator[bytes]:
+        await self.send_speak(text)
+        async for frame in self.recv_chunk():
             yield frame
 
     async def clear(self) -> None:
@@ -319,7 +326,7 @@ def test_flux_mid_chunk_error_switches_only_after_chunk(monkeypatch: MonkeyPatch
     assert len(warnings) == 1
     # 1 partial frame from Flux for opener + 2 full frames from Aura for question.
     assert bin_count == 3
-    assert flux.spoken_texts == ["Okay."]
+    assert flux.spoken_texts[0] == "Okay."
     assert aura.spoken_texts == ["Why keep the raw body intact?"]
 
 
