@@ -168,6 +168,10 @@ class _FakeTtsSession:
     def flush_budget(self) -> FlushBudget:
         return self._flush_budget
 
+    @property
+    def reconnect_count(self) -> int:
+        return 0
+
     async def connect(self) -> None:
         self.connected = True
 

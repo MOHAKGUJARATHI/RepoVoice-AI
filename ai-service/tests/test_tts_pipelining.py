@@ -109,6 +109,10 @@ class _PipeliningFakeTts:
     def flush_budget(self) -> FlushBudget:
         return self._flush_budget
 
+    @property
+    def reconnect_count(self) -> int:
+        return 0
+
     async def connect(self) -> None:
         self.connected = True
 
@@ -158,6 +162,7 @@ def _make_app(
     tts: _PipeliningFakeTts,
     *,
     dev_timing_debug: bool = False,
+    tts_pipelining: bool = True,
 ) -> FastAPI:
     test_app = FastAPI()
     registry = SessionRegistry()
@@ -165,6 +170,7 @@ def _make_app(
         service_token=SecretStr(TEST_SECRET),
         client_origin=VALID_ORIGIN,
         dev_timing_debug=dev_timing_debug,
+        tts_pipelining=tts_pipelining,
     )
     test_app.dependency_overrides[get_settings] = lambda: settings
 
@@ -365,3 +371,89 @@ def test_pipelining_still_respects_flush_budget(monkeypatch: MonkeyPatch) -> Non
     assert len(tts.sent_texts) == 2
     assert "First question?" in tts.sent_texts[1]
     assert "Second follow-up question?" in tts.sent_texts[1]
+
+
+def test_sequential_mode_waits_for_opener_before_sending_question(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """When TTS_PIPELINING=false, chunk 2 is sent only after chunk 1 completes."""
+    monkeypatch.setattr("app.voice.ws_handler.choose_opener", _fixed_so)
+    stt = _FakeStt()
+    llm = _FakeLlm(["CLARIFY|", "What breaks if parsing happens before verification?"])
+    tts = _PipeliningFakeTts()
+    app = _make_app(stt, llm, tts, tts_pipelining=False)
+    client = cast(Any, TestClient(app))
+    token = mint_ws_token("sess-seq-mode", TEST_SECRET, 60)
+
+    with client.websocket_connect(
+        f"/ws/interview/sess-seq-mode?token={token}",
+        headers={"origin": VALID_ORIGIN},
+    ) as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "status", "state": "listening"}
+        ws.send_json({"type": "end_of_speech"})
+        stt.emit(UtteranceComplete(text="raw body answer", source="finalize"))
+        audio, _msgs = _drain_turn(ws)
+        ws.send_json({"type": "end"})
+
+    assert tts.second_sent_while_first_active is False
+    assert len(audio) == 4
+
+
+def test_interleaved_pipelined_chunks_align_odd_frames_and_report_counters(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Odd provider frames stay aligned, never mix across chunks, and counters are reported."""
+    monkeypatch.setattr("app.voice.ws_handler.choose_opener", _fixed_so)
+    gate = asyncio.Event()
+    stt = _FakeStt()
+    llm = _FakeLlm(["CLARIFY|", "How does verification stay safe against tampering?"])
+    tts = _PipeliningFakeTts(
+        opener_frames=[b"\x10\x11\x12", b"\x13\x14\x15"],
+        question_frames=[b"\x20\x21\x22", b"\x23"],
+        chunk1_gate=gate,
+    )
+    app = _make_app(stt, llm, tts, dev_timing_debug=True, tts_pipelining=True)
+    client = cast(Any, TestClient(app))
+    token = mint_ws_token("sess-interleave", TEST_SECRET, 60)
+
+    events: list[str] = []
+    audio_frames: list[bytes] = []
+    msgs: list[dict[str, Any]] = []
+    with client.websocket_connect(
+        f"/ws/interview/sess-interleave?token={token}",
+        headers={"origin": VALID_ORIGIN},
+    ) as ws:
+        ws.send_json({"type": "start"})
+        assert ws.receive_json() == {"type": "status", "state": "listening"}
+        ws.send_json({"type": "end_of_speech"})
+        stt.emit(UtteranceComplete(text="raw body answer", source="finalize"))
+        while True:
+            raw = ws.receive()
+            if "bytes" in raw and raw["bytes"] is not None:
+                audio_frames.append(raw["bytes"])
+                events.append("binary")
+                continue
+            msg = cast(dict[str, Any], json.loads(raw["text"]))
+            msgs.append(msg)
+            events.append(str(msg["type"]))
+            if msg.get("type") == "status" and msg.get("state") == "listening":
+                break
+        ws.send_json({"type": "end"})
+
+    assert tts.second_sent_while_first_active is True
+    # Every binary frame forwarded to client is even-length and preserves exact sample bytes.
+    assert all(len(frame) % 2 == 0 for frame in audio_frames)
+    assert b"".join(audio_frames) == b"\x10\x11\x12\x13\x14\x15\x20\x21\x22\x23"
+    # audio_start precedes all binary frames; audio_end follows all binary frames.
+    first_bin = events.index("binary")
+    last_bin = len(events) - 1 - events[::-1].index("binary")
+    assert events.index("audio_start") < first_bin
+    assert events.index("audio_end") > last_bin
+
+    lq = next(m for m in msgs if m.get("type") == "latency_question")
+    counters = lq["debug"]["counters"]
+    assert counters["odd_frames_from_provider"] >= 2
+    assert counters["frames_forwarded"] > 0
+    assert counters["fallback_switches"] == 0
+    assert counters["tts_reconnects"] == 0
