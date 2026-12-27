@@ -79,3 +79,19 @@ def test_system_prompt_aura2_and_no_opener_rules() -> None:
         non_answer=False,
     )
     assert "is_non_answer: false" in msgs_ans[-1].content
+
+
+def test_system_prompt_includes_asr_tolerance_rule_and_few_shot() -> None:
+    """System prompt instructs model to handle garbled ASR gently with CLARIFY."""
+    messages = build_messages(
+        node=SAMPLE_WEBHOOK_NODE,
+        suggested_state="CLARIFY",
+        history=[],
+        candidate_answer="excess blood pressure verifying",
+        non_answer=False,
+    )
+    sys_text = messages[0].content
+    assert "automatic speech recognition" in sys_text
+    assert "never quote a" in sys_text.lower()
+    assert "garbled word" in sys_text.lower()
+    assert "CLARIFY|Sorry, I didn't catch that - could you say it again?" in sys_text
