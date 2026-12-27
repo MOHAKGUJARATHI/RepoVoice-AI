@@ -81,7 +81,7 @@ function formatMicError(err: unknown): string {
 /**
  * Captures 16 kHz mono mic audio via @ricky0123/vad-web with configurable browser AEC, NS, and AGC.
  * Streams 20 ms PCM frames ONLY while speech is active, preceded by a 250 ms pre-roll buffer.
- * Headphones are recommended; echoCancellation defaults to true.
+ * Defaults to Headphones mode (AEC/NS/AGC all false) for clean ASR transcription.
  */
 export class VoiceCapture {
   private readonly options: VoiceCaptureOptions;
@@ -135,9 +135,9 @@ export class VoiceCapture {
     try {
       this.stream = await this.getUserMediaFn({
         audio: {
-          echoCancellation: this.options.echoCancellation ?? true,
-          noiseSuppression: this.options.noiseSuppression ?? true,
-          autoGainControl: this.options.autoGainControl ?? true,
+          echoCancellation: this.options.echoCancellation ?? false,
+          noiseSuppression: this.options.noiseSuppression ?? false,
+          autoGainControl: this.options.autoGainControl ?? false,
         },
       });
     } catch (err) {

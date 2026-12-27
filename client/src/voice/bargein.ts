@@ -1,11 +1,13 @@
 /**
  * Pure barge-in confirmation state machine.
  *
- * Headphones are strongly recommended for live voice sessions to prevent speaker
- * leakage back into the microphone. Browser echoCancellation must stay enabled on
- * getUserMedia() so AI playback does not trigger false barge-in events.
+ * Headphones mode (default) disables browser audio processing for clean STT and uses
+ * a 200 ms sustained-speech threshold. Speakers mode enables browser echoCancellation
+ * and raises the sustained-speech threshold to 350 ms to avoid speaker-leak false triggers.
  */
-export const DEFAULT_BARGE_IN_MS = 200;
+export const HEADPHONES_BARGE_IN_MS = 200;
+export const SPEAKERS_BARGE_IN_MS = 350;
+export const DEFAULT_BARGE_IN_MS = HEADPHONES_BARGE_IN_MS;
 
 export class BargeInController {
   private readonly sustainedMs: number;

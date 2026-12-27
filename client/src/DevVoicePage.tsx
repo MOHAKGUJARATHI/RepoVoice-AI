@@ -6,6 +6,11 @@ import {
   type TriggerDownloadFn,
 } from "./TestClipRecorder";
 import {
+  AUDIO_MODE_SETTINGS,
+  getBargeInMsForMode,
+  resolveAudioMode,
+} from "./voice/audioMode";
+import {
   DEFAULT_REDEMPTION_MS,
   VoiceCapture,
   type VoiceCaptureOptions,
@@ -120,9 +125,22 @@ export function DevVoicePage({
   const [startBufferMs, setStartBufferMs] = useState<number>(
     DEFAULT_START_BUFFER_MS,
   );
-  const [noiseSuppression, setNoiseSuppression] = useState<boolean>(true);
-  const [autoGainControl, setAutoGainControl] = useState<boolean>(true);
-  const [echoCancellation, setEchoCancellation] = useState<boolean>(true);
+  const [noiseSuppression, setNoiseSuppression] = useState<boolean>(
+    AUDIO_MODE_SETTINGS.headphones.noiseSuppression,
+  );
+  const [autoGainControl, setAutoGainControl] = useState<boolean>(
+    AUDIO_MODE_SETTINGS.headphones.autoGainControl,
+  );
+  const [echoCancellation, setEchoCancellation] = useState<boolean>(
+    AUDIO_MODE_SETTINGS.headphones.echoCancellation,
+  );
+  const audioSettings = {
+    noiseSuppression,
+    autoGainControl,
+    echoCancellation,
+  };
+  const audioMode = resolveAudioMode(audioSettings);
+  const bargeInMs = getBargeInMsForMode(audioMode, audioSettings);
   const [lastTurn, setLastTurn] = useState<TurnMetrics | null>(null);
   const [summary, setSummary] = useState<MetricsSummary>({
     count: 0,
@@ -294,6 +312,7 @@ export function DevVoicePage({
 
     const capture = createCapture({
       redemptionMs,
+      bargeInMs,
       noiseSuppression,
       autoGainControl,
       echoCancellation,
@@ -358,6 +377,15 @@ export function DevVoicePage({
     }
   };
 
+  const handleAudioModeChange = (raw: string) => {
+    if (raw === "headphones" || raw === "speakers") {
+      const preset = AUDIO_MODE_SETTINGS[raw];
+      setEchoCancellation(preset.echoCancellation);
+      setNoiseSuppression(preset.noiseSuppression);
+      setAutoGainControl(preset.autoGainControl);
+    }
+  };
+
   const isActive = status !== "disconnected" && status !== "error";
 
   return (
@@ -365,8 +393,9 @@ export function DevVoicePage({
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <p className="text-sm text-slate-400">
-            Dev voice console — use headphones to prevent speaker echo into the
-            mic.
+            Dev voice console — Headphones mode (default) keeps browser audio
+            processing off for cleaner transcription. Switch to Speakers mode to
+            enable echo cancellation only.
           </p>
         </div>
         <span
@@ -420,7 +449,37 @@ export function DevVoicePage({
         </label>
       </div>
 
+      <div className="flex flex-wrap items-center gap-4 text-xs text-slate-300">
+        <label className="flex items-center gap-2">
+          Audio mode
+          <select
+            value={audioMode}
+            onChange={(e) => handleAudioModeChange(e.target.value)}
+            className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+          >
+            <option value="headphones">Headphones</option>
+            <option value="speakers">Speakers</option>
+            {audioMode === "custom" && <option value="custom">Custom</option>}
+          </select>
+        </label>
+        <span
+          data-testid="audio-mode-label"
+          className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] text-slate-300"
+        >
+          {audioMode === "headphones"
+            ? "Headphones"
+            : audioMode === "speakers"
+              ? "Speakers"
+              : "Custom"}{" "}
+          (barge-in {bargeInMs} ms)
+        </span>
+        <span className="text-slate-500">Applies on next Start</span>
+      </div>
+
       <div className="flex flex-wrap items-center gap-5 text-xs text-slate-300">
+        <span className="text-[11px] uppercase tracking-wide text-slate-500">
+          Advanced:
+        </span>
         <label className="flex items-center gap-2">
           <input
             type="checkbox"
@@ -448,7 +507,6 @@ export function DevVoicePage({
           />
           echoCancellation
         </label>
-        <span className="text-slate-500">Applies on next Start</span>
       </div>
 
       {warningMsg && (

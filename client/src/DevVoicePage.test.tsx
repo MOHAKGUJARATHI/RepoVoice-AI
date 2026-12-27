@@ -64,20 +64,38 @@ describe("DevVoicePage", () => {
       />,
     );
 
-    expect(screen.getByText(/headphones/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/keeps browser audio processing off/i),
+    ).toBeInTheDocument();
     expect(screen.getByTestId("voice-status")).toHaveTextContent(
       "disconnected",
     );
 
+    const modeSelect = screen.getByLabelText("Audio mode");
     const nsBox = screen.getByLabelText("noiseSuppression");
     const agcBox = screen.getByLabelText("autoGainControl");
     const ecBox = screen.getByLabelText("echoCancellation");
-    expect(nsBox).toBeChecked();
-    expect(agcBox).toBeChecked();
+    expect(modeSelect).toHaveValue("headphones");
+    expect(screen.getByTestId("audio-mode-label")).toHaveTextContent(
+      "Headphones (barge-in 200 ms)",
+    );
+    expect(nsBox).not.toBeChecked();
+    expect(agcBox).not.toBeChecked();
+    expect(ecBox).not.toBeChecked();
+
+    fireEvent.change(modeSelect, { target: { value: "speakers" } });
     expect(ecBox).toBeChecked();
+    expect(nsBox).not.toBeChecked();
+    expect(agcBox).not.toBeChecked();
+    expect(screen.getByTestId("audio-mode-label")).toHaveTextContent(
+      "Speakers (barge-in 350 ms)",
+    );
 
     fireEvent.click(agcBox);
-    expect(agcBox).not.toBeChecked();
+    expect(agcBox).toBeChecked();
+    expect(screen.getByTestId("audio-mode-label")).toHaveTextContent(
+      "Custom (barge-in 350 ms)",
+    );
 
     fireEvent.click(screen.getByRole("button", { name: "Start" }));
     await waitFor(() => {
@@ -87,8 +105,9 @@ describe("DevVoicePage", () => {
     });
 
     expect(capturedOpts).toMatchObject({
-      noiseSuppression: true,
-      autoGainControl: false,
+      bargeInMs: 350,
+      noiseSuppression: false,
+      autoGainControl: true,
       echoCancellation: true,
     });
 
