@@ -94,6 +94,8 @@ class DeepgramSttConfig:
     language: str | None = None
     endpointing_ms: int = 300
     utterance_end_ms: int = 1000
+    keyterms: tuple[str, ...] = ()
+    smart_format: bool = False
     keepalive_interval_seconds: float = KEEPALIVE_INTERVAL_SECONDS
 
 
@@ -107,21 +109,30 @@ def build_deepgram_listen_url(config: DeepgramSttConfig) -> str:
     - Punctuation: https://developers.deepgram.com/docs/punctuation
     - Filler words: https://developers.deepgram.com/docs/filler-words
     - VAD events: https://developers.deepgram.com/docs/speech-started
+    - Keyterm Prompting (Nova-3): https://developers.deepgram.com/docs/keyterm
+    - Smart Format: https://developers.deepgram.com/docs/smart-format
+    - Models & languages (Nova-3): https://developers.deepgram.com/docs/models-languages-overview
     """
-    params: dict[str, str] = {
-        "encoding": "linear16",
-        "sample_rate": str(STT_SAMPLE_RATE),
-        "channels": str(STT_CHANNELS),
-        "interim_results": "true",
-        "endpointing": str(config.endpointing_ms),
-        "utterance_end_ms": str(config.utterance_end_ms),
-        "vad_events": "true",
-        "punctuate": "true",
-        "filler_words": "true",
-        "model": config.model,
-    }
+    params: list[tuple[str, str]] = [
+        ("encoding", "linear16"),
+        ("sample_rate", str(STT_SAMPLE_RATE)),
+        ("channels", str(STT_CHANNELS)),
+        ("interim_results", "true"),
+        ("endpointing", str(config.endpointing_ms)),
+        ("utterance_end_ms", str(config.utterance_end_ms)),
+        ("vad_events", "true"),
+        ("punctuate", "true"),
+        ("filler_words", "true"),
+        ("model", config.model),
+    ]
     if config.language:
-        params["language"] = config.language
+        params.append(("language", config.language))
+    if config.smart_format:
+        params.append(("smart_format", "true"))
+    for term in config.keyterms:
+        cleaned = term.strip()
+        if cleaned:
+            params.append(("keyterm", cleaned))
     return f"wss://api.deepgram.com/v1/listen?{urlencode(params)}"
 
 

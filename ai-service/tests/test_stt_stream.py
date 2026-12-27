@@ -103,6 +103,25 @@ def test_build_deepgram_listen_url_includes_required_params() -> None:
     assert qs["filler_words"] == ["true"]
     assert qs["model"] == ["configured-model"]
     assert qs["language"] == ["en-US"]
+    assert "smart_format" not in qs
+    assert "keyterm" not in qs
+
+
+def test_build_deepgram_listen_url_includes_keyterms_and_smart_format() -> None:
+    """URL repeats URL-encoded keyterm params and adds smart_format only when enabled."""
+    cfg = DeepgramSttConfig(
+        api_key="never-in-url",
+        model="nova-3",
+        language="en-IN",
+        keyterms=("HMAC", "replay attack", "express.json", "  "),
+        smart_format=True,
+    )
+    url = build_deepgram_listen_url(cfg)
+    parsed = urlsplit(url)
+    qs = parse_qs(parsed.query)
+    assert qs["language"] == ["en-IN"]
+    assert qs["smart_format"] == ["true"]
+    assert qs["keyterm"] == ["HMAC", "replay attack", "express.json"]
 
 
 class _FakeWs:

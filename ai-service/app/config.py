@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     stt_language: str | None = None
     stt_endpointing_ms: int = 300
     stt_utterance_end_ms: int = 1000
+    stt_keyterms_enabled: bool = True
+    stt_smart_format: bool = False
 
     live_llm_model: str | None = None
     live_llm_model_secondary: str | None = None

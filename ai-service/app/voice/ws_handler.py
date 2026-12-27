@@ -26,6 +26,7 @@ from app.voice.stt_stream import (
     SttSessionProtocol,
     UtteranceComplete,
 )
+from app.voice.transcript_normalize import normalize_tech_transcript
 from app.voice.tts_base import (
     TTS_CHANNELS,
     TTS_ENCODING,
@@ -677,10 +678,11 @@ async def _read_stt_events(
                     timer.stt_ms,
                 )
                 interim_count = 0
+                normalized_text = normalize_tech_transcript(event.text)
                 await _send_json_locked(
                     websocket,
                     active_turn.send_lock,
-                    {"type": "utterance", "text": event.text},
+                    {"type": "utterance", "text": normalized_text},
                 )
                 await _send_json_locked(
                     websocket,
@@ -705,7 +707,7 @@ async def _read_stt_events(
                         _run_llm_turn(
                             websocket=websocket,
                             session_id=session_id,
-                            candidate_text=event.text,
+                            candidate_text=normalized_text,
                             timer=timer,
                             llm_chain=llm_chain,
                             tts_state=tts_state,
