@@ -127,6 +127,20 @@ describe("DevVoicePage", () => {
       socketOpts?.onMessage({
         type: "latency_question",
         first_question_audio_ms: 1720,
+        debug: {
+          opener: {
+            chunk_ready: 1,
+            sent_to_tts: 2,
+            tts_first_byte: 300,
+            tts_done: 700,
+          },
+          question: {
+            chunk_ready: 400,
+            sent_to_tts: 401,
+            tts_first_byte: 720,
+            tts_done: null,
+          },
+        },
       });
       socketOpts?.onMessage({ type: "audio_end" });
     });
@@ -135,6 +149,9 @@ describe("DevVoicePage", () => {
     expect(screen.getByText("testing mic")).toBeInTheDocument();
     expect(screen.getByText("Okay.")).toBeInTheDocument();
     expect(screen.getByText("1720 ms")).toBeInTheDocument();
+    expect(screen.getByTestId("timing-debug")).toHaveTextContent(
+      '"sent_to_tts":401',
+    );
 
     fireEvent.click(screen.getByRole("button", { name: "Stop" }));
     await waitFor(() => {

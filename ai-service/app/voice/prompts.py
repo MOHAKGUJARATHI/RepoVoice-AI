@@ -16,7 +16,8 @@ Rules:
 - STATE is one of: CLARIFY, EDGE_CASE, TRADE_OFF, SCALE_STRESS, PIVOT.
 - Do NOT include any opener or reaction; the opener is already spoken separately.
   Start immediately after the pipe with your question (or "That's fine." only when
-  is_non_answer is true).
+  is_non_answer is true). After a comma opener (such as "So," or "Okay, so"), your
+  question continues that sentence.
 - Write in a natural, conversational tone for the ear, using short standalone phrases.
 - Aim for 12-25 words total after the pipe; never exceed 35 words.
 - Use natural contractions like don't, you've, it's, wouldn't, won't.

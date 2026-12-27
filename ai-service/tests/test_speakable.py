@@ -1,4 +1,4 @@
-from app.voice.speakable import to_caption_text, to_speakable
+from app.voice.speakable import polish_question_caption, to_caption_text, to_speakable
 
 
 def test_to_caption_text_preserves_identifiers() -> None:
@@ -30,3 +30,25 @@ def test_to_speakable_dashes_paths_and_numbers() -> None:
     assert to_speakable("Use `SHA256` version 1.5 with `express.json()`?") == (
         "Use SHA256 version 1.5 with express dot json?"
     )
+
+
+def test_polish_question_caption_cases() -> None:
+    """Continuation openers lowercase ordinary starters while preserving identifiers/acronyms."""
+    assert polish_question_caption("So,", "What happens next?") == "what happens next?"
+    assert polish_question_caption("Okay, so", "How does that work?") == "how does that work?"
+    assert (
+        polish_question_caption("So,", "HMAC checks the raw body?") == "HMAC checks the raw body?"
+    )
+    assert polish_question_caption("So,", "JSON parsing runs first?") == "JSON parsing runs first?"
+    assert polish_question_caption("So,", "I noticed a retry bug?") == "I noticed a retry bug?"
+    assert polish_question_caption("So,", "I'm curious why?") == "I'm curious why?"
+    assert polish_question_caption("So,", "express.json runs first?") == "express.json runs first?"
+    assert (
+        polish_question_caption("So,", "verifyWebhookSignature checks it?")
+        == "verifyWebhookSignature checks it?"
+    )
+    assert polish_question_caption("So,", "UseEffect runs twice?") == "UseEffect runs twice?"
+    assert polish_question_caption("Okay.", "What happens next?") == "What happens next?"
+    assert polish_question_caption("Alright.", "How does that work?") == "How does that work?"
+    assert polish_question_caption("", "What happens next?") == "What happens next?"
+    assert polish_question_caption("So,", "") == ""

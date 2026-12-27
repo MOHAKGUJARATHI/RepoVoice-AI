@@ -98,6 +98,7 @@ class DeepgramFluxTtsSession:
         self._flush_budget = flush_budget or FlushBudget()
         self._ws: WsLike | None = None
         self._connect_ms: float | None = None
+        self._pending_chunks = 0
         self._closed = False
 
     @property
@@ -162,6 +163,92 @@ class DeepgramFluxTtsSession:
         await ws.send(json.dumps({"type": "Flush"}))
         self._flush_budget.record_flush()
 
+    async def send_speak(self, text: str) -> None:
+        """Send Speak + Flush immediately to queue a Flux turn behind any active turn.
+
+        Official Flux docs confirm pending turns queue sequentially on /v2/speak and
+        each ends with SpeechMetadata before the next turn begins:
+        https://developers.deepgram.com/docs/tts-ws-flush
+        """
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        if self._ws is None or self._closed:
+            if self._pending_chunks == 0:
+                logger.info("tts_reconnect engine=flux reason=socket_closed")
+                await self._reconnect()
+            else:
+                raise TtsUnavailableError("Deepgram Flux TTS socket is closed")
+        ws = self._ws
+        if ws is None:
+            raise TtsUnavailableError("Deepgram Flux TTS socket is unavailable")
+        try:
+            await self._send_speak_and_flush(ws, cleaned)
+            self._pending_chunks += 1
+        except (ConnectionClosed, OSError, RuntimeError) as exc:
+            self._ws = None
+            self._pending_chunks = 0
+            with suppress(Exception):
+                await ws.close()
+            raise TtsUnavailableError("Deepgram Flux TTS send failed") from exc
+
+    async def recv_chunk(self) -> AsyncIterator[bytes]:
+        """Yield raw linear16 PCM frames for the oldest pending turn until SpeechMetadata.
+
+        Note: Flux emits `Flushed` before PCM frames; only `SpeechMetadata` (or
+        `SpeechInterrupted`/`Cleared`) ends the turn. Never logs text or audio.
+
+        Official docs: https://developers.deepgram.com/docs/tts-ws-flush
+        """
+        ws = self._ws
+        if ws is None or self._closed:
+            self._pending_chunks = 0
+            raise TtsUnavailableError("Deepgram Flux TTS socket is unavailable")
+        try:
+            while True:
+                raw_msg = await ws.recv()
+                if isinstance(raw_msg, bytes):
+                    yield raw_msg
+                    continue
+
+                try:
+                    msg = _FluxTtsMessage.model_validate_json(raw_msg)
+                except Exception:
+                    logger.info("tts_parse_error engine=flux")
+                    continue
+
+                if msg.type == "SpeechMetadata":
+                    self._pending_chunks = max(0, self._pending_chunks - 1)
+                    logger.debug(
+                        "tts_speech_metadata engine=flux duration_ms=%s",
+                        msg.audio_duration_ms,
+                    )
+                    return
+                if msg.type in ("SpeechInterrupted", "Cleared"):
+                    self._pending_chunks = 0
+                    logger.info("tts_interrupted_during_speak engine=flux type=%s", msg.type)
+                    return
+                if msg.type in ("Connected", "SpeechStarted", "Flushed", "Metadata"):
+                    logger.debug("tts_event engine=flux type=%s", msg.type)
+                elif msg.type == "Warning":
+                    logger.info("tts_warning engine=flux code=%s", msg.code or "unknown")
+                elif msg.type == "Error":
+                    logger.info(
+                        "tts_server_error engine=flux code=%s",
+                        msg.code or "deepgram_error",
+                    )
+                    raise TtsUnavailableError("Deepgram Flux TTS returned an error message")
+        except asyncio.CancelledError:
+            raise
+        except TtsUnavailableError:
+            raise
+        except (ConnectionClosed, OSError, RuntimeError) as exc:
+            self._ws = None
+            self._pending_chunks = 0
+            with suppress(Exception):
+                await ws.close()
+            raise TtsUnavailableError("Deepgram Flux TTS stream failed") from exc
+
     async def speak(self, text: str) -> AsyncIterator[bytes]:
         """Send text + Flush and yield raw linear16 PCM frames until SpeechMetadata.
 
@@ -176,64 +263,20 @@ class DeepgramFluxTtsSession:
 
         for attempt in range(2):
             yielded_audio = False
-            if self._ws is None or self._closed:
-                if attempt == 0:
-                    logger.info("tts_reconnect engine=flux reason=socket_closed")
-                    await self._reconnect()
-                else:
-                    raise TtsUnavailableError("Deepgram Flux TTS socket is closed")
-
-            ws = self._ws
-            if ws is None:
-                raise TtsUnavailableError("Deepgram Flux TTS socket is unavailable")
-
             try:
-                await self._send_speak_and_flush(ws, cleaned)
-                while True:
-                    raw_msg = await ws.recv()
-                    if isinstance(raw_msg, bytes):
-                        yielded_audio = True
-                        yield raw_msg
-                        continue
-
-                    try:
-                        msg = _FluxTtsMessage.model_validate_json(raw_msg)
-                    except Exception:
-                        logger.info("tts_parse_error engine=flux")
-                        continue
-
-                    if msg.type == "SpeechMetadata":
-                        logger.debug(
-                            "tts_speech_metadata engine=flux duration_ms=%s",
-                            msg.audio_duration_ms,
-                        )
-                        return
-                    if msg.type in ("SpeechInterrupted", "Cleared"):
-                        logger.info("tts_interrupted_during_speak engine=flux type=%s", msg.type)
-                        return
-                    if msg.type in ("Connected", "SpeechStarted", "Flushed", "Metadata"):
-                        logger.debug("tts_event engine=flux type=%s", msg.type)
-                    elif msg.type == "Warning":
-                        logger.info("tts_warning engine=flux code=%s", msg.code or "unknown")
-                    elif msg.type == "Error":
-                        logger.info(
-                            "tts_server_error engine=flux code=%s",
-                            msg.code or "deepgram_error",
-                        )
-                        raise TtsUnavailableError("Deepgram Flux TTS returned an error message")
+                await self.send_speak(cleaned)
+                async for frame in self.recv_chunk():
+                    yielded_audio = True
+                    yield frame
+                return
             except asyncio.CancelledError:
                 raise
             except TtsUnavailableError:
-                raise
-            except (ConnectionClosed, OSError, RuntimeError) as exc:
-                self._ws = None
-                with suppress(Exception):
-                    await ws.close()
                 if attempt == 0 and not yielded_audio:
-                    logger.info("tts_reconnect engine=flux reason=%s", type(exc).__name__)
+                    logger.info("tts_reconnect engine=flux reason=retry")
                     await self._reconnect()
                     continue
-                raise TtsUnavailableError("Deepgram Flux TTS stream failed") from exc
+                raise
 
     async def clear(self) -> None:
         """Send Interrupt to stop the active Flux turn and drain until SpeechInterrupted.
@@ -243,6 +286,7 @@ class DeepgramFluxTtsSession:
         Official docs: https://developers.deepgram.com/docs/tts-ws-interrupt
         """
         ws = self._ws
+        self._pending_chunks = 0
         if ws is None or self._closed:
             return
         try:

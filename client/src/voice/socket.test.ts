@@ -147,6 +147,60 @@ describe("parseServerMessage", () => {
       parseServerMessage(JSON.stringify({ type: "transcript", text: 123 })),
     ).toBeNull();
   });
+
+  it("parses latency_question with optional debug timing object", () => {
+    expect(
+      parseServerMessage(
+        JSON.stringify({
+          type: "latency_question",
+          first_question_audio_ms: 1420.5,
+        }),
+      ),
+    ).toEqual({
+      type: "latency_question",
+      first_question_audio_ms: 1420.5,
+    });
+
+    expect(
+      parseServerMessage(
+        JSON.stringify({
+          type: "latency_question",
+          first_question_audio_ms: 1280.0,
+          debug: {
+            opener: {
+              chunk_ready: 1.0,
+              sent_to_tts: 2.0,
+              tts_first_byte: 310.0,
+              tts_done: 780.0,
+            },
+            question: {
+              chunk_ready: 420.0,
+              sent_to_tts: 421.0,
+              tts_first_byte: 800.0,
+              tts_done: null,
+            },
+          },
+        }),
+      ),
+    ).toEqual({
+      type: "latency_question",
+      first_question_audio_ms: 1280.0,
+      debug: {
+        opener: {
+          chunk_ready: 1.0,
+          sent_to_tts: 2.0,
+          tts_first_byte: 310.0,
+          tts_done: 780.0,
+        },
+        question: {
+          chunk_ready: 420.0,
+          sent_to_tts: 421.0,
+          tts_first_byte: 800.0,
+          tts_done: null,
+        },
+      },
+    });
+  });
 });
 
 describe("VoiceSocketClient", () => {

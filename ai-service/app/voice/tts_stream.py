@@ -120,6 +120,7 @@ class DeepgramTtsSession:
         self._flush_budget = flush_budget or FlushBudget()
         self._ws: WsLike | None = None
         self._connect_ms: float | None = None
+        self._pending_chunks = 0
         self._closed = False
 
     @property
@@ -184,6 +185,87 @@ class DeepgramTtsSession:
         await ws.send(json.dumps({"type": "Flush"}))
         self._flush_budget.record_flush()
 
+    async def send_speak(self, text: str) -> None:
+        """Send Speak + Flush immediately so multiple chunks can pipeline in FIFO order.
+
+        If the socket is closed and no chunk is in flight, reconnects once before sending.
+
+        Official docs:
+        - Speak: https://developers.deepgram.com/docs/tts-ws-speak
+        - Flush: https://developers.deepgram.com/docs/tts-ws-flush
+        """
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        if self._ws is None or self._closed:
+            if self._pending_chunks == 0:
+                logger.info("tts_reconnect engine=aura reason=socket_closed")
+                await self._reconnect()
+            else:
+                raise TtsUnavailableError("Deepgram Aura TTS socket is closed")
+        ws = self._ws
+        if ws is None:
+            raise TtsUnavailableError("Deepgram Aura TTS socket is unavailable")
+        try:
+            await self._send_speak_and_flush(ws, cleaned)
+            self._pending_chunks += 1
+        except (ConnectionClosed, OSError, RuntimeError) as exc:
+            self._ws = None
+            self._pending_chunks = 0
+            with suppress(Exception):
+                await ws.close()
+            raise TtsUnavailableError("Deepgram Aura TTS send failed") from exc
+
+    async def recv_chunk(self) -> AsyncIterator[bytes]:
+        """Yield raw linear16 PCM frames for the oldest pending Flush until Flushed.
+
+        Official docs: https://developers.deepgram.com/docs/tts-ws-flush
+        """
+        ws = self._ws
+        if ws is None or self._closed:
+            self._pending_chunks = 0
+            raise TtsUnavailableError("Deepgram Aura TTS socket is unavailable")
+        try:
+            while True:
+                raw_msg = await ws.recv()
+                if isinstance(raw_msg, bytes):
+                    yield raw_msg
+                    continue
+
+                try:
+                    msg = _DeepgramTtsMessage.model_validate_json(raw_msg)
+                except Exception:
+                    logger.info("tts_parse_error engine=aura")
+                    continue
+
+                if msg.type == "Flushed":
+                    self._pending_chunks = max(0, self._pending_chunks - 1)
+                    return
+                if msg.type == "Cleared":
+                    self._pending_chunks = 0
+                    logger.info("tts_cleared_during_speak engine=aura")
+                    return
+                if msg.type == "Metadata":
+                    logger.debug("tts_metadata engine=aura model=%s", msg.model_name)
+                elif msg.type == "Warning":
+                    logger.info("tts_warning engine=aura code=%s", msg.code or "unknown")
+                elif msg.type == "Error":
+                    logger.info(
+                        "tts_server_error engine=aura code=%s",
+                        msg.code or "deepgram_error",
+                    )
+                    raise TtsUnavailableError("Deepgram Aura TTS returned an error message")
+        except asyncio.CancelledError:
+            raise
+        except TtsUnavailableError:
+            raise
+        except (ConnectionClosed, OSError, RuntimeError) as exc:
+            self._ws = None
+            self._pending_chunks = 0
+            with suppress(Exception):
+                await ws.close()
+            raise TtsUnavailableError("Deepgram Aura TTS stream failed") from exc
+
     async def speak(self, text: str) -> AsyncIterator[bytes]:
         """Send text + Flush and yield raw linear16 PCM frames until Flushed.
 
@@ -200,64 +282,20 @@ class DeepgramTtsSession:
 
         for attempt in range(2):
             yielded_audio = False
-            if self._ws is None or self._closed:
-                if attempt == 0:
-                    logger.info("tts_reconnect engine=aura reason=socket_closed")
-                    await self._reconnect()
-                else:
-                    raise TtsUnavailableError("Deepgram Aura TTS socket is closed")
-
-            ws = self._ws
-            if ws is None:
-                raise TtsUnavailableError("Deepgram Aura TTS socket is unavailable")
-
             try:
-                await self._send_speak_and_flush(ws, cleaned)
-                while True:
-                    raw_msg = await ws.recv()
-                    if isinstance(raw_msg, bytes):
-                        yielded_audio = True
-                        yield raw_msg
-                        continue
-
-                    try:
-                        msg = _DeepgramTtsMessage.model_validate_json(raw_msg)
-                    except Exception:
-                        logger.info("tts_parse_error engine=aura")
-                        continue
-
-                    if msg.type == "Flushed":
-                        return
-                    if msg.type == "Cleared":
-                        logger.info("tts_cleared_during_speak engine=aura")
-                        return
-                    if msg.type == "Metadata":
-                        logger.debug("tts_metadata engine=aura model=%s", msg.model_name)
-                    elif msg.type == "Warning":
-                        logger.info("tts_warning engine=aura code=%s", msg.code or "unknown")
-                    elif msg.type == "Error":
-                        logger.info(
-                            "tts_server_error engine=aura code=%s",
-                            msg.code or "deepgram_error",
-                        )
-                        raise TtsUnavailableError("Deepgram Aura TTS returned an error message")
+                await self.send_speak(cleaned)
+                async for frame in self.recv_chunk():
+                    yielded_audio = True
+                    yield frame
+                return
             except asyncio.CancelledError:
                 raise
             except TtsUnavailableError:
                 if attempt == 0 and not yielded_audio:
-                    logger.info("tts_reconnect engine=aura reason=server_error")
+                    logger.info("tts_reconnect engine=aura reason=retry")
                     await self._reconnect()
                     continue
                 raise
-            except (ConnectionClosed, OSError, RuntimeError) as exc:
-                self._ws = None
-                with suppress(Exception):
-                    await ws.close()
-                if attempt == 0 and not yielded_audio:
-                    logger.info("tts_reconnect engine=aura reason=%s", type(exc).__name__)
-                    await self._reconnect()
-                    continue
-                raise TtsUnavailableError("Deepgram Aura TTS stream failed") from exc
 
     async def clear(self) -> None:
         """Send Clear to interrupt buffered audio and drain until Cleared.
@@ -267,6 +305,7 @@ class DeepgramTtsSession:
         Official docs: https://developers.deepgram.com/docs/tts-ws-clear
         """
         ws = self._ws
+        self._pending_chunks = 0
         if ws is None or self._closed:
             return
         try:

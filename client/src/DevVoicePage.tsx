@@ -30,6 +30,7 @@ import {
 import {
   VoiceSocketClient,
   type LatencyPayload,
+  type LatencyQuestionDebug,
   type ServerMessage,
   type VoiceSocketOptions,
 } from "./voice/socket";
@@ -119,6 +120,8 @@ export function DevVoicePage({
   const [captionText, setCaptionText] = useState<string>("");
   const [lastLatency, setLastLatency] = useState<LatencyPayload | null>(null);
   const [lastQuestionMs, setLastQuestionMs] = useState<number | null>(null);
+  const [lastTimingDebug, setLastTimingDebug] =
+    useState<LatencyQuestionDebug | null>(null);
   const [redemptionMs, setRedemptionMs] = useState<number>(
     DEFAULT_REDEMPTION_MS,
   );
@@ -242,6 +245,7 @@ export function DevVoicePage({
       case "latency_question":
         currentFirstQuestionMsRef.current = msg.first_question_audio_ms;
         setLastQuestionMs(msg.first_question_audio_ms);
+        setLastTimingDebug(msg.debug ?? null);
         break;
       case "warning":
         setWarningMsg(`Warning: ${msg.code}`);
@@ -266,6 +270,7 @@ export function DevVoicePage({
     setCaptionText("");
     setLastLatency(null);
     setLastQuestionMs(null);
+    setLastTimingDebug(null);
     setStatus("connecting");
     activeRef.current = true;
 
@@ -595,6 +600,14 @@ export function DevVoicePage({
             {formatMs(lastLatency.opener_ms)} total=
             {formatMs(lastLatency.total_ms)}
           </p>
+        )}
+        {lastTimingDebug && (
+          <pre
+            data-testid="timing-debug"
+            className="mt-2 overflow-x-auto rounded border border-slate-800 bg-slate-900/70 p-2 font-mono text-[11px] text-slate-400"
+          >
+            {JSON.stringify(lastTimingDebug)}
+          </pre>
         )}
       </div>
 
