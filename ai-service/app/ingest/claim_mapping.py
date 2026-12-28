@@ -6,7 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from app.ingest.code_index import CodeIndex
+from app.ingest.capabilities import CapabilityHit
+from app.ingest.code_index import CodeIndex, SymbolEntry
 
 STOPWORDS: frozenset[str] = frozenset(
     {
@@ -56,8 +57,35 @@ STOPWORDS: frozenset[str] = frozenset(
 )
 
 SYNONYMS: dict[str, tuple[str, ...]] = {
-    "auth": ("jwt", "login", "token", "session", "passport", "oauth", "bcrypt"),
-    "authentication": ("auth", "jwt", "login", "token", "session", "passport", "oauth", "bcrypt"),
+    "auth": (
+        "jwt",
+        "login",
+        "signin",
+        "register",
+        "signup",
+        "token",
+        "session",
+        "passport",
+        "oauth",
+        "bcrypt",
+        "authenticate",
+        "authenticated",
+    ),
+    "authentication": (
+        "auth",
+        "jwt",
+        "login",
+        "signin",
+        "register",
+        "signup",
+        "token",
+        "session",
+        "passport",
+        "oauth",
+        "bcrypt",
+        "authenticate",
+        "authenticated",
+    ),
     "authorization": ("auth", "jwt", "token", "role", "middleware", "passport"),
     "payment": ("stripe", "razorpay", "webhook", "checkout", "hmac"),
     "payments": ("stripe", "razorpay", "webhook", "checkout", "hmac"),
@@ -84,9 +112,46 @@ SYNONYMS: dict[str, tuple[str, ...]] = {
 WEIGHT_PATH = 3
 WEIGHT_SYMBOL = 3
 WEIGHT_ROUTE = 3
+WEIGHT_METHOD = 1
 WEIGHT_CAPABILITY = 4
+WEIGHT_FILE_CAPABILITY = 1
 WEIGHT_IMPORT = 2
 WEIGHT_COMMENT = 1
+
+_VERB_TO_METHODS: dict[str, tuple[str, ...]] = {
+    "post": ("POST",),
+    "create": ("POST",),
+    "submit": ("POST",),
+    "login": ("POST",),
+    "signin": ("POST",),
+    "register": ("POST",),
+    "signup": ("POST",),
+    "send": ("POST",),
+    "charge": ("POST",),
+    "checkout": ("POST",),
+    "webhook": ("POST",),
+    "pay": ("POST",),
+    "payment": ("POST",),
+    "payments": ("POST",),
+    "get": ("GET",),
+    "fetch": ("GET",),
+    "list": ("GET",),
+    "read": ("GET",),
+    "view": ("GET",),
+    "retrieve": ("GET",),
+    "show": ("GET",),
+    "check": ("GET",),
+    "put": ("PUT",),
+    "update": ("PUT", "PATCH"),
+    "edit": ("PUT", "PATCH"),
+    "replace": ("PUT",),
+    "patch": ("PATCH",),
+    "modify": ("PATCH",),
+    "delete": ("DELETE",),
+    "remove": ("DELETE",),
+    "destroy": ("DELETE",),
+    "cancel": ("DELETE",),
+}
 
 TECH_TO_CAPABILITY: dict[str, str] = {
     "redis": "redis",
@@ -190,6 +255,7 @@ class CodeMatch(BaseModel):
 
     file: str
     symbol: str | None
+    route: str | None = None
     start_line: int
     end_line: int
     score: int
@@ -242,12 +308,29 @@ def expand_tokens(tokens: set[str]) -> set[str]:
     return expanded
 
 
+def _tag_matches_claim(
+    tag: str,
+    claimed_caps: set[str],
+    query_tokens: set[str],
+) -> bool:
+    return tag in claimed_caps or bool(tokenize(tag) & query_tokens) or tag in query_tokens
+
+
+def _claim_methods(claim: Claim) -> set[str]:
+    methods: set[str] = set()
+    raw_words = _TOKEN_SPLIT_RE.split(claim.text.lower())
+    for word in raw_words:
+        if word in _VERB_TO_METHODS:
+            methods.update(_VERB_TO_METHODS[word])
+    return methods
+
+
 def map_claim_to_code(
     claim: Claim,
     index: CodeIndex,
     top_k: int = 5,
 ) -> list[CodeMatch]:
-    """Deterministically rank files/symbols in index matching a Claim."""
+    """Deterministically rank symbols, routes, and files in index matching a Claim."""
     base_tokens = tokenize(claim.text)
     for tech in claim.technologies:
         base_tokens.update(tokenize(tech))
@@ -255,27 +338,48 @@ def map_claim_to_code(
     if not query_tokens:
         return []
 
-    cap_tags_by_file: dict[str, set[str]] = defaultdict(set)
-    for hit in index.capabilities:
-        cap_tags_by_file[hit.file].add(hit.tag.lower())
-
-    imports_by_file: dict[str, set[str]] = defaultdict(set)
-    for imp in index.imports:
-        if not imp.is_relative:
-            imports_by_file[imp.file].update(tokenize(imp.module))
-
-    routes_by_file: dict[str, set[str]] = defaultdict(set)
-    for route in index.routes:
-        routes_by_file[route.file].update(tokenize(route.path))
-
+    implied_methods = _claim_methods(claim)
     claimed_caps = {
         TECH_TO_CAPABILITY[t.strip().lower()]
         for t in claim.technologies
         if t.strip().lower() in TECH_TO_CAPABILITY
     }
 
+    symbols_by_file: dict[str, list[SymbolEntry]] = defaultdict(list)
+    for sym in index.symbols:
+        symbols_by_file[sym.file].append(sym)
+
+    # Attribute each code-level capability hit (call/import) to the narrowest enclosing symbol.
+    body_hits_by_symbol: dict[tuple[str, str, int, int], list[CapabilityHit]] = defaultdict(list)
+    file_tags_with_body_hit: dict[str, set[str]] = defaultdict(set)
+    file_cap_hits: dict[str, list[CapabilityHit]] = defaultdict(list)
+
+    for hit in index.capabilities:
+        tag = hit.tag.lower()
+        if not _tag_matches_claim(tag, claimed_caps, query_tokens):
+            continue
+        file_cap_hits[hit.file].append(hit)
+        if hit.evidence_kind in ("call", "import"):
+            enclosing = [
+                sym
+                for sym in symbols_by_file.get(hit.file, ())
+                if sym.start_line <= hit.line <= sym.end_line
+            ]
+            if enclosing:
+                min_span = min(s.end_line - s.start_line for s in enclosing)
+                for sym in enclosing:
+                    if sym.end_line - sym.start_line == min_span:
+                        key = (sym.file, sym.name, sym.start_line, sym.end_line)
+                        body_hits_by_symbol[key].append(hit)
+                        file_tags_with_body_hit[hit.file].add(tag)
+
+    imports_by_file: dict[str, set[str]] = defaultdict(set)
+    for imp in index.imports:
+        if not imp.is_relative:
+            imports_by_file[imp.file].update(tokenize(imp.module))
+
     matches: list[CodeMatch] = []
-    seen_files_with_symbol: set[str] = set()
+    seen_files_with_match: set[str] = set()
 
     for sym in index.symbols:
         score = 0
@@ -291,22 +395,33 @@ def map_claim_to_code(
             score += len(sym_hits) * WEIGHT_SYMBOL
             reasons.append(f"symbol:{','.join(sorted(sym_hits))}")
 
-        route_hits = routes_by_file.get(sym.file, set()) & query_tokens
-        if route_hits:
-            score += len(route_hits) * WEIGHT_ROUTE
-            reasons.append(f"route:{','.join(sorted(route_hits))}")
+        sym_key = (sym.file, sym.name, sym.start_line, sym.end_line)
+        sym_body_hits = body_hits_by_symbol.get(sym_key, [])
+        body_tags = sorted({h.tag.lower() for h in sym_body_hits})
+        if body_tags:
+            score += len(body_tags) * WEIGHT_CAPABILITY
+            reasons.append(f"capability:{','.join(body_tags)}")
+            ev_lines = sorted({f"{h.file}:{h.line}" for h in sym_body_hits})
+            reasons.append(f"evidence_lines:{','.join(ev_lines)}")
 
-        file_caps = cap_tags_by_file.get(sym.file, set())
-        cap_tokens_hit: set[str] = set()
-        for tag in file_caps:
-            if tag in claimed_caps or (tokenize(tag) & query_tokens) or (tag in query_tokens):
-                cap_tokens_hit.add(tag)
-        if cap_tokens_hit:
-            score += len(cap_tokens_hit) * WEIGHT_CAPABILITY
-            reasons.append(f"capability:{','.join(sorted(cap_tokens_hit))}")
+        # File-level capability hits that are NOT already owned by another symbol's body.
+        unowned_file_tags = sorted(
+            {
+                h.tag.lower()
+                for h in file_cap_hits.get(sym.file, ())
+                if h.tag.lower() not in body_tags
+                and h.tag.lower() not in file_tags_with_body_hit.get(sym.file, set())
+            }
+        )
+        if unowned_file_tags:
+            score += WEIGHT_FILE_CAPABILITY
+            reasons.append(f"file_capability:{','.join(unowned_file_tags)}")
 
         imp_hits = imports_by_file.get(sym.file, set()) & query_tokens
-        if imp_hits:
+        # Avoid leaking a file's library import boost onto symbols that lack its body evidence.
+        if imp_hits and not (
+            not body_tags and file_tags_with_body_hit.get(sym.file)
+        ):
             score += len(imp_hits) * WEIGHT_IMPORT
             reasons.append(f"import:{','.join(sorted(imp_hits))}")
 
@@ -317,7 +432,7 @@ def map_claim_to_code(
                 reasons.append(f"comment:{','.join(sorted(cmt_hits))}")
 
         if score > 0:
-            seen_files_with_symbol.add(sym.file)
+            seen_files_with_match.add(sym.file)
             matches.append(
                 CodeMatch(
                     file=sym.file,
@@ -329,10 +444,39 @@ def map_claim_to_code(
                 )
             )
 
-    # Also emit file-level matches for files with hits that produced no symbols.
-    candidate_files = set(cap_tags_by_file) | set(imports_by_file) | set(routes_by_file)
+    # Score routes as first-class claim-match targets.
+    for route in index.routes:
+        if route.method.upper() == "USE" and route.resolved:
+            continue
+        full_path = route.full_path or route.path
+        route_hits = tokenize(full_path) & query_tokens
+        if not route_hits:
+            continue
+        score = len(route_hits) * WEIGHT_ROUTE
+        reasons = [f"route:{','.join(sorted(route_hits))}"]
+        if route.method.upper() in implied_methods:
+            score += WEIGHT_METHOD
+            reasons.append(f"method:{route.method.upper()}")
+        handler: str | None = None
+        if route.handlers and route.handlers[-1] != "<anonymous>":
+            handler = route.handlers[-1]
+        seen_files_with_match.add(route.file)
+        matches.append(
+            CodeMatch(
+                file=route.file,
+                symbol=handler,
+                route=f"{route.method.upper()} {full_path}",
+                start_line=route.line,
+                end_line=route.line,
+                score=score,
+                reasons=reasons,
+            )
+        )
+
+    # Emit file-level matches for files with hits that produced neither symbol nor route matches.
+    candidate_files = set(file_cap_hits) | set(imports_by_file)
     for file_path in sorted(candidate_files):
-        if file_path in seen_files_with_symbol:
+        if file_path in seen_files_with_match:
             continue
         score = 0
         reasons = []
@@ -340,18 +484,13 @@ def map_claim_to_code(
         if path_hits:
             score += len(path_hits) * WEIGHT_PATH
             reasons.append(f"path:{','.join(sorted(path_hits))}")
-        route_hits = routes_by_file.get(file_path, set()) & query_tokens
-        if route_hits:
-            score += len(route_hits) * WEIGHT_ROUTE
-            reasons.append(f"route:{','.join(sorted(route_hits))}")
-        cap_hits = {
-            tag
-            for tag in cap_tags_by_file.get(file_path, set())
-            if tag in claimed_caps or (tokenize(tag) & query_tokens) or (tag in query_tokens)
-        }
-        if cap_hits:
-            score += len(cap_hits) * WEIGHT_CAPABILITY
-            reasons.append(f"capability:{','.join(sorted(cap_hits))}")
+        cap_hits_for_file = file_cap_hits.get(file_path, [])
+        if cap_hits_for_file:
+            tags = sorted({h.tag.lower() for h in cap_hits_for_file})
+            score += len(tags) * WEIGHT_FILE_CAPABILITY
+            reasons.append(f"file_capability:{','.join(tags)}")
+            ev_lines = sorted({f"{h.file}:{h.line}" for h in cap_hits_for_file})
+            reasons.append(f"evidence_lines:{','.join(ev_lines)}")
         imp_hits = imports_by_file.get(file_path, set()) & query_tokens
         if imp_hits:
             score += len(imp_hits) * WEIGHT_IMPORT
@@ -368,7 +507,15 @@ def map_claim_to_code(
                 )
             )
 
-    matches.sort(key=lambda m: (-m.score, m.file, m.start_line, m.symbol or ""))
+    matches.sort(
+        key=lambda m: (
+            -m.score,
+            m.file,
+            m.start_line,
+            m.symbol or "",
+            m.route or "",
+        )
+    )
     return matches[:top_k]
 
 

@@ -137,3 +137,131 @@ def test_crosscheck_found_missing_confidence_not_detectable_and_aliases() -> Non
     redis_finding = crosscheck(["Redis"], no_manifest)[0]
     assert redis_finding.status == "missing"
     assert redis_finding.confidence == "medium"
+
+
+def test_cjs_content_generator_layout_symbol_evidence_and_routes() -> None:
+    """Mirrors CONTENT-GENERATOR-V2 CJS layout: routes, asyncHandler, decoy helper, stripe."""
+    files = [
+        _sf(
+            "backend/package.json",
+            "json",
+            '{"dependencies":{"express":"^4","jsonwebtoken":"^9","bcryptjs":"^2","stripe":"^14"}}',
+        ),
+        _sf(
+            "backend/server.js",
+            "javascript",
+            "\n".join(
+                [
+                    'const express = require("express");',
+                    'const usersRouter = require("./routes/usersRouter");',
+                    'const stripeRouter = require("./routes/stripeRouter");',
+                    'const missingRouter = require("./routes/missingRouter");',
+                    "const app = express();",
+                    'app.use("/api/v1/users", usersRouter);',
+                    'app.use("/api/v1/stripe", stripeRouter);',
+                    'app.use("/api/v1/missing", missingRouter);',
+                ]
+            ),
+        ),
+        _sf(
+            "backend/routes/usersRouter.js",
+            "javascript",
+            "\n".join(
+                [
+                    'const express = require("express");',
+                    "const usersRouter = express.Router();",
+                    'const { register, login } = require("../controllers/usersController");',
+                    'usersRouter.post("/register", validateInput, register);',
+                    'usersRouter.post("/login", rateLimit, login);',
+                    "module.exports = usersRouter;",
+                ]
+            ),
+        ),
+        _sf(
+            "backend/routes/stripeRouter.js",
+            "javascript",
+            "\n".join(
+                [
+                    'const express = require("express");',
+                    "const stripeRouter = express.Router();",
+                    'const { checkout } = require("../controllers/stripeController");',
+                    'stripeRouter.post("/checkout", isAuthenticated, checkout);',
+                    "module.exports = stripeRouter;",
+                ]
+            ),
+        ),
+        _sf(
+            "backend/controllers/usersController.js",
+            "javascript",
+            "\n".join(
+                [
+                    'const asyncHandler = require("express-async-handler");',
+                    'const jwt = require("jsonwebtoken");',
+                    'const bcrypt = require("bcryptjs");',
+                    "function sanitizeUser(user) {",
+                    "  return { id: user.id, name: user.name };",
+                    "}",
+                    "const login = asyncHandler(async (req, res) => {",
+                    "  const ok = await bcrypt.compare(req.body.pw, req.body.hash);",
+                    "  const token = jwt.sign({ id: req.body.id }, process.env.JWT_SECRET);",
+                    "  return { ok, token };",
+                    "});",
+                    "const register = asyncHandler(async (req, res) => {",
+                    "  const hash = await bcrypt.hash(req.body.pw, 10);",
+                    "  const token = jwt.sign({ id: 1 }, process.env.JWT_SECRET);",
+                    "  return { hash, token };",
+                    "});",
+                    "module.exports = { register, login, sanitizeUser };",
+                ]
+            ),
+        ),
+        _sf(
+            "backend/controllers/stripeController.js",
+            "javascript",
+            "\n".join(
+                [
+                    'const stripe = require("stripe")(process.env.STRIPE_SECRET_KEY);',
+                    "async function checkout(req, res) {",
+                    "  return stripe.paymentIntents.create({ amount: 100 });",
+                    "}",
+                    "module.exports = { checkout };",
+                ]
+            ),
+        ),
+    ]
+    index = build_code_index(_snapshot(files))
+
+    # Full path routes and middleware order preserved.
+    by_route = {(r.method, r.full_path): r for r in index.routes}
+    assert ("POST", "/api/v1/users/login") in by_route
+    assert by_route[("POST", "/api/v1/users/login")].handlers == ["rateLimit", "login"]
+    assert by_route[("POST", "/api/v1/users/login")].middleware == ["rateLimit"]
+    assert by_route[("POST", "/api/v1/users/register")].handlers == ["validateInput", "register"]
+    assert by_route[("POST", "/api/v1/stripe/checkout")].handlers == [
+        "isAuthenticated",
+        "checkout",
+    ]
+    assert by_route[("USE", "/api/v1/missing")].resolved is False
+
+    # Stripe has import-level evidence in addition to package-level.
+    stripe_kinds = {h.evidence_kind for h in index.capabilities if h.tag == "stripe"}
+    assert {"package", "import"} <= stripe_kinds
+
+    # Claim "user authentication with JWT" ranks login/register above sanitizeUser decoy.
+    matches = map_claim_to_code(
+        Claim(id="c1", text="user authentication with JWT", technologies=["JWT"]),
+        index,
+        top_k=5,
+    )
+    ranked_syms = [m.symbol for m in matches]
+    assert "login" in ranked_syms
+    assert "register" in ranked_syms
+    if "sanitizeUser" in ranked_syms:
+        assert ranked_syms.index("login") < ranked_syms.index("sanitizeUser")
+        assert ranked_syms.index("register") < ranked_syms.index("sanitizeUser")
+    else:
+        assert matches[0].symbol in ("login", "register")
+
+    login_match = next(m for m in matches if m.symbol == "login" and m.route is None)
+    assert any(r.startswith("evidence_lines:") for r in login_match.reasons)
+    assert any(m.route == "POST /api/v1/users/login" for m in matches)

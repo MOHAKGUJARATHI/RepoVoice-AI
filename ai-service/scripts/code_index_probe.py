@@ -68,15 +68,28 @@ def main() -> int:
 
     print(f"\nroutes (showing {min(30, len(index.routes))} of {len(index.routes)}):")
     for route in index.routes[:30]:
-        print(f"  {route.method:<6} {route.path:<32} {route.file}:{route.line}")
+        full = route.full_path or route.path
+        handlers = ",".join(route.handlers) if route.handlers else "-"
+        res_flag = "" if route.resolved else " [unresolved]"
+        print(
+            f"  {route.method:<6} {full:<36} handlers={handlers:<28} "
+            f"{route.file}:{route.line}{res_flag}"
+        )
 
     first_cap: dict[str, str] = {}
+    first_code_cap: dict[str, str] = {}
     for hit in index.capabilities:
         if hit.tag not in first_cap:
             first_cap[hit.tag] = f"{hit.file}:{hit.line} ({hit.evidence_kind})"
+        if hit.evidence_kind in ("import", "call") and hit.tag not in first_code_cap:
+            first_code_cap[hit.tag] = f"{hit.file}:{hit.line} ({hit.evidence_kind})"
     print(f"\ncapabilities ({len(first_cap)} tags):")
     for tag in sorted(first_cap):
-        print(f"  {tag:<18} {first_cap[tag]}")
+        code_ev = first_code_cap.get(tag)
+        if code_ev and code_ev != first_cap[tag]:
+            print(f"  {tag:<18} {first_cap[tag]} | code: {code_ev}")
+        else:
+            print(f"  {tag:<18} {first_cap[tag]}")
 
     print(f"\ntech_inventory deps ({len(inv.dependencies)}): {', '.join(inv.dependencies)}")
     print(f"tech_inventory cap_counts: {inv.capability_counts}")
@@ -88,8 +101,12 @@ def main() -> int:
         if not matches:
             print("  (no matches)")
         for m in matches:
-            sym = m.symbol or "<file>"
-            print(f"  {m.file}:{m.start_line} {sym} score={m.score} reasons={m.reasons}")
+            target = m.route or (m.symbol or "<file>")
+            sym_note = f" handler={m.symbol}" if (m.route and m.symbol) else ""
+            print(
+                f"  {m.file}:{m.start_line} {target}{sym_note} "
+                f"score={m.score} reasons={m.reasons}"
+            )
 
     if args.tech:
         print("\ncrosscheck:")
