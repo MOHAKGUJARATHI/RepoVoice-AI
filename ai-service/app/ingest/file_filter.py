@@ -85,14 +85,26 @@ GENERATED_PATTERNS: tuple[str, ...] = (
     "*.generated.*",
 )
 
-JS_TS_EXTENSIONS: dict[str, str] = {
+SOURCE_EXTENSIONS: dict[str, str] = {
     ".ts": "typescript",
     ".tsx": "typescript",
     ".js": "javascript",
     ".jsx": "javascript",
     ".mjs": "javascript",
     ".cjs": "javascript",
+    ".py": "python",
 }
+
+DOCKER_FILENAMES: frozenset[str] = frozenset(
+    {
+        "dockerfile",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "compose.yml",
+        "compose.yaml",
+        "procfile",
+    }
+)
 
 BINARY_CHECK_BYTES = 8 * 1024
 MAX_LINE_LENGTH = 5000
@@ -134,19 +146,28 @@ def is_denied_filename(filename: str) -> bool:
     return any(fnmatch.fnmatch(lower, pattern) for pattern in DENY_PATTERNS)
 
 
-def detect_language(filename: str) -> str | None:
-    """Return v1 language tag for supported source/metadata files, or None to skip."""
+def detect_language(filename: str, rel_path: str = "") -> str | None:
+    """Return language tag for supported source/manifest/infra files, or None to skip."""
     lower = filename.lower()
     if lower in ALLOWED_ENV_DOCS:
         return "dotenv_example"
-    if lower == "package.json":
+    if lower in ("package.json", "tsconfig.json"):
         return "json"
-    if lower == "tsconfig.json":
-        return "json"
+    if lower == "requirements.txt" or (
+        lower.startswith("requirements") and lower.endswith(".txt")
+    ):
+        return "requirements"
+    if lower == "pyproject.toml":
+        return "toml"
     if lower.startswith("readme"):
         return "markdown"
+    if lower in DOCKER_FILENAMES or lower.startswith("dockerfile."):
+        return "docker"
+    norm_rel = rel_path.replace("\\", "/").lower()
+    if norm_rel.startswith(".github/workflows/") and lower.endswith((".yml", ".yaml")):
+        return "ci"
     ext = os.path.splitext(lower)[1]
-    return JS_TS_EXTENSIONS.get(ext)
+    return SOURCE_EXTENSIONS.get(ext)
 
 
 def _is_lock_or_generated(filename: str) -> bool:
@@ -221,7 +242,8 @@ def iter_candidate_files(
                 tracker.skip("lock_or_generated")
                 continue
 
-            language = detect_language(filename)
+            rel_path = os.path.relpath(full_path, root).replace("\\", "/")
+            language = detect_language(filename, rel_path)
             if language is None:
                 tracker.skip("unsupported_extension")
                 continue
@@ -249,7 +271,6 @@ def iter_candidate_files(
                 tracker.skip(content_issue)
                 continue
 
-            rel_path = os.path.relpath(full_path, root).replace("\\", "/")
             tracker.files_kept += 1
             tracker.total_bytes_selected += size
             yield FileCandidate(path_rel=rel_path, size=size, language=language)

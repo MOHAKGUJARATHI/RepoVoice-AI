@@ -13,7 +13,9 @@ from app.ingest.repo_cloner import UnsupportedRepoError, clone_repo, remove_tree
 from app.ingest.repo_url import RepoRef, validate_repo_url
 from app.ingest.secret_scanner import Severity, scan_text
 
-JS_TS_LANGUAGES: frozenset[str] = frozenset({"typescript", "javascript"})
+SUPPORTED_SOURCE_LANGUAGES: frozenset[str] = frozenset(
+    {"typescript", "javascript", "python"}
+)
 
 CloneFn = Callable[[RepoRef, Path, Settings], Path]
 
@@ -138,11 +140,13 @@ def build_snapshot(
     finally:
         remove_tree_safe(cleanup_target)
 
-    js_ts_count = sum(
-        1 for f in files if f.language in JS_TS_LANGUAGES and not f.dropped and f.text is not None
+    source_count = sum(
+        1
+        for f in files
+        if f.language in SUPPORTED_SOURCE_LANGUAGES and not f.dropped and f.text is not None
     )
-    if js_ts_count == 0:
-        raise UnsupportedRepoError("Repository contains no supported JS/TS files")
+    if source_count == 0:
+        raise UnsupportedRepoError("Repository contains no supported JS/TS/Python files")
 
     stats = SnapshotStats(
         clone_ms=clone_ms,

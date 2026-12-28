@@ -138,3 +138,25 @@ def test_file_filter_enforces_max_files_and_total_bytes(tmp_path: Path) -> None:
     )
     assert len(kept_bytes) == 1
     assert stats_bytes.skipped_by_reason["max_total_bytes_cap"] == 1
+
+
+def test_file_filter_allows_python_docker_and_ci_files(tmp_path: Path) -> None:
+    """Python sources/manifests and docker/ci presence files are allowed with proper tags."""
+    _write(tmp_path / "app" / "main.py", "def ok():\n    return True\n")
+    _write(tmp_path / "requirements.txt", "fastapi>=0.115\n")
+    _write(tmp_path / "pyproject.toml", '[project]\nname = "demo"\n')
+    _write(tmp_path / "Dockerfile", "FROM python:3.12-slim\n")
+    _write(tmp_path / "docker-compose.yml", "services:\n  api:\n    build: .\n")
+    _write(tmp_path / ".github" / "workflows" / "ci.yml", "name: CI\n")
+    _write(tmp_path / "Procfile", "web: uvicorn app.main:app\n")
+    _write(tmp_path / "notes.txt", "ignored\n")
+
+    found = {c.path_rel: c.language for c in iter_candidate_files(tmp_path, Settings())}
+    assert found["app/main.py"] == "python"
+    assert found["requirements.txt"] == "requirements"
+    assert found["pyproject.toml"] == "toml"
+    assert found["Dockerfile"] == "docker"
+    assert found["docker-compose.yml"] == "docker"
+    assert found[".github/workflows/ci.yml"] == "ci"
+    assert found["Procfile"] == "docker"
+    assert "notes.txt" not in found
