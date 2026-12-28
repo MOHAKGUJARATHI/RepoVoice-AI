@@ -458,7 +458,7 @@ def map_claim_to_code(
             score += WEIGHT_METHOD
             reasons.append(f"method:{route.method.upper()}")
         handler: str | None = None
-        if route.handlers and route.handlers[-1] != "<anonymous>":
+        if route.handlers and route.handlers[-1] != "<inline>":
             handler = route.handlers[-1]
         seen_files_with_match.add(route.file)
         matches.append(

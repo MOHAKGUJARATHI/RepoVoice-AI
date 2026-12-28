@@ -69,11 +69,21 @@ def main() -> int:
     print(f"\nroutes (showing {min(30, len(index.routes))} of {len(index.routes)}):")
     for route in index.routes[:30]:
         full = route.full_path or route.path
-        handlers = ",".join(route.handlers) if route.handlers else "-"
+        mw_str = ",".join(route.middleware) if route.middleware else "-"
+        final_h = route.resolved_handlers[-1] if route.resolved_handlers else None
+        if final_h is not None and final_h.role == "handler":
+            if final_h.resolved and final_h.file and final_h.line:
+                h_str = f"{final_h.name}->{final_h.file}:{final_h.line}"
+            else:
+                h_str = f"{final_h.name}[unresolved]"
+        elif route.handlers:
+            h_str = route.handlers[-1]
+        else:
+            h_str = "-"
         res_flag = "" if route.resolved else " [unresolved]"
         print(
-            f"  {route.method:<6} {full:<36} handlers={handlers:<28} "
-            f"{route.file}:{route.line}{res_flag}"
+            f"  {route.method:<6} {full:<36} mw=[{mw_str}] handler={h_str} "
+            f"({route.file}:{route.line}){res_flag}"
         )
 
     first_cap: dict[str, str] = {}
