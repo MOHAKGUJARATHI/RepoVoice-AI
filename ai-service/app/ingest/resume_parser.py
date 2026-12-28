@@ -1,44 +1,41 @@
 import re
 from typing import Literal, Protocol, cast
-from urllib.parse import urlsplit
 
 import pymupdf
 from pydantic import BaseModel
+
+from app.ingest.repo_url import (
+    RESERVED_GITHUB_OWNERS,
+    clean_raw_url,
+    parse_github_repo_url,
+)
 
 MAX_PDF_BYTES = 5 * 1024 * 1024
 MAX_PDF_PAGES = 10
 PDF_MAGIC_HEADER = b"%PDF-"
 
-RESERVED_GITHUB_OWNERS: frozenset[str] = frozenset(
-    {
-        "orgs",
-        "settings",
-        "topics",
-        "marketplace",
-        "sponsors",
-        "features",
-        "about",
-        "pricing",
-        "login",
-        "join",
-        "explore",
-        "notifications",
-        "issues",
-        "pulls",
-        "codespaces",
-        "collections",
-        "events",
-        "apps",
-    }
-)
+__all__ = [
+    "MAX_PDF_BYTES",
+    "MAX_PDF_PAGES",
+    "PDF_MAGIC_HEADER",
+    "RESERVED_GITHUB_OWNERS",
+    "FilteredLink",
+    "FilteredSchemeLink",
+    "FilteredUrlLink",
+    "InvalidPdfError",
+    "LinkSource",
+    "RepoCandidate",
+    "ResumeTooLargeError",
+    "ResumeValidationError",
+    "ScanResult",
+    "TooManyPagesError",
+    "scan_resume",
+]
 
 _URL_RE = re.compile(
     r"""https?://[^\s<>"'`{}\[\]()]+|(?<![A-Za-z0-9.@-])(?:www\.)?(?:github|linkedin)\.com/[^\s<>"'`{}\[\]()]+""",
     re.IGNORECASE,
 )
-_TRAILING_PUNCT = ".,;:!?)]}'\""
-_GITHUB_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
-_GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 LinkSource = Literal["annotation", "text"]
 
@@ -110,17 +107,13 @@ class ScanResult(BaseModel):
     extracted_text: str
 
 
-def _clean_raw_url(raw_url: str) -> str:
-    return raw_url.strip().rstrip(_TRAILING_PUNCT)
-
-
 def _classify_url(
     raw_url: str,
     source: LinkSource,
     page_num: int,
 ) -> tuple[str | None, FilteredLink | None]:
     """Normalize a GitHub repository URL or return a filtered link record."""
-    cleaned = _clean_raw_url(raw_url)
+    cleaned = clean_raw_url(raw_url)
     if not cleaned:
         return None, FilteredUrlLink(
             url="",
@@ -129,86 +122,29 @@ def _classify_url(
             page=page_num,
         )
 
-    candidate = cleaned
-    if "://" not in candidate and candidate.lower().startswith(
-        ("github.com/", "www.github.com/", "linkedin.com/", "www.linkedin.com/")
-    ):
-        candidate = f"https://{candidate}"
+    ref, reason, scheme = parse_github_repo_url(
+        raw_url,
+        allow_http=True,
+        allow_subpaths=True,
+        allow_query_fragment=True,
+        reject_control_chars=False,
+    )
+    if ref is not None:
+        return ref.canonical_url, None
 
-    parsed = urlsplit(candidate)
-    scheme = parsed.scheme.lower()
-    if scheme not in {"http", "https"}:
+    if reason == "unsupported_scheme":
         return None, FilteredSchemeLink(
             scheme=scheme or "unknown",
             source=source,
             page=page_num,
         )
 
-    if parsed.username is not None or parsed.password is not None:
-        return None, FilteredUrlLink(
-            url=cleaned,
-            reason="credentials_in_url",
-            source=source,
-            page=page_num,
-        )
-
-    netloc = parsed.netloc.lower()
-    host = (parsed.hostname or "").lower()
-
-    if netloc not in {"github.com", "www.github.com"}:
-        if host == "linkedin.com" or host.endswith(".linkedin.com"):
-            reason = "linkedin_url"
-        elif "github" in host:
-            reason = "disallowed_github_host"
-        else:
-            reason = "non_github_host"
-        return None, FilteredUrlLink(url=cleaned, reason=reason, source=source, page=page_num)
-
-    parts = [part for part in parsed.path.split("/") if part]
-    if not parts:
-        return None, FilteredUrlLink(
-            url=cleaned,
-            reason="bare_github_root",
-            source=source,
-            page=page_num,
-        )
-
-    owner = parts[0]
-    if owner.lower() in RESERVED_GITHUB_OWNERS:
-        return None, FilteredUrlLink(
-            url=cleaned,
-            reason="reserved_github_path",
-            source=source,
-            page=page_num,
-        )
-
-    if len(parts) < 2:
-        return None, FilteredUrlLink(
-            url=cleaned,
-            reason="bare_profile_link",
-            source=source,
-            page=page_num,
-        )
-
-    repo = parts[1]
-    if repo.lower().endswith(".git"):
-        repo = repo[:-4]
-    repo = repo.rstrip(_TRAILING_PUNCT)
-
-    if (
-        not repo
-        or repo in {".", ".."}
-        or not _GITHUB_OWNER_RE.match(owner)
-        or not _GITHUB_REPO_RE.match(repo)
-    ):
-        return None, FilteredUrlLink(
-            url=cleaned,
-            reason="invalid_repo_path",
-            source=source,
-            page=page_num,
-        )
-
-    return f"https://github.com/{owner}/{repo}", None
+    return None, FilteredUrlLink(
+        url=cleaned,
+        reason=reason or "invalid_repo_path",
+        source=source,
+        page=page_num,
+    )
 
 
 def scan_resume(pdf_bytes: bytes) -> ScanResult:

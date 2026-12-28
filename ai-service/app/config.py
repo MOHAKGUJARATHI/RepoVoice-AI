@@ -62,6 +62,13 @@ class Settings(BaseSettings):
     server_port: int = 4000
     ai_service_port: int = 8000
 
+    repo_max_clone_mb: int = 50
+    repo_clone_timeout_s: int = 60
+    repo_max_files: int = 3000
+    repo_max_file_kb: int = 200
+    repo_max_total_read_mb: int = 20
+    clone_tmp_dir: str = "tmp_clones"
+
     @field_validator("tts_speed", mode="before")
     @classmethod
     def _empty_speed_is_none(cls, value: object) -> object:
