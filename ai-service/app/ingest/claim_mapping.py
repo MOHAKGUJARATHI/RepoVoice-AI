@@ -107,6 +107,22 @@ SYNONYMS: dict[str, tuple[str, ...]] = {
     "testing": ("jest", "vitest", "pytest", "mocha"),
     "security": ("hmac", "jwt", "bcrypt", "cors", "helmet", "rate_limit"),
     "ai": ("openai", "gemini", "groq", "anthropic", "llm", "gpt", "model", "generate", "content"),
+    "trial": ("limit", "quota", "plan", "subscription", "payment", "stripe"),
+    "subscription": ("limit", "quota", "plan", "subscription", "payment", "stripe"),
+    "plan": ("limit", "quota", "plan", "subscription", "payment", "stripe"),
+    "quota": ("limit", "quota", "plan", "subscription"),
+    "limit": ("limit", "quota", "plan", "subscription"),
+    "usage": ("limit", "quota", "plan", "subscription"),
+    "credit": ("limit", "quota", "plan", "subscription"),
+    "generation": ("generate", "generation", "generated"),
+    "generate": ("generate", "generation", "generated"),
+    "generated": ("generate", "generation", "generated"),
+}
+
+COMPOSITE_TECH_ALIASES: dict[str, tuple[str, ...]] = {
+    "mern": ("mongodb", "express", "react_hooks", "node"),
+    "mean": ("mongodb", "express", "angular", "node"),
+    "mevn": ("mongodb", "express", "vue", "node"),
 }
 
 WEIGHT_PATH = 3
@@ -287,23 +303,76 @@ class TechInventory(BaseModel):
     capability_counts: dict[str, int]
 
 
+def stem_token(token: str) -> str:
+    """Apply light deterministic English stemming (plural, -ing, -ed, -tion/-ation)."""
+    word = token.lower()
+    if len(word) <= 3:
+        return word
+    if word.endswith("ation") and len(word) > 6:
+        return word[:-3]
+    if word.endswith("tion") and len(word) > 5:
+        return word[:-4]
+    if word.endswith("ies") and len(word) > 4:
+        return word[:-3] + "y"
+    if word.endswith("ing") and len(word) > 5:
+        stem = word[:-3]
+        if len(stem) >= 3 and stem[-1] == stem[-2]:
+            stem = stem[:-1]
+        return stem
+    if word.endswith("ed") and len(word) > 4:
+        stem = word[:-2]
+        if len(stem) >= 3 and stem[-1] == stem[-2]:
+            stem = stem[:-1]
+        return stem
+    if word.endswith(("ses", "xes", "zes", "ches", "shes")) and len(word) > 4:
+        return word[:-2]
+    if word.endswith("s") and not word.endswith(("ss", "us", "is")) and len(word) > 3:
+        return word[:-1]
+    if word.endswith(("ate", "ize")) and len(word) > 5:
+        return word[:-1]
+    return word
+
+
+_PROTECTED_COMPOUND_RE = re.compile(
+    r"\b(mongodb|dynamodb|indexeddb|mariadb|cockroachdb|influxdb|mysql|postgresql|sqlite)\b",
+    re.IGNORECASE,
+)
+
+
 def tokenize(text: str) -> set[str]:
-    """Split camelCase, snake_case, kebab-case, lowercase, and drop stopwords."""
-    expanded = _CAMEL_BOUNDARY_RE.sub(" ", text)
+    """Split camelCase, snake_case, kebab-case, lowercase, stem, and drop stopwords."""
+    protected: dict[str, str] = {}
+
+    def _stash(match: re.Match[str]) -> str:
+        key = f"prot{len(protected)}"
+        protected[key] = match.group(0).lower()
+        return f" {key} "
+
+    safe_text = _PROTECTED_COMPOUND_RE.sub(_stash, text)
+    expanded = _CAMEL_BOUNDARY_RE.sub(" ", safe_text)
     tokens: set[str] = set()
     for part in _TOKEN_SPLIT_RE.split(expanded):
         lower = part.lower()
+        if lower in protected:
+            tokens.add(protected[lower])
+            continue
         if lower and len(lower) >= 2 and lower not in STOPWORDS:
-            tokens.add(lower)
+            tokens.add(stem_token(lower))
     return tokens
 
 
 def expand_tokens(tokens: set[str]) -> set[str]:
-    """Expand base claim tokens using SYNONYMS."""
+    """Expand base claim tokens using SYNONYMS (both raw and stemmed keys)."""
     expanded = set(tokens)
+    stemmed_synonyms: dict[str, tuple[str, ...]] = {
+        stem_token(k): v for k, v in SYNONYMS.items()
+    }
     for tok in tokens:
         for syn in SYNONYMS.get(tok, ()):
-            expanded.add(syn)
+            expanded.add(stem_token(syn))
+            expanded.update(tokenize(syn))
+        for syn in stemmed_synonyms.get(stem_token(tok), ()):
+            expanded.add(stem_token(syn))
             expanded.update(tokenize(syn))
     return expanded
 
@@ -532,11 +601,69 @@ def crosscheck(
 
     has_manifest = index.stats.manifest_count > 0
     is_tiny = index.stats.files_indexed < 3
+    dep_by_name: dict[str, list[EvidenceRef]] = defaultdict(list)
+    for dep in index.dependencies:
+        if dep.section != "scripts":
+            dep_by_name[dep.name.lower()].append(
+                EvidenceRef(file=dep.manifest_file, line=1, kind="package")
+            )
 
     findings: list[CrossCheckFinding] = []
     for tech in technologies:
         norm = tech.strip().lower()
         if not norm:
+            continue
+
+        composite = COMPOSITE_TECH_ALIASES.get(norm)
+        if composite is not None:
+            found_comps: list[str] = []
+            comp_evidence: list[EvidenceRef] = []
+            seen_ev: set[tuple[str, int, str]] = set()
+            for comp in composite:
+                c_ev = list(hits_by_tag.get(comp, ()))
+                if not c_ev:
+                    if comp == "node" and (
+                        "express" in hits_by_tag or "mongodb" in hits_by_tag
+                    ):
+                        c_ev = list(hits_by_tag.get("express", ()))[:1] or list(
+                            dep_by_name.get("node", ())
+                        )
+                    elif comp == "angular":
+                        c_ev = list(dep_by_name.get("@angular/core", ())) + list(
+                            dep_by_name.get("angular", ())
+                        )
+                    elif comp == "vue":
+                        c_ev = list(dep_by_name.get("vue", ()))
+                if c_ev:
+                    found_comps.append(comp)
+                    for ref in c_ev:
+                        key = (ref.file, ref.line, ref.kind)
+                        if key not in seen_ev:
+                            seen_ev.add(key)
+                            comp_evidence.append(ref)
+            if len(found_comps) >= 2:
+                findings.append(
+                    CrossCheckFinding(
+                        technology=tech,
+                        status="found",
+                        evidence=comp_evidence,
+                        confidence="high",
+                        note=f"Composite '{norm}' matched components: {', '.join(found_comps)}.",
+                    )
+                )
+            else:
+                findings.append(
+                    CrossCheckFinding(
+                        technology=tech,
+                        status="missing",
+                        evidence=[],
+                        confidence="medium",
+                        note=(
+                            f"Composite '{norm}' found fewer than 2 components "
+                            f"({', '.join(found_comps) or 'none'})."
+                        ),
+                    )
+                )
             continue
 
         cap_tag = TECH_TO_CAPABILITY.get(norm)
