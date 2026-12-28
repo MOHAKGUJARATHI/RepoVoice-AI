@@ -202,3 +202,185 @@ def test_build_code_index_500_files_performance() -> None:
     elapsed = time.monotonic() - t0
     assert idx.stats.symbol_count == 500
     assert elapsed < 10.0
+
+
+def test_js_router_detection_chained_routes_mounts_and_unresolved() -> None:
+    """Detects custom routers, chained route().get().post(), prefix resolution, and unresolved."""
+    files = [
+        _file(
+            "backend/server.js",
+            "javascript",
+            "\n".join(
+                [
+                    'const express = require("express");',
+                    'const usersRouter = require("./routes/users");',
+                    'const missingRouter = require("./routes/doesNotExist");',
+                    "const app = express();",
+                    'app.use("/api/v1/users", usersRouter);',
+                    'app.use("/api/v1/missing", missingRouter);',
+                    'app.get("/health", healthCheck);',
+                ]
+            ),
+        ),
+        _file(
+            "backend/routes/users.js",
+            "javascript",
+            "\n".join(
+                [
+                    'const express = require("express");',
+                    "const userApi = express.Router();",
+                    'const authSub = require("./sub");',
+                    'userApi.post("/login", validate, loginHandler);',
+                    'userApi.route("/profile").get(authMw, getProfile).put(authMw, updateProfile);',
+                    'userApi.use("/sub", authSub);',
+                    "module.exports = userApi;",
+                ]
+            ),
+        ),
+        _file(
+            "backend/routes/sub.js",
+            "javascript",
+            "\n".join(
+                [
+                    'const sub = require("express").Router();',
+                    'sub.get("/ping", pingHandler);',
+                    "module.exports = sub;",
+                ]
+            ),
+        ),
+    ]
+    idx = build_code_index(_make_snapshot(files))
+    by_key = {(r.method, r.full_path): r for r in idx.routes}
+
+    assert ("POST", "/api/v1/users/login") in by_key
+    login_route = by_key[("POST", "/api/v1/users/login")]
+    assert login_route.route_path == "/login"
+    assert login_route.resolved is True
+    assert login_route.handlers == ["validate", "loginHandler"]
+    assert login_route.middleware == ["validate"]
+
+    get_prof = by_key[("GET", "/api/v1/users/profile")]
+    put_prof = by_key[("PUT", "/api/v1/users/profile")]
+    assert get_prof.handlers == ["authMw", "getProfile"]
+    assert put_prof.handlers == ["authMw", "updateProfile"]
+
+    sub_route = by_key[("GET", "/api/v1/users/sub/ping")]
+    assert sub_route.resolved is True
+    assert sub_route.handlers == ["pingHandler"]
+
+    unresolved = by_key[("USE", "/api/v1/missing")]
+    assert unresolved.resolved is False
+
+
+def test_python_fastapi_include_router_and_flask_blueprint_prefixes() -> None:
+    """Resolves FastAPI include_router(prefix=...) and Flask register_blueprint(url_prefix=...)."""
+    files = [
+        _file(
+            "app/main.py",
+            "python",
+            "\n".join(
+                [
+                    "from fastapi import FastAPI",
+                    "from .routers.items import items_router",
+                    "app = FastAPI()",
+                    'app.include_router(items_router, prefix="/api/v1")',
+                ]
+            ),
+        ),
+        _file(
+            "app/routers/items.py",
+            "python",
+            "\n".join(
+                [
+                    "from fastapi import APIRouter",
+                    'items_router = APIRouter(prefix="/items")',
+                    '@items_router.get("/{item_id}")',
+                    "def read_item(item_id: str):",
+                    "    return item_id",
+                ]
+            ),
+        ),
+        _file(
+            "flask_app/app.py",
+            "python",
+            "\n".join(
+                [
+                    "from flask import Flask",
+                    "from .auth import auth_bp",
+                    "web = Flask(__name__)",
+                    'web.register_blueprint(auth_bp, url_prefix="/v2")',
+                ]
+            ),
+        ),
+        _file(
+            "flask_app/auth.py",
+            "python",
+            "\n".join(
+                [
+                    "from flask import Blueprint",
+                    'auth_bp = Blueprint("auth", __name__, url_prefix="/auth")',
+                    '@auth_bp.route("/login", methods=["POST"])',
+                    "def login():",
+                    "    return 'ok'",
+                ]
+            ),
+        ),
+    ]
+    idx = build_code_index(_make_snapshot(files))
+    by_key = {(r.method, r.full_path): r for r in idx.routes}
+
+    assert ("GET", "/api/v1/items/{item_id}") in by_key
+    assert by_key[("GET", "/api/v1/items/{item_id}")].resolved is True
+    assert by_key[("GET", "/api/v1/items/{item_id}")].handlers == ["read_item"]
+
+    assert ("POST", "/v2/auth/login") in by_key
+    assert by_key[("POST", "/v2/auth/login")].resolved is True
+    assert by_key[("POST", "/v2/auth/login")].handlers == ["login"]
+
+
+def test_detection_gaps_chained_requires_new_dynamic_import_and_middleware() -> None:
+    """Covers require()(key), new Stripe(), require().prop, dynamic import(), cors/helmet/json."""
+    files = [
+        _file("package.json", "json", '{"dependencies":{"stripe":"^14","express":"^4"}}'),
+        _file(
+            "src/setup.js",
+            "javascript",
+            "\n".join(
+                [
+                    'const express = require("express");',
+                    'const cors = require("cors");',
+                    'const helmet = require("helmet");',
+                    'const stripeClient = require("stripe")(process.env.STRIPE_SECRET_KEY);',
+                    'const stripeSdk = new Stripe(key);',
+                    'const { Router } = require("express");',
+                    'const sub = require("jsonwebtoken").sign;',
+                    'const app = express();',
+                    "app.use(cors());",
+                    "app.use(helmet());",
+                    "app.use(express.json());",
+                    "async function loadLazy() {",
+                    '  const r = await import("redis");',
+                    "  return r;",
+                    "}",
+                    "function sig(buf, key) {",
+                    "  const h = crypto.createHmac('sha256', key);",
+                    "  return crypto.timingSafeEqual(buf, buf);",
+                    "}",
+                    'const apiRouter = new Router();',
+                    'apiRouter.post("/hook", sig);',
+                ]
+            ),
+        ),
+    ]
+    idx = build_code_index(_make_snapshot(files))
+    cap_kinds: dict[str, set[str]] = {}
+    for h in idx.capabilities:
+        cap_kinds.setdefault(h.tag, set()).add(h.evidence_kind)
+
+    assert {"package", "import", "call"} <= cap_kinds["stripe"]
+    assert {"import", "call"} <= cap_kinds["cors"]
+    assert {"import", "call"} <= cap_kinds["helmet"]
+    assert {"package", "import", "call"} <= cap_kinds["express"]
+    assert "import" in cap_kinds["jwt"]
+    assert "import" in cap_kinds["redis"]
+    assert "call" in cap_kinds["hmac_signature"]

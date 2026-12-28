@@ -8,10 +8,12 @@ Official API docs:
 """
 
 import json
+import posixpath
 import re
 import time
 import tomllib
-from collections import Counter
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from typing import Literal, cast
 
 import tree_sitter_javascript as tsjs
@@ -44,10 +46,15 @@ _PY_LANG = Language(tspy.language())
 _EXPRESS_METHODS: frozenset[str] = frozenset(
     {"get", "post", "put", "patch", "delete", "all", "use"}
 )
-_EXPRESS_RECEIVERS: frozenset[str] = frozenset({"app", "router"})
+_EXPRESS_HTTP_METHODS: frozenset[str] = frozenset(
+    {"get", "post", "put", "patch", "delete", "all"}
+)
+_DEFAULT_JS_RECEIVERS: frozenset[str] = frozenset({"app", "router"})
+_DEFAULT_PY_RECEIVERS: frozenset[str] = frozenset({"app", "router", "bp", "blueprint", "api"})
 _PY_HTTP_METHODS: frozenset[str] = frozenset(
     {"get", "post", "put", "patch", "delete", "options", "head"}
 )
+_JS_EXTENSIONS: tuple[str, ...] = (".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs")
 _REQ_SPLIT_RE = re.compile(r"[<>=!~;\[\s]")
 _PYPROJECT_DEP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*")
 
@@ -70,6 +77,9 @@ class RouteEntry(BaseModel):
 
     method: str
     path: str
+    route_path: str = ""
+    full_path: str = ""
+    resolved: bool = True
     file: str
     line: int
     handlers: list[str]
@@ -143,6 +153,54 @@ class CodeIndex(BaseModel):
     stats: IndexStats
 
 
+@dataclass(frozen=True)
+class _RawRoute:
+    route: RouteEntry
+    owner_var: str
+
+
+@dataclass(frozen=True)
+class _RouterMount:
+    file: str
+    line: int
+    owner_var: str
+    prefix: str
+    target_expr: str
+    target_is_inline_require: bool
+    middleware: list[str]
+    handlers: list[str]
+    framework: FrameworkKind
+
+
+def _empty_str_set() -> set[str]:
+    return set()
+
+
+def _empty_str_dict() -> dict[str, str]:
+    return {}
+
+
+def _empty_py_imports() -> dict[str, tuple[str, bool, str | None]]:
+    return {}
+
+
+def _empty_mounts() -> list[_RouterMount]:
+    return []
+
+
+@dataclass
+class _FileBindingInfo:
+    language: str
+    app_vars: set[str] = field(default_factory=_empty_str_set)
+    router_vars: set[str] = field(default_factory=_empty_str_set)
+    router_prefixes: dict[str, str] = field(default_factory=_empty_str_dict)
+    js_var_imports: dict[str, str] = field(default_factory=_empty_str_dict)
+    py_var_imports: dict[str, tuple[str, bool, str | None]] = field(
+        default_factory=_empty_py_imports
+    )
+    mounts: list[_RouterMount] = field(default_factory=_empty_mounts)
+
+
 def _node_text(node: Node, source_bytes: bytes) -> str:
     return source_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
 
@@ -191,7 +249,6 @@ def _leading_comment(node: Node, source_bytes: bytes) -> str | None:
     parts: list[str] = []
     prev = node.prev_sibling
     while prev is not None and prev.type == "comment":
-        # Stop if there is a blank line gap separating the comment from the symbol.
         next_node = prev.next_sibling
         if next_node is not None and next_node.start_point[0] - prev.end_point[0] > 1:
             break
@@ -260,7 +317,6 @@ def _is_static_js_string(node: Node, source_bytes: bytes) -> str | None:
     if node.type == "string":
         return _strip_quotes(_node_text(node, source_bytes))
     if node.type == "template_string":
-        # Accept template literals only when they contain zero ${...} substitutions.
         if any(c.type == "template_substitution" for c in node.children):
             return None
         return _strip_quotes(_node_text(node, source_bytes))
@@ -288,22 +344,215 @@ def _is_relative_js_import(module: str) -> bool:
     return module.startswith((".", "/"))
 
 
+def _join_paths(prefix: str, suffix: str) -> str:
+    p = prefix.strip()
+    s = suffix.strip()
+    if not p or p == "/":
+        if not s or s == "/":
+            return "/"
+        return s if s.startswith("/") else f"/{s}"
+    p_clean = "/" + p.strip("/")
+    s_clean = s.strip("/")
+    if not s_clean:
+        return p_clean
+    return f"{p_clean}/{s_clean}"
+
+
+def _resolve_js_module(from_file: str, specifier: str, indexed_files: set[str]) -> str | None:
+    if not _is_relative_js_import(specifier):
+        return None
+    if specifier.startswith("/"):
+        base = posixpath.normpath(specifier.lstrip("/"))
+    else:
+        base = posixpath.normpath(posixpath.join(posixpath.dirname(from_file), specifier))
+    if base in indexed_files:
+        return base
+    for ext in _JS_EXTENSIONS:
+        cand = f"{base}{ext}"
+        if cand in indexed_files:
+            return cand
+    for ext in _JS_EXTENSIONS:
+        cand = f"{base}/index{ext}"
+        if cand in indexed_files:
+            return cand
+    return None
+
+
+def _resolve_py_module(
+    from_file: str,
+    module: str,
+    is_relative: bool,
+    imported_name: str | None,
+    indexed_files: set[str],
+) -> str | None:
+    candidates: list[str] = []
+    if is_relative:
+        dots = len(module) - len(module.lstrip("."))
+        rest = module.lstrip(".").replace(".", "/")
+        base_dir = posixpath.dirname(from_file)
+        for _ in range(max(dots - 1, 0)):
+            base_dir = posixpath.dirname(base_dir)
+        base = posixpath.normpath(posixpath.join(base_dir, rest)) if rest else base_dir
+        if imported_name:
+            sub = posixpath.normpath(posixpath.join(base, imported_name))
+            candidates.extend((f"{sub}.py", f"{sub}/__init__.py"))
+        candidates.extend((f"{base}.py", f"{base}/__init__.py"))
+    else:
+        rel = module.replace(".", "/")
+        roots: list[str] = [""]
+        cur = posixpath.dirname(from_file)
+        while cur:
+            roots.append(cur)
+            parent = posixpath.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        for root in roots:
+            base = posixpath.normpath(posixpath.join(root, rel)) if root else rel
+            if imported_name:
+                sub = posixpath.normpath(posixpath.join(base, imported_name))
+                candidates.extend((f"{sub}.py", f"{sub}/__init__.py"))
+            candidates.extend((f"{base}.py", f"{base}/__init__.py"))
+
+    for cand in candidates:
+        if cand in indexed_files:
+            return cand
+    return None
+
+
+def _extract_require_module(node: Node, src: bytes) -> str | None:
+    """Return static module name if node is require("...") or require("...").prop."""
+    if node.type == "call_expression":
+        fn = node.child_by_field_name("function")
+        args = node.child_by_field_name("arguments")
+        if (
+            fn is not None
+            and args is not None
+            and _node_text(fn, src) in ("require", "import")
+            and args.named_children
+        ):
+            return _is_static_js_string(args.named_children[0], src)
+    elif node.type == "member_expression":
+        obj = node.child_by_field_name("object")
+        if obj is not None:
+            return _extract_require_module(obj, src)
+    elif node.type == "await_expression" and node.named_children:
+        return _extract_require_module(node.named_children[0], src)
+    return None
+
+
+def _unwrap_js_handler_callback(val_node: Node, src: bytes) -> Node | None:
+    """Unwrap const fn = asyncHandler(async (req, res) => { ... }) style callbacks."""
+    if val_node.type != "call_expression":
+        return None
+    fn_node = val_node.child_by_field_name("function")
+    args_node = val_node.child_by_field_name("arguments")
+    if fn_node is None or args_node is None or fn_node.type != "identifier":
+        return None
+    if len(args_node.named_children) != 1:
+        return None
+    arg = args_node.named_children[0]
+    if arg.type in ("arrow_function", "function_expression"):
+        return arg
+    return None
+
+
+def _find_js_chained_route_root(
+    node: Node,
+    src: bytes,
+) -> tuple[str, str] | None:
+    """Given <receiver>.route("/p").get(h), return (receiver, "/p") if present."""
+    cur: Node = node
+    while cur.type == "call_expression":
+        fn = cur.child_by_field_name("function")
+        args = cur.child_by_field_name("arguments")
+        if fn is None or fn.type != "member_expression" or args is None:
+            return None
+        obj = fn.child_by_field_name("object")
+        prop = fn.child_by_field_name("property")
+        if obj is None or prop is None:
+            return None
+        prop_name = _node_text(prop, src)
+        if prop_name == "route" and args.named_children:
+            route_path = _is_static_js_string(args.named_children[0], src)
+            if route_path is not None and obj.type == "identifier":
+                return (_node_text(obj, src), route_path)
+            return None
+        if prop_name.lower() in _EXPRESS_HTTP_METHODS:
+            cur = obj
+            continue
+        return None
+    return None
+
+
+def _classify_js_router_init(
+    val_node: Node,
+    src: bytes,
+    express_router_ctors: set[str],
+    express_app_ctors: set[str],
+) -> Literal["app", "router"] | None:
+    """Return 'app' or 'router' for express(), express.Router(), new Router(), etc."""
+    if val_node.type == "call_expression":
+        fn = val_node.child_by_field_name("function")
+        if fn is None:
+            return None
+        fn_text = _node_text(fn, src)
+        if fn_text in express_app_ctors:
+            return "app"
+        if fn_text in express_router_ctors:
+            return "router"
+        if fn_text.endswith(".Router"):
+            return "router"
+        if fn.type == "call_expression" and _extract_require_module(fn, src) == "express":
+            return "app"
+        if fn.type == "member_expression":
+            obj = fn.child_by_field_name("object")
+            prop = fn.child_by_field_name("property")
+            if (
+                obj is not None
+                and prop is not None
+                and _node_text(prop, src) == "Router"
+                and (
+                    _extract_require_module(obj, src) == "express"
+                    or _node_text(obj, src) in express_app_ctors
+                )
+            ):
+                return "router"
+    elif val_node.type == "new_expression":
+        ctor = val_node.child_by_field_name("constructor")
+        if ctor is not None:
+            ctor_text = _node_text(ctor, src)
+            if ctor_text in express_router_ctors or ctor_text.endswith("Router"):
+                return "router"
+    return None
+
+
 def _index_js_ts_file(
     file_path: str,
     text: str,
     symbols: list[SymbolEntry],
-    routes: list[RouteEntry],
+    raw_routes: list[_RawRoute],
     global_middleware: list[MiddlewareEntry],
     imports: list[ImportEntry],
     env_vars: list[EnvVarRef],
     call_sites: list[CallSite],
     seen_env: set[tuple[str, str, int]],
-) -> bool:
+) -> tuple[bool, _FileBindingInfo]:
     lang = _pick_js_language(file_path)
     parser = Parser(lang)
     src = text.encode("utf-8")
     tree = parser.parse(src)
     has_error = tree.root_node.has_error
+    bindings = _FileBindingInfo(language="typescript" if lang != _JS_LANG else "javascript")
+    express_app_ctors: set[str] = {"express"}
+    express_router_ctors: set[str] = {"Router", "express.Router"}
+
+    def _is_js_receiver(name: str) -> bool:
+        return (
+            name in bindings.app_vars
+            or name in bindings.router_vars
+            or name.lower() in _DEFAULT_JS_RECEIVERS
+        )
 
     def _add_env(name: str, line: int) -> None:
         if not name or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name):
@@ -335,6 +584,32 @@ def _index_js_ts_file(
             )
         )
 
+    def _record_express_route(
+        owner_var: str,
+        method: str,
+        route_path: str,
+        line: int,
+        handlers: list[str],
+        middleware: list[str],
+    ) -> None:
+        raw_routes.append(
+            _RawRoute(
+                route=RouteEntry(
+                    method=method,
+                    path=route_path,
+                    route_path=route_path,
+                    full_path=route_path,
+                    resolved=True,
+                    file=file_path,
+                    line=line,
+                    handlers=handlers,
+                    middleware=middleware,
+                    framework="express",
+                ),
+                owner_var=owner_var,
+            )
+        )
+
     def _walk(node: Node, parent_class: str | None = None) -> None:
         ntype = node.type
 
@@ -343,14 +618,50 @@ def _index_js_ts_file(
             if source_node is not None:
                 mod = _strip_quotes(_node_text(source_node, src))
                 if mod:
+                    is_rel = _is_relative_js_import(mod)
                     imports.append(
                         ImportEntry(
                             file=file_path,
                             line=node.start_point[0] + 1,
                             module=mod,
-                            is_relative=_is_relative_js_import(mod),
+                            is_relative=is_rel,
                         )
                     )
+                    clause = next(
+                        (c for c in node.named_children if c.type == "import_clause"),
+                        None,
+                    )
+                    if clause is not None:
+                        for c in clause.named_children:
+                            if c.type == "identifier":
+                                local = _node_text(c, src)
+                                if is_rel:
+                                    bindings.js_var_imports[local] = mod
+                                elif mod == "express":
+                                    express_app_ctors.add(local)
+                                    express_router_ctors.add(f"{local}.Router")
+                            elif c.type == "namespace_import":
+                                for ns_c in c.named_children:
+                                    if ns_c.type == "identifier":
+                                        local = _node_text(ns_c, src)
+                                        if is_rel:
+                                            bindings.js_var_imports[local] = mod
+                            elif c.type == "named_imports":
+                                for spec in c.named_children:
+                                    if spec.type != "import_specifier":
+                                        continue
+                                    name_n = spec.child_by_field_name("name")
+                                    alias_n = spec.child_by_field_name("alias")
+                                    orig = _node_text(name_n, src) if name_n is not None else ""
+                                    local = (
+                                        _node_text(alias_n, src)
+                                        if alias_n is not None
+                                        else orig
+                                    )
+                                    if local and is_rel:
+                                        bindings.js_var_imports[local] = mod
+                                    elif local and mod == "express" and orig == "Router":
+                                        express_router_ctors.add(local)
             return
 
         if ntype == "function_declaration":
@@ -401,23 +712,78 @@ def _index_js_ts_file(
         elif ntype == "variable_declarator":
             name_node = node.child_by_field_name("name")
             val_node = node.child_by_field_name("value")
-            if (
-                name_node is not None
-                and val_node is not None
-                and val_node.type in ("arrow_function", "function_expression")
-            ):
-                anchor: Node = node
-                if node.parent is not None and node.parent.type == "lexical_declaration":
-                    anchor = node.parent
-                    if anchor.parent is not None and anchor.parent.type == "export_statement":
-                        anchor = anchor.parent
-                _add_symbol(
-                    val_node,
-                    _node_text(name_node, src),
-                    "arrow_function" if val_node.type == "arrow_function" else "function",
-                    val_node.child_by_field_name("parameters"),
-                    anchor,
-                )
+            if name_node is not None and val_node is not None:
+                req_mod = _extract_require_module(val_node, src)
+                if name_node.type == "identifier":
+                    var_name = _node_text(name_node, src)
+                    if req_mod is not None:
+                        if _is_relative_js_import(req_mod):
+                            bindings.js_var_imports[var_name] = req_mod
+                        elif req_mod == "express":
+                            express_app_ctors.add(var_name)
+                            express_router_ctors.add(f"{var_name}.Router")
+                    role = _classify_js_router_init(
+                        val_node, src, express_router_ctors, express_app_ctors
+                    )
+                    if role == "app":
+                        bindings.app_vars.add(var_name)
+                    elif role == "router":
+                        bindings.router_vars.add(var_name)
+                elif name_node.type == "object_pattern" and req_mod is not None:
+                    for prop in name_node.named_children:
+                        if prop.type == "shorthand_property_identifier_pattern":
+                            local = _node_text(prop, src)
+                            if _is_relative_js_import(req_mod):
+                                bindings.js_var_imports[local] = req_mod
+                            elif req_mod == "express" and local == "Router":
+                                express_router_ctors.add(local)
+                        elif prop.type == "pair_pattern":
+                            key_n = prop.child_by_field_name("key")
+                            val_n = prop.child_by_field_name("value")
+                            if key_n is not None and val_n is not None:
+                                orig = _node_text(key_n, src)
+                                local = _node_text(val_n, src)
+                                if _is_relative_js_import(req_mod):
+                                    bindings.js_var_imports[local] = req_mod
+                                elif req_mod == "express" and orig == "Router":
+                                    express_router_ctors.add(local)
+
+                if name_node.type == "identifier" and val_node.type in (
+                    "arrow_function",
+                    "function_expression",
+                ):
+                    anchor: Node = node
+                    if node.parent is not None and node.parent.type == "lexical_declaration":
+                        anchor = node.parent
+                        if anchor.parent is not None and anchor.parent.type == "export_statement":
+                            anchor = anchor.parent
+                    _add_symbol(
+                        val_node,
+                        _node_text(name_node, src),
+                        "arrow_function" if val_node.type == "arrow_function" else "function",
+                        val_node.child_by_field_name("parameters"),
+                        anchor,
+                    )
+                elif name_node.type == "identifier":
+                    unwrapped = _unwrap_js_handler_callback(val_node, src)
+                    if unwrapped is not None:
+                        anchor = node
+                        if node.parent is not None and node.parent.type == "lexical_declaration":
+                            anchor = node.parent
+                            if (
+                                anchor.parent is not None
+                                and anchor.parent.type == "export_statement"
+                            ):
+                                anchor = anchor.parent
+                        _add_symbol(
+                            val_node,
+                            _node_text(name_node, src),
+                            "arrow_function"
+                            if unwrapped.type == "arrow_function"
+                            else "function",
+                            unwrapped.child_by_field_name("parameters"),
+                            anchor,
+                        )
 
         elif ntype == "export_statement":
             is_default = any(c.type == "default" for c in node.children)
@@ -437,18 +803,27 @@ def _index_js_ts_file(
                     _add_symbol(node, "default", "default_export", params_node, node)
 
         elif ntype == "member_expression":
-            # Detect process.env.X
             obj = node.child_by_field_name("object")
             prop = node.child_by_field_name("property")
             if obj is not None and prop is not None and _node_text(obj, src) == "process.env":
                 _add_env(_node_text(prop, src), node.start_point[0] + 1)
 
         elif ntype == "subscript_expression":
-            # Detect process.env["X"]
             obj = node.child_by_field_name("object")
             idx = node.child_by_field_name("index")
             if obj is not None and idx is not None and _node_text(obj, src) == "process.env":
                 _add_env(_strip_quotes(_node_text(idx, src)), node.start_point[0] + 1)
+
+        elif ntype == "new_expression":
+            ctor_node = node.child_by_field_name("constructor")
+            if ctor_node is not None:
+                call_sites.append(
+                    CallSite(
+                        name=_node_text(ctor_node, src),
+                        file=file_path,
+                        line=node.start_point[0] + 1,
+                    )
+                )
 
         elif ntype == "call_expression":
             fn_node = node.child_by_field_name("function")
@@ -458,7 +833,11 @@ def _index_js_ts_file(
                 line = node.start_point[0] + 1
                 call_sites.append(CallSite(name=fn_text, file=file_path, line=line))
 
-                if fn_text == "require" and args_node is not None and args_node.named_children:
+                if (
+                    fn_text in ("require", "import")
+                    and args_node is not None
+                    and args_node.named_children
+                ):
                     first_arg = args_node.named_children[0]
                     mod = _is_static_js_string(first_arg, src)
                     if mod:
@@ -475,65 +854,125 @@ def _index_js_ts_file(
                     obj_node = fn_node.child_by_field_name("object")
                     prop_node = fn_node.child_by_field_name("property")
                     if obj_node is not None and prop_node is not None:
-                        receiver = _node_text(obj_node, src).lower()
+                        receiver_raw = _node_text(obj_node, src)
                         method = _node_text(prop_node, src).lower()
-                        if receiver in _EXPRESS_RECEIVERS and method in _EXPRESS_METHODS:
-                            arg_nodes = args_node.named_children
-                            if arg_nodes:
-                                first_str = _is_static_js_string(arg_nodes[0], src)
-                                if method == "use":
-                                    if first_str is not None:
-                                        handlers = [
-                                            _extract_js_handler_name(a, src) for a in arg_nodes[1:]
-                                        ]
-                                        route_path: str | None = first_str
-                                    else:
-                                        handlers = [
-                                            _extract_js_handler_name(a, src) for a in arg_nodes
-                                        ]
-                                        route_path = None
-                                    global_middleware.append(
-                                        MiddlewareEntry(
-                                            file=file_path,
-                                            line=line,
-                                            path=route_path,
-                                            handlers=handlers,
-                                        )
-                                    )
-                                    if route_path is not None:
-                                        routes.append(
-                                            RouteEntry(
-                                                method="USE",
-                                                path=route_path,
-                                                file=file_path,
-                                                line=line,
-                                                handlers=handlers,
-                                                middleware=[],
-                                                framework="express",
-                                            )
-                                        )
-                                elif first_str is not None:
+                        arg_nodes = args_node.named_children
+
+                        # Chained router.route("/path").get(h1).post(h2)
+                        if (
+                            method in _EXPRESS_HTTP_METHODS
+                            and obj_node.type == "call_expression"
+                        ):
+                            chained = _find_js_chained_route_root(obj_node, src)
+                            if chained is not None and _is_js_receiver(chained[0]):
+                                owner_var, chained_path = chained
+                                handlers = [_extract_js_handler_name(a, src) for a in arg_nodes]
+                                middleware = handlers[:-1] if len(handlers) > 1 else []
+                                _record_express_route(
+                                    owner_var,
+                                    method.upper(),
+                                    chained_path,
+                                    line,
+                                    handlers,
+                                    middleware,
+                                )
+
+                        elif (
+                            _is_js_receiver(receiver_raw)
+                            and method in _EXPRESS_METHODS
+                            and arg_nodes
+                        ):
+                            first_str = _is_static_js_string(arg_nodes[0], src)
+                            if method == "use":
+                                if first_str is not None:
                                     handlers = [
                                         _extract_js_handler_name(a, src) for a in arg_nodes[1:]
                                     ]
-                                    middleware = handlers[:-1] if len(handlers) > 1 else []
-                                    routes.append(
-                                        RouteEntry(
-                                            method=method.upper(),
-                                            path=first_str,
-                                            file=file_path,
-                                            line=line,
-                                            handlers=handlers,
-                                            middleware=middleware,
-                                            framework="express",
-                                        )
+                                    route_path: str | None = first_str
+                                    tail_args = arg_nodes[1:]
+                                else:
+                                    handlers = [
+                                        _extract_js_handler_name(a, src) for a in arg_nodes
+                                    ]
+                                    route_path = None
+                                    tail_args = arg_nodes
+                                global_middleware.append(
+                                    MiddlewareEntry(
+                                        file=file_path,
+                                        line=line,
+                                        path=route_path,
+                                        handlers=handlers,
                                     )
+                                )
+                                if route_path is not None and tail_args:
+                                    last_arg = tail_args[-1]
+                                    inline_mod = _extract_require_module(last_arg, src)
+                                    if inline_mod is not None and _is_relative_js_import(
+                                        inline_mod
+                                    ):
+                                        bindings.mounts.append(
+                                            _RouterMount(
+                                                file=file_path,
+                                                line=line,
+                                                owner_var=receiver_raw,
+                                                prefix=route_path,
+                                                target_expr=inline_mod,
+                                                target_is_inline_require=True,
+                                                middleware=handlers[:-1],
+                                                handlers=handlers,
+                                                framework="express",
+                                            )
+                                        )
+                                    elif last_arg.type in ("identifier", "member_expression"):
+                                        bindings.mounts.append(
+                                            _RouterMount(
+                                                file=file_path,
+                                                line=line,
+                                                owner_var=receiver_raw,
+                                                prefix=route_path,
+                                                target_expr=_node_text(last_arg, src),
+                                                target_is_inline_require=False,
+                                                middleware=handlers[:-1],
+                                                handlers=handlers,
+                                                framework="express",
+                                            )
+                                        )
+                            elif first_str is not None:
+                                handlers = [
+                                    _extract_js_handler_name(a, src) for a in arg_nodes[1:]
+                                ]
+                                middleware = handlers[:-1] if len(handlers) > 1 else []
+                                _record_express_route(
+                                    receiver_raw,
+                                    method.upper(),
+                                    first_str,
+                                    line,
+                                    handlers,
+                                    middleware,
+                                )
 
         for child in node.named_children:
             _walk(child, parent_class=parent_class)
 
     _walk(tree.root_node)
-    return has_error
+    return has_error, bindings
+
+
+def _extract_py_keyword_str(args_node: Node | None, kw_name: str, src: bytes) -> str | None:
+    if args_node is None:
+        return None
+    for arg in args_node.named_children:
+        if arg.type == "keyword_argument":
+            key_node = arg.child_by_field_name("name")
+            val_node = arg.child_by_field_name("value")
+            if (
+                key_node is not None
+                and val_node is not None
+                and _node_text(key_node, src) == kw_name
+                and val_node.type == "string"
+            ):
+                return _strip_quotes(_node_text(val_node, src))
+    return None
 
 
 def _extract_py_decorator_routes(
@@ -541,7 +980,8 @@ def _extract_py_decorator_routes(
     func_name: str,
     file_path: str,
     src: bytes,
-    routes: list[RouteEntry],
+    raw_routes: list[_RawRoute],
+    py_receivers: set[str],
 ) -> None:
     for dec in decorators:
         expr = dec.named_children[0] if dec.named_children else None
@@ -555,9 +995,9 @@ def _extract_py_decorator_routes(
         attr_node = fn_node.child_by_field_name("attribute")
         if obj_node is None or attr_node is None:
             continue
-        receiver = _node_text(obj_node, src).lower()
+        receiver_raw = _node_text(obj_node, src)
         attr = _node_text(attr_node, src).lower()
-        if receiver not in ("app", "router", "bp", "blueprint", "api"):
+        if receiver_raw not in py_receivers and receiver_raw.lower() not in _DEFAULT_PY_RECEIVERS:
             continue
         pos_args = [c for c in args_node.named_children if c.type != "keyword_argument"]
         if not pos_args or pos_args[0].type != "string":
@@ -566,15 +1006,21 @@ def _extract_py_decorator_routes(
         line = dec.start_point[0] + 1
 
         if attr in _PY_HTTP_METHODS:
-            routes.append(
-                RouteEntry(
-                    method=attr.upper(),
-                    path=route_path,
-                    file=file_path,
-                    line=line,
-                    handlers=[func_name],
-                    middleware=[],
-                    framework="fastapi",
+            raw_routes.append(
+                _RawRoute(
+                    route=RouteEntry(
+                        method=attr.upper(),
+                        path=route_path,
+                        route_path=route_path,
+                        full_path=route_path,
+                        resolved=True,
+                        file=file_path,
+                        line=line,
+                        handlers=[func_name],
+                        middleware=[],
+                        framework="fastapi",
+                    ),
+                    owner_var=receiver_raw,
                 )
             )
         elif attr == "route":
@@ -597,15 +1043,21 @@ def _extract_py_decorator_routes(
                         if parsed_methods:
                             methods = parsed_methods
             for method in methods:
-                routes.append(
-                    RouteEntry(
-                        method=method,
-                        path=route_path,
-                        file=file_path,
-                        line=line,
-                        handlers=[func_name],
-                        middleware=[],
-                        framework="flask",
+                raw_routes.append(
+                    _RawRoute(
+                        route=RouteEntry(
+                            method=method,
+                            path=route_path,
+                            route_path=route_path,
+                            full_path=route_path,
+                            resolved=True,
+                            file=file_path,
+                            line=line,
+                            handlers=[func_name],
+                            middleware=[],
+                            framework="flask",
+                        ),
+                        owner_var=receiver_raw,
                     )
                 )
 
@@ -614,16 +1066,18 @@ def _index_python_file(
     file_path: str,
     text: str,
     symbols: list[SymbolEntry],
-    routes: list[RouteEntry],
+    raw_routes: list[_RawRoute],
     imports: list[ImportEntry],
     env_vars: list[EnvVarRef],
     call_sites: list[CallSite],
     seen_env: set[tuple[str, str, int]],
-) -> bool:
+) -> tuple[bool, _FileBindingInfo]:
     parser = Parser(_PY_LANG)
     src = text.encode("utf-8")
     tree = parser.parse(src)
     has_error = tree.root_node.has_error
+    bindings = _FileBindingInfo(language="python")
+    py_receivers: set[str] = set(_DEFAULT_PY_RECEIVERS)
 
     def _add_env(name: str, line: int) -> None:
         if not name or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name):
@@ -673,40 +1127,95 @@ def _index_python_file(
         if ntype == "import_statement":
             for child in node.named_children:
                 if child.type == "dotted_name":
+                    mod = _node_text(child, src)
                     imports.append(
                         ImportEntry(
                             file=file_path,
                             line=node.start_point[0] + 1,
-                            module=_node_text(child, src),
+                            module=mod,
                             is_relative=False,
                         )
                     )
+                    bindings.py_var_imports[mod] = (mod, False, None)
+                    bindings.py_var_imports[mod.split(".", 1)[0]] = (
+                        mod.split(".", 1)[0],
+                        False,
+                        None,
+                    )
                 elif child.type == "aliased_import":
                     name_n = child.child_by_field_name("name")
+                    alias_n = child.child_by_field_name("alias")
                     if name_n is not None:
+                        mod = _node_text(name_n, src)
                         imports.append(
                             ImportEntry(
                                 file=file_path,
                                 line=node.start_point[0] + 1,
-                                module=_node_text(name_n, src),
+                                module=mod,
                                 is_relative=False,
                             )
                         )
+                        local = _node_text(alias_n, src) if alias_n is not None else mod
+                        bindings.py_var_imports[local] = (mod, False, None)
             return
 
         if ntype == "import_from_statement":
             mod_node = node.child_by_field_name("module_name")
             if mod_node is not None:
                 mod = _node_text(mod_node, src)
+                is_rel = mod.startswith(".")
                 imports.append(
                     ImportEntry(
                         file=file_path,
                         line=node.start_point[0] + 1,
                         module=mod,
-                        is_relative=mod.startswith("."),
+                        is_relative=is_rel,
                     )
                 )
+                for child in node.named_children:
+                    if child == mod_node:
+                        continue
+                    if child.type == "dotted_name":
+                        imported = _node_text(child, src)
+                        bindings.py_var_imports[imported] = (mod, is_rel, imported)
+                    elif child.type == "aliased_import":
+                        name_n = child.child_by_field_name("name")
+                        alias_n = child.child_by_field_name("alias")
+                        if name_n is not None:
+                            imported = _node_text(name_n, src)
+                            local = _node_text(alias_n, src) if alias_n is not None else imported
+                            bindings.py_var_imports[local] = (mod, is_rel, imported)
             return
+
+        if ntype == "assignment":
+            left = node.child_by_field_name("left")
+            right = node.child_by_field_name("right")
+            if (
+                left is not None
+                and left.type == "identifier"
+                and right is not None
+                and right.type == "call"
+            ):
+                var_name = _node_text(left, src)
+                fn_node = right.child_by_field_name("function")
+                args_node = right.child_by_field_name("arguments")
+                if fn_node is not None:
+                    fn_short = _node_text(fn_node, src).rsplit(".", 1)[-1]
+                    if fn_short in ("FastAPI", "Flask"):
+                        bindings.app_vars.add(var_name)
+                        py_receivers.add(var_name)
+                    elif fn_short == "APIRouter":
+                        bindings.router_vars.add(var_name)
+                        py_receivers.add(var_name)
+                        pref = _extract_py_keyword_str(args_node, "prefix", src)
+                        if pref:
+                            bindings.router_prefixes[var_name] = pref
+                    elif fn_short == "Blueprint":
+                        bindings.router_vars.add(var_name)
+                        py_receivers.add(var_name)
+                        pref = _extract_py_keyword_str(args_node, "url_prefix", src)
+                        if pref:
+                            bindings.router_prefixes[var_name] = pref
 
         if ntype == "class_definition":
             name_node = node.child_by_field_name("name")
@@ -735,7 +1244,9 @@ def _index_python_file(
                     anchor,
                 )
                 if active_decs:
-                    _extract_py_decorator_routes(active_decs, display, file_path, src, routes)
+                    _extract_py_decorator_routes(
+                        active_decs, display, file_path, src, raw_routes, py_receivers
+                    )
 
         if ntype == "subscript":
             val_node = node.child_by_field_name("value")
@@ -764,11 +1275,226 @@ def _index_python_file(
                     if first.type == "string":
                         _add_env(_strip_quotes(_node_text(first, src)), line)
 
+                if fn_node.type == "attribute" and args_node is not None:
+                    obj_node = fn_node.child_by_field_name("object")
+                    attr_node = fn_node.child_by_field_name("attribute")
+                    if obj_node is not None and attr_node is not None:
+                        owner_var = _node_text(obj_node, src)
+                        attr = _node_text(attr_node, src)
+                        if attr in ("include_router", "register_blueprint"):
+                            pos_args = [
+                                c for c in args_node.named_children if c.type != "keyword_argument"
+                            ]
+                            if pos_args:
+                                target_expr = _node_text(pos_args[0], src)
+                                kw_name = "prefix" if attr == "include_router" else "url_prefix"
+                                prefix = _extract_py_keyword_str(args_node, kw_name, src) or ""
+                                fw: FrameworkKind = (
+                                    "fastapi" if attr == "include_router" else "flask"
+                                )
+                                bindings.mounts.append(
+                                    _RouterMount(
+                                        file=file_path,
+                                        line=line,
+                                        owner_var=owner_var,
+                                        prefix=prefix,
+                                        target_expr=target_expr,
+                                        target_is_inline_require=False,
+                                        middleware=[],
+                                        handlers=[target_expr],
+                                        framework=fw,
+                                    )
+                                )
+
         for child in node.named_children:
             _walk(child, parent_class=parent_class)
 
     _walk(tree.root_node)
-    return has_error
+    return has_error, bindings
+
+
+def _resolve_mount_target(
+    mount: _RouterMount,
+    bindings_by_file: dict[str, _FileBindingInfo],
+    indexed_files: set[str],
+) -> str | None:
+    file_info = bindings_by_file.get(mount.file)
+    if file_info is None:
+        return None
+    if mount.framework == "express":
+        if mount.target_is_inline_require:
+            return _resolve_js_module(mount.file, mount.target_expr, indexed_files)
+        if mount.target_expr in file_info.router_vars:
+            return mount.file
+        spec = file_info.js_var_imports.get(mount.target_expr)
+        if spec is None and "." in mount.target_expr:
+            base_var = mount.target_expr.split(".", 1)[0]
+            spec = file_info.js_var_imports.get(base_var)
+        if spec is None:
+            return None
+        return _resolve_js_module(mount.file, spec, indexed_files)
+
+    # FastAPI / Flask
+    if mount.target_expr in file_info.router_vars:
+        return mount.file
+    lookup = file_info.py_var_imports.get(mount.target_expr)
+    if lookup is None and "." in mount.target_expr:
+        base_var = mount.target_expr.split(".", 1)[0]
+        lookup = file_info.py_var_imports.get(base_var)
+    if lookup is None:
+        return None
+    mod, is_rel, imported_name = lookup
+    return _resolve_py_module(mount.file, mod, is_rel, imported_name, indexed_files)
+
+
+def _resolve_all_routes(
+    raw_routes: list[_RawRoute],
+    bindings_by_file: dict[str, _FileBindingInfo],
+    indexed_files: set[str],
+) -> list[RouteEntry]:
+    """Resolve router mount prefixes across JS/TS and Python files."""
+    routes_by_file: dict[str, list[_RawRoute]] = defaultdict(list)
+    for rr in raw_routes:
+        routes_by_file[rr.route.file].append(rr)
+
+    # Map file -> resolved child mounts (target_file, mount)
+    resolved_children: dict[str, list[tuple[str, _RouterMount]]] = defaultdict(list)
+    unresolved_entries: list[RouteEntry] = []
+    mounted_target_files: set[str] = set()
+    same_file_mounted: set[tuple[str, str]] = set()
+
+    for file_path, info in bindings_by_file.items():
+        for mount in info.mounts:
+            target_file = _resolve_mount_target(mount, bindings_by_file, indexed_files)
+            if target_file is None:
+                unresolved_entries.append(
+                    RouteEntry(
+                        method="USE",
+                        path=mount.prefix or "/",
+                        route_path=mount.prefix or "/",
+                        full_path=mount.prefix or "/",
+                        resolved=False,
+                        file=mount.file,
+                        line=mount.line,
+                        handlers=mount.handlers,
+                        middleware=mount.middleware,
+                        framework=mount.framework,
+                    )
+                )
+            elif target_file == file_path:
+                # Same-file mount (e.g., app.include_router(sub_router, prefix="/v1")).
+                target_own_prefix = info.router_prefixes.get(mount.target_expr, "")
+                combined = _join_paths(mount.prefix, target_own_prefix)
+                info.router_prefixes[mount.target_expr] = combined
+                same_file_mounted.add((file_path, mount.target_expr))
+            else:
+                resolved_children[file_path].append((target_file, mount))
+                mounted_target_files.add(target_file)
+
+    resolved_routes: list[RouteEntry] = []
+    emitted_from_mount: set[str] = set()
+
+    def _emit_subtree(
+        cur_file: str,
+        accum_prefix: str,
+        accum_middleware: list[str],
+        stack: frozenset[str],
+    ) -> None:
+        if cur_file in stack:
+            return
+        cur_info = bindings_by_file.get(cur_file)
+        next_stack = stack | {cur_file}
+        for rr in routes_by_file.get(cur_file, ()):
+            own_prefix = (
+                cur_info.router_prefixes.get(rr.owner_var, "") if cur_info is not None else ""
+            )
+            full_prefix = _join_paths(accum_prefix, own_prefix)
+            full_path = _join_paths(full_prefix, rr.route.route_path)
+            resolved_routes.append(
+                RouteEntry(
+                    method=rr.route.method,
+                    path=full_path,
+                    route_path=rr.route.route_path,
+                    full_path=full_path,
+                    resolved=True,
+                    file=rr.route.file,
+                    line=rr.route.line,
+                    handlers=rr.route.handlers,
+                    middleware=accum_middleware + rr.route.middleware,
+                    framework=rr.route.framework,
+                )
+            )
+            emitted_from_mount.add(cur_file)
+        for target_file, mount in resolved_children.get(cur_file, ()):
+            next_prefix = _join_paths(accum_prefix, mount.prefix)
+            next_mw = accum_middleware + mount.middleware
+            _emit_subtree(target_file, next_prefix, next_mw, next_stack)
+
+    # Walk from every root file (not itself mounted as a sub-router).
+    for file_path in sorted(bindings_by_file):
+        if file_path in mounted_target_files:
+            continue
+        if resolved_children.get(file_path):
+            _emit_subtree(file_path, "", [], frozenset())
+
+    # Emit routes belonging to files not reached by any mount walk.
+    for rr in raw_routes:
+        if rr.route.file in emitted_from_mount:
+            continue
+        info = bindings_by_file.get(rr.route.file)
+        own_prefix = info.router_prefixes.get(rr.owner_var, "") if info is not None else ""
+        full_path = (
+            _join_paths(own_prefix, rr.route.route_path)
+            if own_prefix
+            else rr.route.route_path
+        )
+        is_root_app = (
+            info is not None and rr.owner_var in info.app_vars
+        ) or rr.owner_var.lower() == "app"
+        is_unmounted_router = (
+            info is not None
+            and rr.owner_var in info.router_vars
+            and not is_root_app
+            and rr.route.file not in mounted_target_files
+            and (rr.route.file, rr.owner_var) not in same_file_mounted
+        )
+        resolved_routes.append(
+            RouteEntry(
+                method=rr.route.method,
+                path=full_path,
+                route_path=rr.route.route_path,
+                full_path=full_path,
+                resolved=not is_unmounted_router,
+                file=rr.route.file,
+                line=rr.route.line,
+                handlers=rr.route.handlers,
+                middleware=rr.route.middleware,
+                framework=rr.route.framework,
+            )
+        )
+
+    # Emit resolved USE mount markers for mounted target files that had zero extracted routes.
+    for file_path, children in resolved_children.items():
+        for target_file, mount in children:
+            if target_file not in emitted_from_mount:
+                resolved_routes.append(
+                    RouteEntry(
+                        method="USE",
+                        path=mount.prefix or "/",
+                        route_path=mount.prefix or "/",
+                        full_path=mount.prefix or "/",
+                        resolved=True,
+                        file=file_path,
+                        line=mount.line,
+                        handlers=mount.handlers,
+                        middleware=mount.middleware,
+                        framework=mount.framework,
+                    )
+                )
+
+    all_routes = resolved_routes + unresolved_entries
+    all_routes.sort(key=lambda r: (r.file, r.line, r.method, r.full_path))
+    return all_routes
 
 
 def _parse_package_json(
@@ -868,7 +1594,7 @@ def build_code_index(snapshot: RepoSnapshot) -> CodeIndex:
     """Build an in-memory Tree-sitter CodeIndex from a sanitized RepoSnapshot."""
     t0 = time.monotonic()
     symbols: list[SymbolEntry] = []
-    routes: list[RouteEntry] = []
+    raw_routes: list[_RawRoute] = []
     global_middleware: list[MiddlewareEntry] = []
     imports: list[ImportEntry] = []
     dependencies: list[DependencyEntry] = []
@@ -877,6 +1603,8 @@ def build_code_index(snapshot: RepoSnapshot) -> CodeIndex:
     seen_env: set[tuple[str, str, int]] = set()
     file_languages: list[tuple[str, str]] = []
     lang_counts: Counter[str] = Counter()
+    bindings_by_file: dict[str, _FileBindingInfo] = {}
+    indexed_files: set[str] = set()
     dropped_skipped = 0
     syntax_error_files = 0
     manifest_count = 0
@@ -889,6 +1617,7 @@ def build_code_index(snapshot: RepoSnapshot) -> CodeIndex:
             dropped_skipped += 1
             continue
 
+        indexed_files.add(snap_file.path)
         lower_name = snap_file.path.rsplit("/", 1)[-1].lower()
         if lower_name == "package.json":
             manifest_count += 1
@@ -900,29 +1629,36 @@ def build_code_index(snapshot: RepoSnapshot) -> CodeIndex:
             manifest_count += 1
             _parse_pyproject_toml(snap_file.path, snap_file.text, dependencies)
         elif snap_file.language in ("javascript", "typescript"):
-            if _index_js_ts_file(
+            has_err, bindings = _index_js_ts_file(
                 snap_file.path,
                 snap_file.text,
                 symbols,
-                routes,
+                raw_routes,
                 global_middleware,
                 imports,
                 env_vars,
                 call_sites,
                 seen_env,
-            ):
+            )
+            bindings_by_file[snap_file.path] = bindings
+            if has_err:
                 syntax_error_files += 1
-        elif snap_file.language == "python" and _index_python_file(
-            snap_file.path,
-            snap_file.text,
-            symbols,
-            routes,
-            imports,
-            env_vars,
-            call_sites,
-            seen_env,
-        ):
-            syntax_error_files += 1
+        elif snap_file.language == "python":
+            has_err, bindings = _index_python_file(
+                snap_file.path,
+                snap_file.text,
+                symbols,
+                raw_routes,
+                imports,
+                env_vars,
+                call_sites,
+                seen_env,
+            )
+            bindings_by_file[snap_file.path] = bindings
+            if has_err:
+                syntax_error_files += 1
+
+    routes = _resolve_all_routes(raw_routes, bindings_by_file, indexed_files)
 
     manifest_deps = [
         ManifestDep(name=dep.name, file=dep.manifest_file)

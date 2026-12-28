@@ -113,13 +113,34 @@ CAPABILITY_RULES: tuple[CapabilityRule, ...] = (
         tag="jwt",
         packages=frozenset({"jsonwebtoken", "jose", "pyjwt", "python-jose", "jwt"}),
         imports=frozenset({"jsonwebtoken", "jose", "jwt"}),
-        calls=frozenset({"jwt.sign", "jwt.verify", "jwt.encode", "jwt.decode"}),
+        calls=frozenset(
+            {
+                "jwt.sign",
+                "jwt.verify",
+                "jwt.encode",
+                "jwt.decode",
+                "jsonwebtoken.sign",
+                "jsonwebtoken.verify",
+                "jsonwebtoken.decode",
+            }
+        ),
     ),
     CapabilityRule(
         tag="bcrypt",
         packages=frozenset({"bcrypt", "bcryptjs", "passlib"}),
         imports=frozenset({"bcrypt", "bcryptjs", "passlib"}),
-        calls=frozenset({"bcrypt.hash", "bcrypt.compare", "hashpw", "checkpw"}),
+        calls=frozenset(
+            {
+                "bcrypt.hash",
+                "bcrypt.compare",
+                "bcrypt.gensalt",
+                "bcryptjs.hash",
+                "bcryptjs.compare",
+                "bcryptjs.gensalt",
+                "hashpw",
+                "checkpw",
+            }
+        ),
     ),
     CapabilityRule(
         tag="oauth",
@@ -160,13 +181,15 @@ CAPABILITY_RULES: tuple[CapabilityRule, ...] = (
     ),
     CapabilityRule(
         tag="stripe",
-        packages=frozenset({"stripe"}),
-        imports=frozenset({"stripe"}),
+        packages=frozenset({"stripe", "@stripe/stripe-js", "@stripe/react-stripe-js"}),
+        imports=frozenset({"stripe", "@stripe/stripe-js", "@stripe/react-stripe-js"}),
+        calls=frozenset({"stripe", "stripe.webhooks.constructevent"}),
     ),
     CapabilityRule(
         tag="razorpay",
         packages=frozenset({"razorpay"}),
         imports=frozenset({"razorpay"}),
+        calls=frozenset({"razorpay"}),
     ),
     CapabilityRule(
         tag="rate_limit",
@@ -263,7 +286,15 @@ CAPABILITY_RULES: tuple[CapabilityRule, ...] = (
         tag="express",
         packages=frozenset({"express"}),
         imports=frozenset({"express"}),
-        calls=frozenset({"express"}),
+        calls=frozenset(
+            {
+                "express",
+                "express.json",
+                "express.urlencoded",
+                "express.raw",
+                "express.router",
+            }
+        ),
     ),
     CapabilityRule(
         tag="django",
