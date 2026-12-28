@@ -250,8 +250,18 @@ def test_ws_opener_sent_before_llm_first_token_and_latency_order(
         return "Okay."
 
     monkeypatch.setattr("app.voice.ws_handler.choose_opener", _fixed_opener)
+    import threading
+
+    eos_marked = threading.Event()
     opener_sent = asyncio.Event()
     stt = _FakeSttSession()
+    orig_finalize = stt.finalize
+
+    async def _wrapped_finalize() -> None:
+        await orig_finalize()
+        eos_marked.set()
+
+    monkeypatch.setattr(stt, "finalize", _wrapped_finalize)
     llm = _FakeLlmChain(
         tokens=[
             "CLARIFY|",
@@ -284,6 +294,7 @@ def test_ws_opener_sent_before_llm_first_token_and_latency_order(
         ws.send_json({"type": "start"})
         assert ws.receive_json() == {"type": "status", "state": "listening"}
         ws.send_json({"type": "end_of_speech"})
+        assert eos_marked.wait(timeout=2.0), "end_of_speech was not processed before emit"
         stt.emit(UtteranceComplete(text="secret candidate text", source="finalize"))
 
         while True:
