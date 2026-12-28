@@ -18,7 +18,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, Protocol, TypeVar, cast
+from typing import Any, Literal, Protocol, TypeVar, cast
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -32,6 +32,17 @@ T = TypeVar("T", bound=BaseModel)
 
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 MAX_RETRY_AFTER_WAIT_S = 20.0
+ErrorCategory = Literal[
+    "timeout",
+    "connect",
+    "http_4xx",
+    "http_5xx",
+    "invalid_json",
+    "schema_rejected",
+    "safety_blocked",
+    "empty_candidate",
+    "parse_error",
+]
 _JSON_TYPE_MAP: dict[str, str] = {
     "string": "STRING",
     "number": "NUMBER",
@@ -40,6 +51,9 @@ _JSON_TYPE_MAP: dict[str, str] = {
     "array": "ARRAY",
     "object": "OBJECT",
 }
+_SAFETY_FINISH_REASONS: frozenset[str] = frozenset(
+    {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "RECITATION", "SPII"}
+)
 
 
 class BudgetExceededError(RuntimeError):
@@ -54,15 +68,19 @@ class BuilderLlmError(RuntimeError):
         message: str,
         *,
         provider: str = "unknown",
+        category: ErrorCategory = "parse_error",
         status_code: int | None = None,
+        exc_class: str = "BuilderLlmError",
         retry_after_seconds: float | None = None,
         invalid_json: bool = False,
     ) -> None:
         super().__init__(message)
         self.provider = provider
+        self.category = category
         self.status_code = status_code
+        self.exc_class = exc_class
         self.retry_after_seconds = retry_after_seconds
-        self.invalid_json = invalid_json
+        self.invalid_json = invalid_json or category == "invalid_json"
 
 
 class LlmUsage(BaseModel):
@@ -124,8 +142,14 @@ class _GeminiContent(BaseModel):
 
 
 class _GeminiCandidate(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
     content: _GeminiContent = _GeminiContent()
+    finish_reason: str | None = Field(default=None, alias="finishReason")
+
+
+class _GeminiPromptFeedback(BaseModel):
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+    block_reason: str | None = Field(default=None, alias="blockReason")
 
 
 class _GeminiUsage(BaseModel):
@@ -137,6 +161,7 @@ class _GeminiUsage(BaseModel):
 class _GeminiResponse(BaseModel):
     model_config = ConfigDict(extra="ignore", populate_by_name=True)
     candidates: list[_GeminiCandidate] = []
+    prompt_feedback: _GeminiPromptFeedback | None = Field(default=None, alias="promptFeedback")
     usage_metadata: _GeminiUsage | None = Field(default=None, alias="usageMetadata")
 
 
@@ -172,6 +197,17 @@ def _strip_json_fences(raw: str) -> str:
             lines = lines[:-1]
         return "\n".join(lines).strip()
     return stripped
+
+
+def _classify_http_status(status_code: int, body_text: str) -> ErrorCategory:
+    if status_code >= 500:
+        return "http_5xx"
+    if status_code == 400:
+        # Inspect response body only to classify schema rejection; never log or echo body text.
+        lower = body_text.lower()
+        if any(marker in lower for marker in ("responseschema", "response_schema", "schema")):
+            return "schema_rejected"
+    return "http_4xx"
 
 
 def _deref_schema(
@@ -331,6 +367,8 @@ class _SingleProviderLlm:
             raise BuilderLlmError(
                 f"Invalid JSON from provider={self.provider} model={self.model}",
                 provider=self.provider,
+                category="invalid_json",
+                exc_class=type(exc).__name__,
                 invalid_json=True,
             ) from exc
         return BuilderResult(
@@ -406,19 +444,26 @@ class GeminiBuilderLlm(_SingleProviderLlm):
             raise BuilderLlmError(
                 f"Gemini request timed out model={self.model}",
                 provider=self.provider,
+                category="timeout",
+                exc_class=type(exc).__name__,
             ) from exc
         except httpx.TransportError as exc:
             raise BuilderLlmError(
                 f"Gemini transport error model={self.model}",
                 provider=self.provider,
+                category="connect",
+                exc_class=type(exc).__name__,
             ) from exc
 
         latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
         if resp.status_code >= 400:
+            category = _classify_http_status(resp.status_code, resp.text)
             raise BuilderLlmError(
-                f"Gemini HTTP {resp.status_code} model={self.model}",
+                f"Gemini HTTP {resp.status_code} category={category} model={self.model}",
                 provider=self.provider,
+                category=category,
                 status_code=resp.status_code,
+                exc_class="HTTPStatusError",
                 retry_after_seconds=parse_retry_after(resp.headers.get("retry-after")),
             )
 
@@ -428,15 +473,47 @@ class GeminiBuilderLlm(_SingleProviderLlm):
             raise BuilderLlmError(
                 f"Gemini returned unparseable envelope model={self.model}",
                 provider=self.provider,
-                invalid_json=True,
+                category="parse_error",
+                status_code=resp.status_code,
+                exc_class=type(exc).__name__,
             ) from exc
 
-        texts = [
-            p.text
-            for c in body.candidates[:1]
-            for p in c.content.parts
-            if p.text and not p.thought
-        ]
+        if body.prompt_feedback is not None and body.prompt_feedback.block_reason:
+            raise BuilderLlmError(
+                f"Gemini safety blocked model={self.model}",
+                provider=self.provider,
+                category="safety_blocked",
+                status_code=resp.status_code,
+                exc_class="SafetyBlockError",
+            )
+        if not body.candidates:
+            raise BuilderLlmError(
+                f"Gemini returned empty candidates model={self.model}",
+                provider=self.provider,
+                category="empty_candidate",
+                status_code=resp.status_code,
+                exc_class="EmptyCandidateError",
+            )
+        cand0 = body.candidates[0]
+        if cand0.finish_reason and cand0.finish_reason.upper() in _SAFETY_FINISH_REASONS:
+            raise BuilderLlmError(
+                f"Gemini safety finish_reason={cand0.finish_reason} model={self.model}",
+                provider=self.provider,
+                category="safety_blocked",
+                status_code=resp.status_code,
+                exc_class="SafetyBlockError",
+            )
+
+        texts = [p.text for p in cand0.content.parts if p.text and not p.thought]
+        if not texts:
+            raise BuilderLlmError(
+                f"Gemini candidate contained no text model={self.model}",
+                provider=self.provider,
+                category="empty_candidate",
+                status_code=resp.status_code,
+                exc_class="EmptyCandidateError",
+            )
+
         usage = LlmUsage(
             prompt_tokens=body.usage_metadata.prompt_token_count if body.usage_metadata else None,
             completion_tokens=(
@@ -511,19 +588,26 @@ class GroqBuilderLlm(_SingleProviderLlm):
             raise BuilderLlmError(
                 f"Groq request timed out model={self.model}",
                 provider=self.provider,
+                category="timeout",
+                exc_class=type(exc).__name__,
             ) from exc
         except httpx.TransportError as exc:
             raise BuilderLlmError(
                 f"Groq transport error model={self.model}",
                 provider=self.provider,
+                category="connect",
+                exc_class=type(exc).__name__,
             ) from exc
 
         latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
         if resp.status_code >= 400:
+            category = _classify_http_status(resp.status_code, resp.text)
             raise BuilderLlmError(
-                f"Groq HTTP {resp.status_code} model={self.model}",
+                f"Groq HTTP {resp.status_code} category={category} model={self.model}",
                 provider=self.provider,
+                category=category,
                 status_code=resp.status_code,
+                exc_class="HTTPStatusError",
                 retry_after_seconds=parse_retry_after(resp.headers.get("retry-after")),
             )
 
@@ -533,10 +617,21 @@ class GroqBuilderLlm(_SingleProviderLlm):
             raise BuilderLlmError(
                 f"Groq returned unparseable envelope model={self.model}",
                 provider=self.provider,
-                invalid_json=True,
+                category="parse_error",
+                status_code=resp.status_code,
+                exc_class=type(exc).__name__,
             ) from exc
 
-        content = body.choices[0].message.content if body.choices else ""
+        content = body.choices[0].message.content if body.choices else None
+        if not content:
+            raise BuilderLlmError(
+                f"Groq returned empty choice content model={self.model}",
+                provider=self.provider,
+                category="empty_candidate",
+                status_code=resp.status_code,
+                exc_class="EmptyCandidateError",
+            )
+
         usage = LlmUsage(
             prompt_tokens=body.usage.prompt_tokens if body.usage else None,
             completion_tokens=body.usage.completion_tokens if body.usage else None,
@@ -551,7 +646,7 @@ class GroqBuilderLlm(_SingleProviderLlm):
             usage.completion_tokens,
             latency_ms,
         )
-        return content or "", usage, latency_ms
+        return content, usage, latency_ms
 
 
 class BuilderLlmChain:
@@ -618,10 +713,13 @@ class BuilderLlmChain:
                             cur_system = f"{system}\n\n{_build_repair_prompt(schema_model)}"
                             continue
                         logger.warning(
-                            "builder_llm_failover provider=%s model=%s status=%s invalid_json=%s",
+                            "builder_llm_failover provider=%s model=%s category=%s status=%s "
+                            "exc=%s invalid_json=%s",
                             entry.provider,
                             entry.model,
+                            exc.category,
                             exc.status_code,
+                            exc.exc_class,
                             exc.invalid_json,
                         )
                         break

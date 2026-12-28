@@ -179,3 +179,33 @@ async def test_failover_on_5xx_and_timeout_plus_budget_exceeded() -> None:
             await chain.generate_json("sys json", "usr", _Sample)
         with pytest.raises(BudgetExceededError):
             await chain.generate_json("sys json", "usr", _Sample)
+
+
+@pytest.mark.asyncio
+async def test_gemini_error_categories_and_no_body_in_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Classifies schema_rejected, safety_blocked, empty_candidate, http_4xx without body logs."""
+    cases = [
+        (httpx.Response(400, text="INVALID responseSchema SECRET_BODY"), "schema_rejected"),
+        (httpx.Response(401, text="bad key SECRET_BODY"), "http_4xx"),
+        (httpx.Response(200, json={"promptFeedback": {"blockReason": "SAFETY"}}), "safety_blocked"),
+        (httpx.Response(200, json={"candidates": []}), "empty_candidate"),
+        (httpx.Response(200, text="not-json-envelope"), "parse_error"),
+    ]
+    caplog.set_level(logging.WARNING)
+    for resp, expected_cat in cases:
+        def _handler(_req: httpx.Request, r: httpx.Response = resp) -> httpx.Response:
+            return r
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+            gem = GeminiBuilderLlm(client, "k", "m")
+            chain = BuilderLlmChain([gem], budget=BuildBudget(2))
+            with pytest.raises(BuilderLlmError) as exc_info:
+                await chain.generate_json("sys json", "usr", _Sample)
+            assert exc_info.value.category == expected_cat
+
+    assert "SECRET_BODY" not in caplog.text
+    assert "category=schema_rejected" in caplog.text
+    assert "category=safety_blocked" in caplog.text
+    assert "category=empty_candidate" in caplog.text
