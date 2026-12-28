@@ -23,10 +23,19 @@ import {
   type TurnMetrics,
 } from "./voice/metrics";
 import {
+  DEFAULT_PLAYBACK_SAMPLE_RATE,
   DEFAULT_START_BUFFER_MS,
+  nextAdaptiveStartBufferMs,
   PcmPlayer,
   type PcmPlayerOptions,
 } from "./voice/playback";
+import { encodePcm16MonoWav, mergeByteChunks } from "./voice/wav";
+import {
+  VoiceDiagnosticsPanel,
+  type DiagnosticEvent,
+  type TurnDiagnostics,
+  type WsCloseInfo,
+} from "./VoiceDiagnosticsPanel";
 import {
   VoiceSocketClient,
   type LatencyPayload,
@@ -67,6 +76,8 @@ export interface PlayerLike {
   getFirstPlaybackStartMs(): number | null;
   getPostGapPlaybackStartMs(): number | null;
   getLastGapPrevEndMs(): number | null;
+  getUnderrunCount?(): number;
+  playedSeconds?(): number;
   resetTurn(): void;
   dispose(): Promise<void>;
 }
@@ -150,6 +161,20 @@ export function DevVoicePage({
     medianMs: null,
     p90Ms: null,
   });
+  const [diagnostics, setDiagnostics] = useState<TurnDiagnostics>({
+    framesReceived: 0,
+    bytesReceived: 0,
+    oddFramesReceived: 0,
+    maxArrivalGapMs: 0,
+    underrunCount: 0,
+    scheduledSeconds: 0,
+    currentStartBufferMs: DEFAULT_START_BUFFER_MS,
+  });
+  const [wsClose, setWsClose] = useState<WsCloseInfo | null>(null);
+  const [diagnosticEvents, setDiagnosticEvents] = useState<DiagnosticEvent[]>(
+    [],
+  );
+  const [hasLastReplyAudio, setHasLastReplyAudio] = useState<boolean>(false);
 
   const socketRef = useRef<SocketLike | null>(null);
   const captureRef = useRef<CaptureLike | null>(null);
@@ -160,9 +185,64 @@ export function DevVoicePage({
   const currentFirstQuestionMsRef = useRef<number | null>(null);
   const currentGapMsRef = useRef<number | null>(null);
   const activeRef = useRef<boolean>(false);
+  const startBufferMsRef = useRef<number>(DEFAULT_START_BUFFER_MS);
+  const turnAudioChunksRef = useRef<Uint8Array[]>([]);
+  const lastReplyPcmRef = useRef<Uint8Array | null>(null);
+  const lastReplySampleRateRef = useRef<number>(DEFAULT_PLAYBACK_SAMPLE_RATE);
+  const turnFramesRef = useRef<number>(0);
+  const turnBytesRef = useRef<number>(0);
+  const turnOddFramesRef = useRef<number>(0);
+  const turnLastArrivalMsRef = useRef<number | null>(null);
+  const turnMaxArrivalGapMsRef = useRef<number>(0);
+
+  const recordDiagnosticEvent = (level: "warning" | "error", code: string) => {
+    const timestamp = new Date().toISOString().slice(11, 23);
+    setDiagnosticEvents((prev) => [
+      { timestamp, level, code },
+      ...prev.slice(0, 19),
+    ]);
+  };
+
+  const resetTurnAudioStats = () => {
+    turnAudioChunksRef.current = [];
+    turnFramesRef.current = 0;
+    turnBytesRef.current = 0;
+    turnOddFramesRef.current = 0;
+    turnLastArrivalMsRef.current = null;
+    turnMaxArrivalGapMsRef.current = 0;
+  };
+
+  const snapshotDiagnostics = (overrideBufferMs?: number) => {
+    const player = playerRef.current;
+    setDiagnostics({
+      framesReceived: turnFramesRef.current,
+      bytesReceived: turnBytesRef.current,
+      oddFramesReceived: turnOddFramesRef.current,
+      maxArrivalGapMs: turnMaxArrivalGapMsRef.current,
+      underrunCount: player?.getUnderrunCount?.() ?? 0,
+      scheduledSeconds: player?.playedSeconds?.() ?? 0,
+      currentStartBufferMs: overrideBufferMs ?? startBufferMsRef.current,
+    });
+  };
 
   const commitTurnMetrics = () => {
     const player = playerRef.current;
+    const underruns = player?.getUnderrunCount?.() ?? 0;
+    const nextBuf = nextAdaptiveStartBufferMs(
+      startBufferMsRef.current,
+      underruns,
+    );
+    if (nextBuf > startBufferMsRef.current) {
+      startBufferMsRef.current = nextBuf;
+      setStartBufferMs(nextBuf);
+      player?.setStartBufferMs(nextBuf);
+    }
+    if (turnAudioChunksRef.current.length > 0) {
+      lastReplyPcmRef.current = mergeByteChunks(turnAudioChunksRef.current);
+      setHasLastReplyAudio(true);
+    }
+    snapshotDiagnostics(nextBuf);
+
     const firstPlayMs = player ? player.getFirstPlaybackStartMs() : null;
     const clientTotalMs = computeClientTotalMs(
       endOfSpeechMsRef.current,
@@ -230,7 +310,9 @@ export function DevVoicePage({
       case "reply_done":
         break;
       case "audio_start":
-        playerRef.current?.configure(msg.sample_rate, startBufferMs);
+        lastReplySampleRateRef.current = msg.sample_rate;
+        resetTurnAudioStats();
+        playerRef.current?.configure(msg.sample_rate, startBufferMsRef.current);
         break;
       case "audio_end":
         commitTurnMetrics();
@@ -249,9 +331,11 @@ export function DevVoicePage({
         break;
       case "warning":
         setWarningMsg(`Warning: ${msg.code}`);
+        recordDiagnosticEvent("warning", msg.code);
         break;
       case "error":
         setErrorMsg(`Server error: ${msg.code}`);
+        recordDiagnosticEvent("error", msg.code);
         if (msg.code === "stt_unavailable") {
           setStatus("error");
         }
@@ -271,11 +355,15 @@ export function DevVoicePage({
     setLastLatency(null);
     setLastQuestionMs(null);
     setLastTimingDebug(null);
+    setWsClose(null);
+    setDiagnosticEvents([]);
+    resetTurnAudioStats();
+    snapshotDiagnostics();
     setStatus("connecting");
     activeRef.current = true;
 
     const player = createPlayer({
-      startBufferMs,
+      startBufferMs: startBufferMsRef.current,
       onGapPlaybackStart: (prevEndWallMs, newStartWallMs) => {
         const gap = computeGapMs(prevEndWallMs, newStartWallMs);
         if (gap !== null) {
@@ -300,9 +388,24 @@ export function DevVoicePage({
       sessionId,
       onMessage: handleServerMessage,
       onAudio: (pcm) => {
+        const nowMs = performance.now();
+        if (turnLastArrivalMsRef.current !== null) {
+          const gap = nowMs - turnLastArrivalMsRef.current;
+          if (gap > turnMaxArrivalGapMsRef.current) {
+            turnMaxArrivalGapMsRef.current = gap;
+          }
+        }
+        turnLastArrivalMsRef.current = nowMs;
+        turnFramesRef.current += 1;
+        turnBytesRef.current += pcm.byteLength;
+        if (pcm.byteLength % 2 === 1) {
+          turnOddFramesRef.current += 1;
+        }
+        turnAudioChunksRef.current.push(pcm.slice());
         player.enqueue(pcm);
       },
-      onClose: () => {
+      onClose: (code, reason) => {
+        setWsClose({ code, reason });
         if (activeRef.current) {
           void cleanup();
           setStatus("disconnected");
@@ -377,9 +480,33 @@ export function DevVoicePage({
   const handleBufferChange = (raw: string) => {
     const parsed = Number(raw);
     if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 500) {
+      startBufferMsRef.current = parsed;
       setStartBufferMs(parsed);
       playerRef.current?.setStartBufferMs(parsed);
+      snapshotDiagnostics(parsed);
     }
+  };
+
+  const handleSaveLastReplyWav = () => {
+    const rawPcm = lastReplyPcmRef.current;
+    if (!rawPcm || rawPcm.byteLength === 0) {
+      return;
+    }
+    const wav = encodePcm16MonoWav(rawPcm, lastReplySampleRateRef.current);
+    const blob = new Blob([wav.slice().buffer], { type: "audio/wav" });
+    if (triggerDownload) {
+      triggerDownload("last_reply.wav", blob);
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "last_reply.wav";
+    link.style.display = "none";
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleAudioModeChange = (raw: string) => {
@@ -610,6 +737,14 @@ export function DevVoicePage({
           </pre>
         )}
       </div>
+
+      <VoiceDiagnosticsPanel
+        diagnostics={diagnostics}
+        wsClose={wsClose}
+        events={diagnosticEvents}
+        hasLastReplyAudio={hasLastReplyAudio}
+        onSaveLastReplyWav={handleSaveLastReplyWav}
+      />
 
       <TestClipRecorder
         audioSettings={{ noiseSuppression, autoGainControl, echoCancellation }}

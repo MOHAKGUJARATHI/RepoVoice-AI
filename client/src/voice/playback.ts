@@ -1,4 +1,4 @@
-import { int16LEToFloat32 } from "./pcm";
+import { int16LEToFloat32, PcmSampleAligner } from "./pcm";
 
 export interface AudioBufferLike {
   readonly duration: number;
@@ -39,6 +39,23 @@ export interface PcmPlayerOptions {
 
 export const DEFAULT_PLAYBACK_SAMPLE_RATE = 16000;
 export const DEFAULT_START_BUFFER_MS = 60;
+export const ADAPTIVE_BUFFER_STEP_MS = 60;
+export const MAX_START_BUFFER_MS = 300;
+export const UNDERRUN_GAP_MS = 20;
+
+/**
+ * Raise start buffer by 60 ms (capped at 300 ms) after any turn with an underrun.
+ * Never lowers the buffer within a session.
+ */
+export function nextAdaptiveStartBufferMs(
+  currentMs: number,
+  underrunCount: number,
+): number {
+  if (underrunCount <= 0) {
+    return currentMs;
+  }
+  return Math.min(MAX_START_BUFFER_MS, currentMs + ADAPTIVE_BUFFER_STEP_MS);
+}
 
 /**
  * Gapless linear16 mono PCM player using scheduled AudioBufferSourceNodes
@@ -61,6 +78,8 @@ export class PcmPlayer {
   private postGapStartMs: number | null = null;
   private lastGapPrevEndMs: number | null = null;
   private playedSecondsTotal = 0;
+  private underrunCount = 0;
+  private readonly aligner = new PcmSampleAligner();
   private activeSources: Set<AudioBufferSourceNodeLike> = new Set();
 
   constructor(options: PcmPlayerOptions = {}) {
@@ -109,9 +128,22 @@ export class PcmPlayer {
     this.startBufferMs = Math.max(0, startBufferMs);
   }
 
+  getStartBufferMs(): number {
+    return this.startBufferMs;
+  }
+
+  getUnderrunCount(): number {
+    return this.underrunCount;
+  }
+
+  getOddFrameCount(): number {
+    return this.aligner.getOddFrameCount();
+  }
+
   /** Schedule one raw linear16 mono PCM chunk onto the continuous playback timeline. */
   enqueue(pcmBytes: Uint8Array): void {
-    const samples = int16LEToFloat32(pcmBytes);
+    const aligned = this.aligner.push(pcmBytes);
+    const samples = int16LEToFloat32(aligned);
     if (samples.length === 0) {
       return;
     }
@@ -125,11 +157,20 @@ export class PcmPlayer {
 
     const nowWallMs = this.now();
     const currentAudioTime = ctx.currentTime;
-    const isGap = this.nextStartTime <= currentAudioTime;
+    const prevNextStartTime = this.nextStartTime;
+    const isGap = prevNextStartTime <= currentAudioTime;
     const startOffsetS = isGap
       ? this.startBufferMs / 1000
-      : this.nextStartTime - currentAudioTime;
+      : prevNextStartTime - currentAudioTime;
     const startTime = currentAudioTime + startOffsetS;
+
+    if (this.hasPlayedInTurn) {
+      const scheduledInPast = prevNextStartTime < currentAudioTime;
+      const gapMs = (startTime - prevNextStartTime) * 1000;
+      if (scheduledInPast || gapMs > UNDERRUN_GAP_MS) {
+        this.underrunCount += 1;
+      }
+    }
 
     if (isGap) {
       const estimatedStartWallMs = nowWallMs + startOffsetS * 1000;
@@ -169,6 +210,7 @@ export class PcmPlayer {
     }
     this.activeSources.clear();
     this.nextStartTime = 0;
+    this.aligner.flush();
   }
 
   isPlaying(): boolean {
@@ -201,6 +243,8 @@ export class PcmPlayer {
     this.lastGapPrevEndMs = null;
     this.lastScheduledEndWallMs = null;
     this.playedSecondsTotal = 0;
+    this.underrunCount = 0;
+    this.aligner.reset();
   }
 
   async dispose(): Promise<void> {

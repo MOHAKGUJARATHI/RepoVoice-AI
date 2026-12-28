@@ -81,12 +81,11 @@ export function resampleToTargetRate(
   return out;
 }
 
-/** Encode mono Float32 PCM samples as a 16 kHz 16-bit signed little-endian RIFF/WAVE file. */
-export function encodeWav16kMono(
-  samples: Float32Array,
+/** Wrap raw 16-bit mono little-endian PCM bytes directly in a 44-byte RIFF/WAVE header. */
+export function encodePcm16MonoWav(
+  pcmBytes: Uint8Array,
   sampleRate: number = PCM_SAMPLE_RATE,
 ): Uint8Array {
-  const pcmBytes = float32ToInt16LE(samples);
   const dataLength = pcmBytes.byteLength;
   const wav = new Uint8Array(44 + dataLength);
   const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
@@ -114,4 +113,27 @@ export function encodeWav16kMono(
   view.setUint32(40, dataLength, true);
   wav.set(pcmBytes, 44);
   return wav;
+}
+
+/** Merge multiple raw byte chunks into one contiguous Uint8Array. */
+export function mergeByteChunks(chunks: readonly Uint8Array[]): Uint8Array {
+  let totalLength = 0;
+  for (const chunk of chunks) {
+    totalLength += chunk.byteLength;
+  }
+  const merged = new Uint8Array(totalLength);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
+/** Encode mono Float32 PCM samples as a 16 kHz 16-bit signed little-endian RIFF/WAVE file. */
+export function encodeWav16kMono(
+  samples: Float32Array,
+  sampleRate: number = PCM_SAMPLE_RATE,
+): Uint8Array {
+  return encodePcm16MonoWav(float32ToInt16LE(samples), sampleRate);
 }

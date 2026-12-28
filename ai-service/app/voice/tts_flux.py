@@ -99,7 +99,13 @@ class DeepgramFluxTtsSession:
         self._ws: WsLike | None = None
         self._connect_ms: float | None = None
         self._pending_chunks = 0
+        self._reconnect_count = 0
         self._closed = False
+
+    @property
+    def reconnect_count(self) -> int:
+        """Return total reconnect attempts performed on this TTS session."""
+        return self._reconnect_count
 
     @property
     def connect_ms(self) -> float | None:
@@ -145,6 +151,7 @@ class DeepgramFluxTtsSession:
         )
 
     async def _reconnect(self) -> None:
+        self._reconnect_count += 1
         old_ws = self._ws
         self._ws = None
         if old_ws is not None:

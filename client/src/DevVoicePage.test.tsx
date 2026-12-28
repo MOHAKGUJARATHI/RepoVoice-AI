@@ -46,9 +46,12 @@ describe("DevVoicePage", () => {
       getFirstPlaybackStartMs: () => 1950,
       getPostGapPlaybackStartMs: () => null,
       getLastGapPrevEndMs: () => null,
+      getUnderrunCount: () => 1,
+      playedSeconds: () => 1.25,
       resetTurn: vi.fn(),
       dispose: vi.fn(() => Promise.resolve()),
     };
+    const triggerDownload = vi.fn();
 
     render(
       <DevVoicePage
@@ -61,6 +64,7 @@ describe("DevVoicePage", () => {
           return fakeCapture;
         }}
         createPlayer={() => fakePlayer}
+        triggerDownload={triggerDownload}
       />,
     );
 
@@ -142,23 +146,41 @@ describe("DevVoicePage", () => {
           },
         },
       });
+      socketOpts?.onAudio(new Uint8Array([1, 2, 3, 4]));
+      socketOpts?.onMessage({ type: "warning", code: "tts_fallback" });
       socketOpts?.onMessage({ type: "audio_end" });
+      socketOpts?.onClose?.(1006, "abnormal");
     });
 
-    expect(screen.getByTestId("voice-status")).toHaveTextContent("listening");
+    expect(screen.getByTestId("voice-status")).toHaveTextContent(
+      "disconnected",
+    );
     expect(screen.getByText("testing mic")).toBeInTheDocument();
     expect(screen.getByText("Okay.")).toBeInTheDocument();
     expect(screen.getByText("1720 ms")).toBeInTheDocument();
     expect(screen.getByTestId("timing-debug")).toHaveTextContent(
       '"sent_to_tts":401',
     );
+    expect(screen.getByTestId("diagnostic-events")).toHaveTextContent(
+      /WARNING: tts_fallback/,
+    );
 
-    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
-    await waitFor(() => {
-      expect(screen.getByTestId("voice-status")).toHaveTextContent(
-        "disconnected",
-      );
+    const saveWavBtn = screen.getByRole("button", {
+      name: "Save last reply as WAV",
     });
+    expect(saveWavBtn).toBeEnabled();
+    fireEvent.click(saveWavBtn);
+    expect(triggerDownload).toHaveBeenCalledWith(
+      "last_reply.wav",
+      expect.any(Blob),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Audio diagnostics/i }));
+    const grid = screen.getByTestId("audio-diagnostics-grid");
+    expect(grid).toHaveTextContent("120 ms"); // adaptive buffer raised from 60 -> 120 ms
+    expect(grid).toHaveTextContent("code=1006 reason=abnormal");
+
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeDisabled();
   });
 
   it("shows a friendly error when microphone permission is denied", async () => {

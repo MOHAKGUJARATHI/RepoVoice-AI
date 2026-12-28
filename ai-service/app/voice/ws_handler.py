@@ -16,6 +16,7 @@ from app.providers import ChatMessage
 from app.voice.answer_kind import is_non_answer
 from app.voice.llm_client import LlmUnavailableError
 from app.voice.openers import choose_opener
+from app.voice.pcm_align import PcmSampleAligner
 from app.voice.prompts import MAX_HISTORY_TURNS, build_messages
 from app.voice.reply_parser import ChunkMode, ClauseChunker, ReplyParser, ReplyState
 from app.voice.sample_node import SAMPLE_WEBHOOK_NODE
@@ -268,19 +269,48 @@ async def _tts_consumer(
     timer: TurnTimer,
     active_turn: _ActiveTurn,
     dev_timing_debug: bool,
+    tts_pipelining: bool,
 ) -> tuple[bool, bool]:
-    """Pipeline Speak+Flush sends ahead of audio reads in strict FIFO order."""
+    """Send Speak+Flush (pipelined or sequential) and stream aligned PCM frames in FIFO order."""
     barge_in_event = active_turn.barge_in_event
     send_lock = active_turn.send_lock
     tts_send_lock = asyncio.Lock()
     pending_meta: asyncio.Queue[_PendingMetaItem | None] = asyncio.Queue()
+    chunk_done_event = asyncio.Event()
+    chunk_done_event.set()
+    aligner = PcmSampleAligner()
     tts_failed = False
     sent_first_chunk = False
     question_audio_emitted = False
     audio_frames_sent = 0
     audio_bytes_sent = 0
+    last_frame_ts: float | None = None
+    max_frame_gap_ms = 0.0
+    fallback_switches = 0
+    initial_reconnects = tts_state.session.reconnect_count if tts_state.session is not None else 0
     opener_timing: ChunkTiming | None = None
     question_timing: ChunkTiming | None = None
+
+    def _build_counters() -> dict[str, int | float]:
+        current_reconnects = (
+            tts_state.session.reconnect_count if tts_state.session is not None else 0
+        )
+        return {
+            "frames_forwarded": audio_frames_sent,
+            "bytes_forwarded": audio_bytes_sent,
+            "odd_frames_from_provider": aligner.odd_input_frames,
+            "dropped_odd_bytes": aligner.dropped_bytes,
+            "max_frame_gap_ms": round(max_frame_gap_ms, 2),
+            "tts_reconnects": max(0, current_reconnects - initial_reconnects),
+            "fallback_switches": fallback_switches,
+        }
+
+    def _build_debug(current_q_timing: ChunkTiming) -> dict[str, object]:
+        return {
+            "opener": opener_timing.to_dict() if opener_timing is not None else {},
+            "question": current_q_timing.to_dict(),
+            "counters": _build_counters(),
+        }
 
     async def _sender() -> None:
         nonlocal sent_first_chunk
@@ -291,8 +321,13 @@ async def _tts_consumer(
                     pending_meta.put_nowait(None)
                     break
                 chunk, kind, timing = item
+                if not tts_pipelining:
+                    await chunk_done_event.wait()
+                    chunk_done_event.clear()
                 if tts_failed or barge_in_event.is_set():
                     pending_meta.put_nowait((chunk, kind, timing, -1, False))
+                    if not tts_pipelining:
+                        chunk_done_event.set()
                     continue
 
                 async with tts_send_lock:
@@ -331,6 +366,7 @@ async def _tts_consumer(
                 question_timing = timing
 
             if tts_failed or barge_in_event.is_set() or tts_state.session is None:
+                chunk_done_event.set()
                 continue
 
             for attempt in range(2):
@@ -355,7 +391,7 @@ async def _tts_consumer(
                     while True:
                         if not chunk_yielded_audio:
                             try:
-                                pcm_frame = await asyncio.wait_for(
+                                raw_frame = await asyncio.wait_for(
                                     stream_iter.__anext__(),
                                     timeout=tts_state.first_audio_timeout_s,
                                 )
@@ -363,12 +399,23 @@ async def _tts_consumer(
                                 break
                         else:
                             try:
-                                pcm_frame = await stream_iter.__anext__()
+                                raw_frame = await stream_iter.__anext__()
                             except StopAsyncIteration:
                                 break
 
                         if barge_in_event.is_set():
                             break
+                        if not raw_frame:
+                            continue
+
+                        now_ts = time.monotonic()
+                        if last_frame_ts is not None:
+                            gap_ms = (now_ts - last_frame_ts) * 1000.0
+                            if gap_ms > max_frame_gap_ms:
+                                max_frame_gap_ms = gap_ms
+                        last_frame_ts = now_ts
+
+                        pcm_frame = aligner.push(raw_frame)
                         if not pcm_frame:
                             continue
 
@@ -409,18 +456,7 @@ async def _tts_consumer(
                                 cast(dict[str, object], timer.to_latency_payload()),
                             )
                             if is_first_question_frame:
-                                debug_payload = (
-                                    {
-                                        "opener": (
-                                            opener_timing.to_dict()
-                                            if opener_timing is not None
-                                            else {}
-                                        ),
-                                        "question": timing.to_dict(),
-                                    }
-                                    if dev_timing_debug
-                                    else None
-                                )
+                                debug_payload = _build_debug(timing) if dev_timing_debug else None
                                 await _send_json_locked(
                                     websocket,
                                     send_lock,
@@ -432,18 +468,7 @@ async def _tts_consumer(
                             await _send_bytes_locked(websocket, send_lock, pcm_frame)
                             audio_frames_sent += 1
                             audio_bytes_sent += len(pcm_frame)
-                            debug_payload = (
-                                {
-                                    "opener": (
-                                        opener_timing.to_dict()
-                                        if opener_timing is not None
-                                        else {}
-                                    ),
-                                    "question": timing.to_dict(),
-                                }
-                                if dev_timing_debug
-                                else None
-                            )
+                            debug_payload = _build_debug(timing) if dev_timing_debug else None
                             await _send_json_locked(
                                 websocket,
                                 send_lock,
@@ -453,6 +478,7 @@ async def _tts_consumer(
                             await _send_bytes_locked(websocket, send_lock, pcm_frame)
                             audio_frames_sent += 1
                             audio_bytes_sent += len(pcm_frame)
+                    aligner.flush()
                     if not barge_in_event.is_set():
                         timing.tts_done = timer.ms_since_stt_final()
                     break
@@ -466,6 +492,7 @@ async def _tts_consumer(
                                 websocket, send_lock, session_id, tts_state, reason
                             )
                             if fb is not None:
+                                fallback_switches += 1
                                 timing.sent_to_tts = timer.ms_since_stt_final()
                                 await fb.send_speak(chunk)
                                 sent_gen = tts_state.generation
@@ -488,6 +515,7 @@ async def _tts_consumer(
                                 websocket, send_lock, session_id, tts_state, reason
                             )
                             if fb is not None:
+                                fallback_switches += 1
                                 timing.sent_to_tts = timer.ms_since_stt_final()
                                 await fb.send_speak(chunk)
                                 sent_gen = tts_state.generation
@@ -499,6 +527,8 @@ async def _tts_consumer(
                             fb = await _switch_to_fallback_tts(
                                 websocket, send_lock, session_id, tts_state, "mid_chunk_error"
                             )
+                            if fb is not None:
+                                fallback_switches += 1
                         if fb is not None:
                             break
                     tts_failed = True
@@ -510,12 +540,16 @@ async def _tts_consumer(
                             {"type": "error", "code": "tts_unavailable"},
                         )
                     break
+            chunk_done_event.set()
     finally:
+        chunk_done_event.set()
         if not sender_task.done():
             sender_task.cancel()
         with suppress(asyncio.CancelledError):
             await sender_task
 
+    aligner.flush()
+    counters = _build_counters()
     if dev_timing_debug:
         logger.info(
             "ws_tts_timing_debug session_id=%s opener=%s question=%s",
@@ -524,12 +558,20 @@ async def _tts_consumer(
             question_timing.to_dict() if question_timing is not None else None,
         )
     logger.info(
-        "ws_tts_turn_done session_id=%s frames=%d bytes=%d failed=%s fallback=%s",
+        "ws_tts_turn_done session_id=%s frames=%d bytes=%d odd_frames=%d "
+        "dropped_bytes=%d max_gap_ms=%.2f reconnects=%d fallbacks=%d "
+        "failed=%s fallback=%s pipelining=%s",
         session_id,
-        audio_frames_sent,
-        audio_bytes_sent,
+        counters["frames_forwarded"],
+        counters["bytes_forwarded"],
+        counters["odd_frames_from_provider"],
+        counters["dropped_odd_bytes"],
+        counters["max_frame_gap_ms"],
+        counters["tts_reconnects"],
+        counters["fallback_switches"],
         tts_failed,
         tts_state.fallback_used,
+        tts_pipelining,
     )
     return active_turn.audio_started, tts_failed
 
@@ -547,6 +589,7 @@ async def _run_llm_turn(
     max_reply_words: int,
     chunk_mode: ChunkMode = "sentence",
     dev_timing_debug: bool = False,
+    tts_pipelining: bool = True,
 ) -> None:
     """Run opener-first pipelined TTS in parallel with the streaming LLM reply turn."""
     send_lock = active_turn.send_lock
@@ -575,6 +618,7 @@ async def _run_llm_turn(
                 timer=timer,
                 active_turn=active_turn,
                 dev_timing_debug=dev_timing_debug,
+                tts_pipelining=tts_pipelining,
             )
         )
         if chosen_opener:
@@ -785,6 +829,7 @@ async def _read_stt_events(
     max_reply_words: int,
     chunk_mode: ChunkMode,
     dev_timing_debug: bool,
+    tts_pipelining: bool,
 ) -> None:
     interim_count = 0
     try:
@@ -854,6 +899,7 @@ async def _read_stt_events(
                             max_reply_words=max_reply_words,
                             chunk_mode=chunk_mode,
                             dev_timing_debug=dev_timing_debug,
+                            tts_pipelining=tts_pipelining,
                         )
                     )
                     active_turn.task = turn_task
@@ -1137,6 +1183,7 @@ async def handle_interview_ws(
                                 max_reply_words=settings.llm_max_reply_words,
                                 chunk_mode=settings.llm_chunk_mode,
                                 dev_timing_debug=settings.dev_timing_debug,
+                                tts_pipelining=settings.tts_pipelining,
                             )
                         )
                     await _send_json_locked(
