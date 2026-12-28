@@ -384,3 +384,79 @@ def test_detection_gaps_chained_requires_new_dynamic_import_and_middleware() -> 
     assert "import" in cap_kinds["jwt"]
     assert "import" in cap_kinds["redis"]
     assert "call" in cap_kinds["hmac_signature"]
+
+
+def test_wrapped_handlers_exports_inline_route_and_handler_resolution() -> None:
+    """Covers generic wrappers, exports.x/module.exports.x, <inline> ranges, and import lookup."""
+    files = [
+        _file(
+            "backend/controllers/items.js",
+            "javascript",
+            "\n".join(
+                [
+                    'const useCb = useCallback((x) => x + 1, []);',
+                    "const deb = debounce((x) => x, 200);",
+                    "exports.listItems = catchAsync(async (req, res) => {",
+                    "  return [];",
+                    "});",
+                    "module.exports.deleteItem = tryCatch(async (req, res) => {",
+                    "  return true;",
+                    "});",
+                    "const defaultHandler = wrapAsync(async (req, res) => {",
+                    "  return req;",
+                    "});",
+                    "const mapped = [1, 2].map((n) => n * 2);",
+                ]
+            ),
+        ),
+        _file(
+            "backend/routes/itemsRouter.js",
+            "javascript",
+            "\n".join(
+                [
+                    'const express = require("express");',
+                    "const r = express.Router();",
+                    'const { listItems, deleteItem: delItem } = require("../controllers/items");',
+                    'r.get("/list", listItems);',
+                    'r.delete("/:id", unknownMw, delItem);',
+                    'r.get("/inline", (req, res) => {',
+                    "  return res.send('ok');",
+                    "});",
+                    "module.exports = r;",
+                ]
+            ),
+        ),
+    ]
+    idx = build_code_index(_make_snapshot(files))
+    by_name = {s.name: s for s in idx.symbols}
+
+    assert by_name["useCb"].kind == "function"
+    assert by_name["useCb"].wrapper == "useCallback"
+    assert by_name["deb"].kind == "function"
+    assert by_name["deb"].wrapper == "debounce"
+    assert by_name["listItems"].kind == "function"
+    assert by_name["listItems"].wrapper == "catchAsync"
+    assert by_name["deleteItem"].kind == "function"
+    assert by_name["deleteItem"].wrapper == "tryCatch"
+    assert by_name["defaultHandler"].wrapper == "wrapAsync"
+    assert "mapped" not in by_name
+
+    by_route = {(r.method, r.route_path): r for r in idx.routes}
+    list_r = by_route[("GET", "/list")]
+    assert list_r.resolved_handlers[0].resolved is True
+    assert list_r.resolved_handlers[0].file == "backend/controllers/items.js"
+    assert list_r.resolved_handlers[0].line == 3
+
+    del_r = by_route[("DELETE", "/:id")]
+    assert del_r.resolved_handlers[0].name == "unknownMw"
+    assert del_r.resolved_handlers[0].resolved is False
+    assert del_r.resolved_handlers[1].name == "delItem"
+    assert del_r.resolved_handlers[1].symbol == "deleteItem"
+    assert del_r.resolved_handlers[1].resolved is True
+    assert del_r.resolved_handlers[1].line == 6
+
+    inline_r = by_route[("GET", "/inline")]
+    assert inline_r.handlers == ["<inline>"]
+    assert inline_r.resolved_handlers[0].resolved is True
+    assert inline_r.resolved_handlers[0].line == 6
+    assert inline_r.resolved_handlers[0].end_line == 8

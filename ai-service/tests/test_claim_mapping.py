@@ -265,3 +265,187 @@ def test_cjs_content_generator_layout_symbol_evidence_and_routes() -> None:
     login_match = next(m for m in matches if m.symbol == "login" and m.route is None)
     assert any(r.startswith("evidence_lines:") for r in login_match.reasons)
     assert any(m.route == "POST /api/v1/users/login" for m in matches)
+
+
+def test_addendum_openai_router_async_handler_and_check_auth() -> None:
+    """Mirrors real CONTENT-GENERATOR-V2 asyncHandler controllers, routers, and exports."""
+    files = [
+        _sf(
+            "backend/package.json",
+            "json",
+            '{"dependencies":{"express":"^4","jsonwebtoken":"^9","bcryptjs":"^2"}}',
+        ),
+        _sf(
+            "backend/server.js",
+            "javascript",
+            "\n".join(
+                [
+                    'const express = require("express");',
+                    'const usersRouter = require("./routes/usersRouter");',
+                    'const openAIRouter = require("./routes/openAIRouter");',
+                    'const stripeRouter = require("./routes/stripeRouter");',
+                    "const app = express();",
+                    'app.use("/api/v1/users", usersRouter);',
+                    'app.use("/api/v1/openai", openAIRouter);',
+                    'app.use("/api/v1/stripe", stripeRouter);',
+                ]
+            ),
+        ),
+        _sf(
+            "backend/middlewares/auth.js",
+            "javascript",
+            "\n".join(
+                [
+                    'const jwt = require("jsonwebtoken");',
+                    "function isAuthenticated(req, res, next) {",
+                    "  jwt.verify(req.headers.auth, process.env.JWT_SECRET);",
+                    "  return next();",
+                    "}",
+                    "function checkApiRequestLimit(req, res, next) {",
+                    "  return next();",
+                    "}",
+                    "module.exports = { isAuthenticated, checkApiRequestLimit };",
+                ]
+            ),
+        ),
+        _sf(
+            "backend/controllers/usersController.js",
+            "javascript",
+            "\n".join(
+                [
+                    'const asyncHandler = require("express-async-handler");',
+                    'const jwt = require("jsonwebtoken");',
+                    "const sanitizeUser = (user) => ({ id: user.id });",
+                    "const login = asyncHandler(async (req, res) => {",
+                    "  const tok = jwt.sign({ id: req.body.id }, process.env.JWT_SECRET);",
+                    "  return tok;",
+                    "});",
+                    "const checkAuth = asyncHandler(async (req, res) => {",
+                    "  return jwt.verify(req.cookies.token, process.env.JWT_SECRET);",
+                    "});",
+                    "module.exports = { login, checkAuth, sanitizeUser };",
+                ]
+            ),
+        ),
+        _sf(
+            "backend/controllers/openAIController.js",
+            "javascript",
+            "\n".join(
+                [
+                    'const asyncHandler = require("express-async-handler");',
+                    "const openAIController = asyncHandler(async (req, res) => {",
+                    "  return { text: 'ok' };",
+                    "});",
+                    "const updateGeneratedContent = asyncHandler(async (req, res) => {",
+                    "  return { updated: true };",
+                    "});",
+                    "module.exports = { openAIController, updateGeneratedContent };",
+                ]
+            ),
+        ),
+        _sf(
+            "backend/controllers/stripeController.js",
+            "javascript",
+            "\n".join(
+                [
+                    "const checkout = (req, res) => ({ ok: true });",
+                    "module.exports = { checkout };",
+                ]
+            ),
+        ),
+        _sf(
+            "backend/routes/usersRouter.js",
+            "javascript",
+            "\n".join(
+                [
+                    'const express = require("express");',
+                    "const usersRouter = express.Router();",
+                    'const { login, checkAuth } = require("../controllers/usersController");',
+                    'usersRouter.post("/login", login);',
+                    'usersRouter.get("/auth/check", checkAuth);',
+                    "module.exports = usersRouter;",
+                ]
+            ),
+        ),
+        _sf(
+            "backend/routes/openAIRouter.js",
+            "javascript",
+            "\n".join(
+                [
+                    'const express = require("express");',
+                    "const openAIRouter = express.Router();",
+                    'const { isAuthenticated, checkApiRequestLimit } = '
+                    'require("../middlewares/auth");',
+                    'const { openAIController, updateGeneratedContent } = '
+                    'require("../controllers/openAIController");',
+                    'openAIRouter.post("/generate", isAuthenticated, '
+                    "checkApiRequestLimit, openAIController);",
+                    'openAIRouter.put("/content/:id", isAuthenticated, updateGeneratedContent);',
+                    "module.exports = openAIRouter;",
+                ]
+            ),
+        ),
+        _sf(
+            "backend/routes/stripeRouter.js",
+            "javascript",
+            "\n".join(
+                [
+                    'const express = require("express");',
+                    "const stripeRouter = express.Router();",
+                    'const { checkout } = require("../controllers/stripeController");',
+                    'stripeRouter.post("/checkout", checkout);',
+                    "module.exports = stripeRouter;",
+                ]
+            ),
+        ),
+    ]
+    index = build_code_index(_snapshot(files))
+
+    # login and checkAuth are function symbols wrapped by asyncHandler with full ranges.
+    user_syms = {
+        s.name: s for s in index.symbols if s.file == "backend/controllers/usersController.js"
+    }
+    assert user_syms["login"].kind == "function"
+    assert user_syms["login"].wrapper == "asyncHandler"
+    assert (user_syms["login"].start_line, user_syms["login"].end_line) == (4, 7)
+    assert user_syms["checkAuth"].kind == "function"
+    assert user_syms["checkAuth"].wrapper == "asyncHandler"
+    assert (user_syms["checkAuth"].start_line, user_syms["checkAuth"].end_line) == (8, 10)
+
+    # Claim "user authentication with JWT" ranks login and checkAuth above sanitizeUser.
+    matches = map_claim_to_code(
+        Claim(id="c1", text="user authentication with JWT", technologies=["JWT"]),
+        index,
+        top_k=5,
+    )
+    ranked = [m.symbol for m in matches if m.route is None]
+    assert "login" in ranked
+    assert "checkAuth" in ranked
+    if "sanitizeUser" in ranked:
+        assert ranked.index("login") < ranked.index("sanitizeUser")
+        assert ranked.index("checkAuth") < ranked.index("sanitizeUser")
+
+    # No source text leaked in any claim-match reason.
+    for m in matches:
+        for reason in m.reasons:
+            assert "jwt.sign" not in reason
+            assert "jwt.verify" not in reason
+            assert "JWT_SECRET" not in reason
+    login_m = next(m for m in matches if m.symbol == "login" and m.route is None)
+    assert "evidence_lines:backend/controllers/usersController.js:5" in login_m.reasons
+    check_m = next(m for m in matches if m.symbol == "checkAuth" and m.route is None)
+    assert "evidence_lines:backend/controllers/usersController.js:9" in check_m.reasons
+
+    # OpenAI routes resolved with middleware order and symbol targets.
+    by_route = {(r.method, r.full_path): r for r in index.routes}
+    gen = by_route[("POST", "/api/v1/openai/generate")]
+    assert gen.middleware == ["isAuthenticated", "checkApiRequestLimit"]
+    final_h = gen.resolved_handlers[-1]
+    assert final_h.role == "handler"
+    assert final_h.resolved is True
+    assert final_h.symbol == "openAIController"
+    assert final_h.file == "backend/controllers/openAIController.js"
+    assert final_h.line == 2
+    assert gen.resolved_handlers[0].file == "backend/middlewares/auth.js"
+    assert gen.resolved_handlers[1].file == "backend/middlewares/auth.js"
+    assert ("PUT", "/api/v1/openai/content/:id") in by_route
