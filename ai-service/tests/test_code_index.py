@@ -460,3 +460,44 @@ def test_wrapped_handlers_exports_inline_route_and_handler_resolution() -> None:
     assert inline_r.resolved_handlers[0].resolved is True
     assert inline_r.resolved_handlers[0].line == 6
     assert inline_r.resolved_handlers[0].end_line == 8
+
+
+def test_callback_symbols_and_inline_route_symbol() -> None:
+    """Records cron.schedule, setInterval, listen, .on, and inline route callbacks as symbols."""
+    src = "\n".join(
+        [
+            'const cron = require("node-cron");',
+            'cron.schedule("0 0 * * *", async () => {',
+            "  const db = await mongoose.connect(process.env.MONGO_URL);",
+            "  return db;",
+            "});",
+            "setInterval(() => {",
+            "  tick();",
+            "}, 1000);",
+            "app.listen(4000, () => {",
+            "  ready();",
+            "});",
+            'socket.on("message", (msg) => {',
+            "  handle(msg);",
+            "});",
+            'app.get("/hook", (req, res) => {',
+            "  return res.send('ok');",
+            "});",
+        ]
+    )
+    idx = build_code_index(_make_snapshot([_file("src/server.js", "javascript", src)]))
+    by_name = {s.name: s for s in idx.symbols}
+
+    cron_sym = by_name["<callback:cron.schedule@src/server.js:2>"]
+    assert (cron_sym.start_line, cron_sym.end_line) == (2, 5)
+    assert "mongoose.connect" in cron_sym.snippet
+    assert "<callback:setInterval@src/server.js:6>" in by_name
+    assert "<callback:app.listen@src/server.js:9>" in by_name
+    assert "<callback:socket.on@src/server.js:12>" in by_name
+    assert "<inline GET /hook>" in by_name
+
+    # Capability hit inside cron callback attaches inside its line range.
+    mongo_call = next(
+        h for h in idx.capabilities if h.tag == "mongodb" and h.evidence_kind == "call"
+    )
+    assert cron_sym.start_line <= mongo_call.line <= cron_sym.end_line
