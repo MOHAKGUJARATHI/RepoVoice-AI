@@ -1,0 +1,453 @@
+"""Deterministic claim-to-code mapping, technology cross-check, and inventory helpers."""
+
+import re
+from collections import Counter, defaultdict
+from typing import Literal
+
+from pydantic import BaseModel
+
+from app.ingest.code_index import CodeIndex
+
+STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "and",
+        "or",
+        "of",
+        "to",
+        "in",
+        "for",
+        "on",
+        "at",
+        "by",
+        "with",
+        "from",
+        "using",
+        "via",
+        "built",
+        "build",
+        "implemented",
+        "implement",
+        "created",
+        "create",
+        "added",
+        "add",
+        "designed",
+        "design",
+        "developed",
+        "develop",
+        "system",
+        "feature",
+        "service",
+        "app",
+        "application",
+        "is",
+        "are",
+        "was",
+        "were",
+        "as",
+        "that",
+        "this",
+        "it",
+        "be",
+    }
+)
+
+SYNONYMS: dict[str, tuple[str, ...]] = {
+    "auth": ("jwt", "login", "token", "session", "passport", "oauth", "bcrypt"),
+    "authentication": ("auth", "jwt", "login", "token", "session", "passport", "oauth", "bcrypt"),
+    "authorization": ("auth", "jwt", "token", "role", "middleware", "passport"),
+    "payment": ("stripe", "razorpay", "webhook", "checkout", "hmac"),
+    "payments": ("stripe", "razorpay", "webhook", "checkout", "hmac"),
+    "billing": ("stripe", "razorpay", "webhook", "checkout"),
+    "cache": ("redis", "memo", "ttl"),
+    "caching": ("redis", "memo", "ttl"),
+    "realtime": ("socket", "socketio", "websocket", "ws"),
+    "database": ("mongoose", "mongodb", "sql", "postgres", "mysql", "prisma", "sequelize"),
+    "db": ("mongoose", "mongodb", "sql", "postgres", "mysql", "prisma", "sequelize"),
+    "upload": ("multer", "s3", "boto3", "formidable"),
+    "uploads": ("multer", "s3", "boto3", "formidable"),
+    "email": ("nodemailer", "smtp", "smtplib", "sendgrid", "resend"),
+    "mail": ("nodemailer", "smtp", "smtplib", "sendgrid", "resend"),
+    "queue": ("bull", "bullmq", "celery", "worker"),
+    "job": ("bull", "bullmq", "celery", "worker"),
+    "jobs": ("bull", "bullmq", "celery", "worker"),
+    "api": ("route", "router", "endpoint", "express", "fastapi", "flask"),
+    "test": ("jest", "vitest", "pytest", "mocha"),
+    "testing": ("jest", "vitest", "pytest", "mocha"),
+    "security": ("hmac", "jwt", "bcrypt", "cors", "helmet", "rate_limit"),
+    "ai": ("openai", "gemini", "groq", "anthropic", "llm", "gpt", "model", "generate", "content"),
+}
+
+WEIGHT_PATH = 3
+WEIGHT_SYMBOL = 3
+WEIGHT_ROUTE = 3
+WEIGHT_CAPABILITY = 4
+WEIGHT_IMPORT = 2
+WEIGHT_COMMENT = 1
+
+TECH_TO_CAPABILITY: dict[str, str] = {
+    "redis": "redis",
+    "ioredis": "redis",
+    "mongodb": "mongodb",
+    "mongo": "mongodb",
+    "mongoose": "mongodb",
+    "pymongo": "mongodb",
+    "postgres": "postgres",
+    "postgresql": "postgres",
+    "mysql": "mysql",
+    "sqlite": "sqlite",
+    "sqlite3": "sqlite",
+    "prisma": "prisma",
+    "sequelize": "sequelize",
+    "typeorm": "typeorm",
+    "sqlalchemy": "sqlalchemy",
+    "jwt": "jwt",
+    "json web token": "jwt",
+    "jsonwebtoken": "jwt",
+    "bcrypt": "bcrypt",
+    "bcryptjs": "bcrypt",
+    "oauth": "oauth",
+    "oauth2": "oauth",
+    "passport": "oauth",
+    "hmac": "hmac_signature",
+    "webhook": "webhook",
+    "webhooks": "webhook",
+    "stripe": "stripe",
+    "razorpay": "razorpay",
+    "rate limit": "rate_limit",
+    "rate limiting": "rate_limit",
+    "cors": "cors",
+    "helmet": "helmet",
+    "socket.io": "socketio",
+    "socketio": "socketio",
+    "websocket": "socketio",
+    "websockets": "socketio",
+    "graphql": "graphql",
+    "apollo": "graphql",
+    "bull": "queue",
+    "bullmq": "queue",
+    "celery": "queue",
+    "multer": "file_upload",
+    "s3": "file_upload",
+    "nodemailer": "email",
+    "smtp": "email",
+    "jest": "tests",
+    "vitest": "tests",
+    "pytest": "tests",
+    "mocha": "tests",
+    "docker": "docker",
+    "docker compose": "docker",
+    "github actions": "ci",
+    "ci": "ci",
+    "react": "react_hooks",
+    "react hooks": "react_hooks",
+    "fastapi": "fastapi",
+    "flask": "flask",
+    "express": "express",
+    "express.js": "express",
+    "django": "django",
+    "pydantic": "pydantic",
+}
+
+NOT_DETECTABLE_KEYWORDS: tuple[str, ...] = (
+    "kubernetes",
+    "k8s",
+    "aws",
+    "gcp",
+    "azure",
+    "kafka",
+    "scalable",
+    "scalability",
+    "microservices",
+    "leadership",
+    "agile",
+    "scrum",
+    "team",
+    "communication",
+    "mentor",
+    "performance",
+    "latency",
+    "%",
+)
+
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_TOKEN_SPLIT_RE = re.compile(r"[^A-Za-z0-9]+")
+
+
+class Claim(BaseModel):
+    """Structured resume claim mapped against the CodeIndex."""
+
+    id: str
+    text: str
+    technologies: list[str] = []
+
+
+class CodeMatch(BaseModel):
+    """Weighted claim-to-code hit with deterministic tie-breaking."""
+
+    file: str
+    symbol: str | None
+    start_line: int
+    end_line: int
+    score: int
+    reasons: list[str]
+
+
+class EvidenceRef(BaseModel):
+    """Location reference supporting a cross-check finding."""
+
+    file: str
+    line: int
+    kind: str
+
+
+class CrossCheckFinding(BaseModel):
+    """Result of cross-checking a claimed technology against code evidence."""
+
+    technology: str
+    status: Literal["found", "missing", "not_detectable"]
+    evidence: list[EvidenceRef]
+    confidence: Literal["high", "medium"]
+    note: str
+
+
+class TechInventory(BaseModel):
+    """Sorted dependency names and capability counts extracted from a repo."""
+
+    dependencies: list[str]
+    capability_counts: dict[str, int]
+
+
+def tokenize(text: str) -> set[str]:
+    """Split camelCase, snake_case, kebab-case, lowercase, and drop stopwords."""
+    expanded = _CAMEL_BOUNDARY_RE.sub(" ", text)
+    tokens: set[str] = set()
+    for part in _TOKEN_SPLIT_RE.split(expanded):
+        lower = part.lower()
+        if lower and len(lower) >= 2 and lower not in STOPWORDS:
+            tokens.add(lower)
+    return tokens
+
+
+def expand_tokens(tokens: set[str]) -> set[str]:
+    """Expand base claim tokens using SYNONYMS."""
+    expanded = set(tokens)
+    for tok in tokens:
+        for syn in SYNONYMS.get(tok, ()):
+            expanded.add(syn)
+            expanded.update(tokenize(syn))
+    return expanded
+
+
+def map_claim_to_code(
+    claim: Claim,
+    index: CodeIndex,
+    top_k: int = 5,
+) -> list[CodeMatch]:
+    """Deterministically rank files/symbols in index matching a Claim."""
+    base_tokens = tokenize(claim.text)
+    for tech in claim.technologies:
+        base_tokens.update(tokenize(tech))
+    query_tokens = expand_tokens(base_tokens)
+    if not query_tokens:
+        return []
+
+    cap_tags_by_file: dict[str, set[str]] = defaultdict(set)
+    for hit in index.capabilities:
+        cap_tags_by_file[hit.file].add(hit.tag.lower())
+
+    imports_by_file: dict[str, set[str]] = defaultdict(set)
+    for imp in index.imports:
+        if not imp.is_relative:
+            imports_by_file[imp.file].update(tokenize(imp.module))
+
+    routes_by_file: dict[str, set[str]] = defaultdict(set)
+    for route in index.routes:
+        routes_by_file[route.file].update(tokenize(route.path))
+
+    claimed_caps = {
+        TECH_TO_CAPABILITY[t.strip().lower()]
+        for t in claim.technologies
+        if t.strip().lower() in TECH_TO_CAPABILITY
+    }
+
+    matches: list[CodeMatch] = []
+    seen_files_with_symbol: set[str] = set()
+
+    for sym in index.symbols:
+        score = 0
+        reasons: list[str] = []
+
+        path_hits = tokenize(sym.file) & query_tokens
+        if path_hits:
+            score += len(path_hits) * WEIGHT_PATH
+            reasons.append(f"path:{','.join(sorted(path_hits))}")
+
+        sym_hits = tokenize(sym.name) & query_tokens
+        if sym_hits:
+            score += len(sym_hits) * WEIGHT_SYMBOL
+            reasons.append(f"symbol:{','.join(sorted(sym_hits))}")
+
+        route_hits = routes_by_file.get(sym.file, set()) & query_tokens
+        if route_hits:
+            score += len(route_hits) * WEIGHT_ROUTE
+            reasons.append(f"route:{','.join(sorted(route_hits))}")
+
+        file_caps = cap_tags_by_file.get(sym.file, set())
+        cap_tokens_hit: set[str] = set()
+        for tag in file_caps:
+            if tag in claimed_caps or (tokenize(tag) & query_tokens) or (tag in query_tokens):
+                cap_tokens_hit.add(tag)
+        if cap_tokens_hit:
+            score += len(cap_tokens_hit) * WEIGHT_CAPABILITY
+            reasons.append(f"capability:{','.join(sorted(cap_tokens_hit))}")
+
+        imp_hits = imports_by_file.get(sym.file, set()) & query_tokens
+        if imp_hits:
+            score += len(imp_hits) * WEIGHT_IMPORT
+            reasons.append(f"import:{','.join(sorted(imp_hits))}")
+
+        if sym.comment:
+            cmt_hits = tokenize(sym.comment) & query_tokens
+            if cmt_hits:
+                score += len(cmt_hits) * WEIGHT_COMMENT
+                reasons.append(f"comment:{','.join(sorted(cmt_hits))}")
+
+        if score > 0:
+            seen_files_with_symbol.add(sym.file)
+            matches.append(
+                CodeMatch(
+                    file=sym.file,
+                    symbol=sym.name,
+                    start_line=sym.start_line,
+                    end_line=sym.end_line,
+                    score=score,
+                    reasons=reasons,
+                )
+            )
+
+    # Also emit file-level matches for files with hits that produced no symbols.
+    candidate_files = set(cap_tags_by_file) | set(imports_by_file) | set(routes_by_file)
+    for file_path in sorted(candidate_files):
+        if file_path in seen_files_with_symbol:
+            continue
+        score = 0
+        reasons = []
+        path_hits = tokenize(file_path) & query_tokens
+        if path_hits:
+            score += len(path_hits) * WEIGHT_PATH
+            reasons.append(f"path:{','.join(sorted(path_hits))}")
+        route_hits = routes_by_file.get(file_path, set()) & query_tokens
+        if route_hits:
+            score += len(route_hits) * WEIGHT_ROUTE
+            reasons.append(f"route:{','.join(sorted(route_hits))}")
+        cap_hits = {
+            tag
+            for tag in cap_tags_by_file.get(file_path, set())
+            if tag in claimed_caps or (tokenize(tag) & query_tokens) or (tag in query_tokens)
+        }
+        if cap_hits:
+            score += len(cap_hits) * WEIGHT_CAPABILITY
+            reasons.append(f"capability:{','.join(sorted(cap_hits))}")
+        imp_hits = imports_by_file.get(file_path, set()) & query_tokens
+        if imp_hits:
+            score += len(imp_hits) * WEIGHT_IMPORT
+            reasons.append(f"import:{','.join(sorted(imp_hits))}")
+        if score > 0:
+            matches.append(
+                CodeMatch(
+                    file=file_path,
+                    symbol=None,
+                    start_line=1,
+                    end_line=1,
+                    score=score,
+                    reasons=reasons,
+                )
+            )
+
+    matches.sort(key=lambda m: (-m.score, m.file, m.start_line, m.symbol or ""))
+    return matches[:top_k]
+
+
+def crosscheck(
+    technologies: list[str],
+    index: CodeIndex,
+) -> list[CrossCheckFinding]:
+    """Cross-check claimed technologies against detected capabilities and manifests."""
+    hits_by_tag: dict[str, list[EvidenceRef]] = defaultdict(list)
+    for hit in index.capabilities:
+        hits_by_tag[hit.tag].append(
+            EvidenceRef(file=hit.file, line=hit.line, kind=hit.evidence_kind)
+        )
+
+    has_manifest = index.stats.manifest_count > 0
+    is_tiny = index.stats.files_indexed < 3
+
+    findings: list[CrossCheckFinding] = []
+    for tech in technologies:
+        norm = tech.strip().lower()
+        if not norm:
+            continue
+
+        cap_tag = TECH_TO_CAPABILITY.get(norm)
+        if cap_tag is None or any(kw in norm for kw in NOT_DETECTABLE_KEYWORDS):
+            findings.append(
+                CrossCheckFinding(
+                    technology=tech,
+                    status="not_detectable",
+                    evidence=[],
+                    confidence="medium",
+                    note="Not statically detectable by v1 code index; never flagged as missing.",
+                )
+            )
+            continue
+
+        evidence = hits_by_tag.get(cap_tag, [])
+        if evidence:
+            findings.append(
+                CrossCheckFinding(
+                    technology=tech,
+                    status="found",
+                    evidence=evidence,
+                    confidence="high",
+                    note=f"Matched capability tag '{cap_tag}'.",
+                )
+            )
+        else:
+            confidence: Literal["high", "medium"] = (
+                "high" if has_manifest and not is_tiny else "medium"
+            )
+            note = (
+                f"No '{cap_tag}' evidence found in manifests, imports, calls, or infra files."
+                if confidence == "high"
+                else (
+                    f"No '{cap_tag}' evidence found, but repo lacks a dependency manifest "
+                    "or is very small."
+                )
+            )
+            findings.append(
+                CrossCheckFinding(
+                    technology=tech,
+                    status="missing",
+                    evidence=[],
+                    confidence=confidence,
+                    note=note,
+                )
+            )
+    return findings
+
+
+def tech_inventory(index: CodeIndex) -> TechInventory:
+    """Return sorted dependency names (excluding scripts) and capability tag counts."""
+    deps = sorted(
+        {dep.name for dep in index.dependencies if dep.section != "scripts"},
+        key=str.lower,
+    )
+    cap_counts = Counter(hit.tag for hit in index.capabilities)
+    return TechInventory(
+        dependencies=deps,
+        capability_counts=dict(sorted(cap_counts.items())),
+    )
