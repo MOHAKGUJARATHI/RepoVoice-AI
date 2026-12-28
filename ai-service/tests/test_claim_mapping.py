@@ -1,4 +1,10 @@
-from app.ingest.claim_mapping import Claim, crosscheck, map_claim_to_code, tech_inventory
+from app.ingest.claim_mapping import (
+    Claim,
+    crosscheck,
+    map_claim_to_code,
+    stem_token,
+    tech_inventory,
+)
 from app.ingest.code_index import build_code_index
 from app.ingest.repo_snapshot import RepoSnapshot, SnapshotFile, SnapshotStats
 from app.ingest.repo_url import RepoRef
@@ -449,3 +455,124 @@ def test_addendum_openai_router_async_handler_and_check_auth() -> None:
     assert gen.resolved_handlers[0].file == "backend/middlewares/auth.js"
     assert gen.resolved_handlers[1].file == "backend/middlewares/auth.js"
     assert ("PUT", "/api/v1/openai/content/:id") in by_route
+
+
+def test_stemming_trial_limit_ranking_and_composite_aliases() -> None:
+    """Tests light stemming, trial-limit ranking over connectDB, MERN/MEAN/MEVN, and MVC."""
+    assert stem_token("limits") == stem_token("limit")
+    assert stem_token("generating") == stem_token("generation") == stem_token("generated")
+    assert stem_token("generate") == stem_token("generation")
+
+    files = [
+        _sf(
+            "backend/package.json",
+            "json",
+            '{"dependencies":{"express":"^4","mongoose":"^8","react":"^18"}}',
+        ),
+        _sf(
+            "backend/utils/connectDB.js",
+            "javascript",
+            "\n".join(
+                [
+                    'const mongoose = require("mongoose");',
+                    "const connectDB = async () => {",
+                    "  return mongoose.connect(process.env.MONGO_URL);",
+                    "};",
+                    "module.exports = connectDB;",
+                ]
+            ),
+        ),
+        _sf(
+            "backend/middlewares/checkApiRequestLimit.js",
+            "javascript",
+            "\n".join(
+                [
+                    "const checkApiRequestLimit = async (req, res, next) => {",
+                    "  if (req.user.apiRequestCount >= req.user.monthlyRequestCount) {",
+                    '    return res.status(403).json({ message: "API request limit reached" });',
+                    "  }",
+                    "  return next();",
+                    "};",
+                    "module.exports = checkApiRequestLimit;",
+                ]
+            ),
+        ),
+        _sf(
+            "backend/routes/openAIRouter.js",
+            "javascript",
+            "\n".join(
+                [
+                    'const express = require("express");',
+                    "const openAIRouter = express.Router();",
+                    'const checkApiRequestLimit = require("../middlewares/checkApiRequestLimit");',
+                    'openAIRouter.post("/generate", checkApiRequestLimit, gen);',
+                    "module.exports = openAIRouter;",
+                ]
+            ),
+        ),
+    ]
+    index = build_code_index(_snapshot(files))
+
+    matches = map_claim_to_code(
+        Claim(
+            id="trial",
+            text="Designed trial subscription with per-user generation limits stored in MongoDB",
+            technologies=["MongoDB"],
+        ),
+        index,
+        top_k=5,
+    )
+    syms = [m.symbol for m in matches if m.route is None]
+    assert "checkApiRequestLimit" in syms
+    if "connectDB" in syms:
+        assert syms.index("checkApiRequestLimit") < syms.index("connectDB")
+
+    # Composite aliases & architecture terms
+    cc = {f.technology: f for f in crosscheck(["MERN", "MEAN", "MEVN", "MVC"], index)}
+    assert cc["MERN"].status == "found"
+    assert cc["MERN"].evidence
+    assert cc["MEAN"].status == "found"  # mongodb + express + node (>=2)
+    assert cc["MVC"].status == "not_detectable"
+
+    small_idx = build_code_index(
+        _snapshot([_sf("src/only.js", "javascript", "export const x = 1;\n")])
+    )
+    missing_mern = crosscheck(["MERN"], small_idx)[0]
+    assert missing_mern.status == "missing"
+    assert missing_mern.confidence == "medium"
+
+
+def test_stripe_heavy_fixture_keeps_limit_middleware_in_top_3() -> None:
+    """IDF downweights common payment words so checkApiRequestLimit stays in top 3."""
+    files = [
+        _sf(
+            "backend/package.json",
+            "json",
+            '{"dependencies":{"express":"^4","mongoose":"^8","stripe":"^14"}}',
+        ),
+        _sf(
+            "backend/middlewares/checkApiRequestLimit.js",
+            "javascript",
+            "function checkApiRequestLimit(req, res, next) {\n  return next();\n}\n",
+        ),
+    ]
+    for i in range(6):
+        files.append(
+            _sf(
+                f"backend/payments/stripeHelper{i}.js",
+                "javascript",
+                f"function stripePaymentAction{i}() {{ return {i}; }}\n",
+            )
+        )
+    idx = build_code_index(_snapshot(files))
+    matches = map_claim_to_code(
+        Claim(
+            id="limit",
+            text="Designed a trial subscription system with per-user generation limits",
+            technologies=["MongoDB"],
+        ),
+        idx,
+        top_k=5,
+    )
+    top3 = [m.symbol for m in matches[:3]]
+    assert "checkApiRequestLimit" in top3

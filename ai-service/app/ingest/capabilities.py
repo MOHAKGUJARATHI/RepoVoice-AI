@@ -239,8 +239,9 @@ CAPABILITY_RULES: tuple[CapabilityRule, ...] = (
     ),
     CapabilityRule(
         tag="queue",
-        packages=frozenset({"bull", "bullmq", "celery"}),
-        imports=frozenset({"bull", "bullmq", "celery"}),
+        packages=frozenset({"bull", "bullmq", "celery", "node-cron", "cron"}),
+        imports=frozenset({"bull", "bullmq", "celery", "node-cron", "cron"}),
+        calls=frozenset({"cron.schedule"}),
     ),
     CapabilityRule(
         tag="file_upload",

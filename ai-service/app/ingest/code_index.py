@@ -55,6 +55,21 @@ _PY_HTTP_METHODS: frozenset[str] = frozenset(
     {"get", "post", "put", "patch", "delete", "options", "head"}
 )
 _JS_EXTENSIONS: tuple[str, ...] = (".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs")
+_CALLBACK_CALLEES: frozenset[str] = frozenset(
+    {"schedule", "setinterval", "settimeout", "listen", "on"}
+)
+
+
+def _is_tracked_callback_callee(fn_text: str) -> bool:
+    lower = fn_text.lower()
+    if lower in ("setinterval", "settimeout", "schedule", "cron.schedule"):
+        return True
+    short = lower.rsplit(".", 1)[-1]
+    return short in _CALLBACK_CALLEES and (
+        "." in lower or short in ("setinterval", "settimeout", "schedule")
+    )
+
+
 _REQ_SPLIT_RE = re.compile(r"[<>=!~;\[\s]")
 _PYPROJECT_DEP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*")
 
@@ -972,6 +987,18 @@ def _index_js_ts_file(
                             )
                         )
 
+                if args_node is not None and _is_tracked_callback_callee(fn_text):
+                    for cb_arg in args_node.named_children:
+                        if cb_arg.type in ("arrow_function", "function_expression"):
+                            _add_symbol(
+                                cb_arg,
+                                f"<callback:{fn_text}@{file_path}:{line}>",
+                                "function",
+                                cb_arg.child_by_field_name("parameters"),
+                                node,
+                            )
+                            break
+
                 if fn_node.type == "member_expression" and args_node is not None:
                     obj_node = fn_node.child_by_field_name("object")
                     prop_node = fn_node.child_by_field_name("property")
@@ -1064,6 +1091,15 @@ def _index_js_ts_file(
                                 h_nodes = arg_nodes[1:]
                                 handlers = [_extract_js_handler_name(a, src) for a in h_nodes]
                                 middleware = handlers[:-1] if len(handlers) > 1 else []
+                                for h_node in h_nodes:
+                                    if h_node.type in ("arrow_function", "function_expression"):
+                                        _add_symbol(
+                                            h_node,
+                                            f"<inline {method.upper()} {first_str}>",
+                                            "function",
+                                            h_node.child_by_field_name("parameters"),
+                                            node,
+                                        )
                                 _record_express_route(
                                     receiver_raw,
                                     method.upper(),
