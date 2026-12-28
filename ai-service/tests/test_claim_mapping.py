@@ -540,3 +540,39 @@ def test_stemming_trial_limit_ranking_and_composite_aliases() -> None:
     missing_mern = crosscheck(["MERN"], small_idx)[0]
     assert missing_mern.status == "missing"
     assert missing_mern.confidence == "medium"
+
+
+def test_stripe_heavy_fixture_keeps_limit_middleware_in_top_3() -> None:
+    """IDF downweights common payment words so checkApiRequestLimit stays in top 3."""
+    files = [
+        _sf(
+            "backend/package.json",
+            "json",
+            '{"dependencies":{"express":"^4","mongoose":"^8","stripe":"^14"}}',
+        ),
+        _sf(
+            "backend/middlewares/checkApiRequestLimit.js",
+            "javascript",
+            "function checkApiRequestLimit(req, res, next) {\n  return next();\n}\n",
+        ),
+    ]
+    for i in range(6):
+        files.append(
+            _sf(
+                f"backend/payments/stripeHelper{i}.js",
+                "javascript",
+                f"function stripePaymentAction{i}() {{ return {i}; }}\n",
+            )
+        )
+    idx = build_code_index(_snapshot(files))
+    matches = map_claim_to_code(
+        Claim(
+            id="limit",
+            text="Designed a trial subscription system with per-user generation limits",
+            technologies=["MongoDB"],
+        ),
+        idx,
+        top_k=5,
+    )
+    top3 = [m.symbol for m in matches[:3]]
+    assert "checkApiRequestLimit" in top3

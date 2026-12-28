@@ -1,5 +1,6 @@
 """Deterministic claim-to-code mapping, technology cross-check, and inventory helpers."""
 
+import math
 import re
 from collections import Counter, defaultdict
 from typing import Literal
@@ -106,7 +107,7 @@ SYNONYMS: dict[str, tuple[str, ...]] = {
     "test": ("jest", "vitest", "pytest", "mocha"),
     "testing": ("jest", "vitest", "pytest", "mocha"),
     "security": ("hmac", "jwt", "bcrypt", "cors", "helmet", "rate_limit"),
-    "ai": ("openai", "gemini", "groq", "anthropic", "llm", "gpt", "model", "generate", "content"),
+    "ai": ("openai", "gemini", "groq", "anthropic", "llm", "gpt", "generate", "content"),
     "trial": ("limit", "quota", "plan", "subscription", "payment", "stripe"),
     "subscription": ("limit", "quota", "plan", "subscription", "payment", "stripe"),
     "plan": ("limit", "quota", "plan", "subscription", "payment", "stripe"),
@@ -133,6 +134,11 @@ WEIGHT_CAPABILITY = 4
 WEIGHT_FILE_CAPABILITY = 1
 WEIGHT_IMPORT = 2
 WEIGHT_COMMENT = 1
+SYNONYM_MULTIPLIER = 0.4
+LITERAL_DISTINCT_BONUS = 2.0
+ROUTE_HANDLER_BONUS = 3.0
+IDF_MIN = 0.5
+IDF_MAX = 3.0
 
 _VERB_TO_METHODS: dict[str, tuple[str, ...]] = {
     "post": ("POST",),
@@ -274,7 +280,7 @@ class CodeMatch(BaseModel):
     route: str | None = None
     start_line: int
     end_line: int
-    score: int
+    score: float
     reasons: list[str]
 
 
@@ -394,25 +400,76 @@ def _claim_methods(claim: Claim) -> set[str]:
     return methods
 
 
+def _strip_ext(file_path: str) -> str:
+    base, dot, ext = file_path.rpartition(".")
+    if dot and "/" not in ext and len(ext) <= 4:
+        return base
+    return file_path
+
+
+def _compute_idf_weights(index: CodeIndex) -> dict[str, float]:
+    """Compute capped IDF weights over symbols + routes (rare tokens higher, common lower)."""
+    doc_freq: Counter[str] = Counter()
+    total_docs = 0
+    for sym in index.symbols:
+        total_docs += 1
+        doc_tokens = tokenize(_strip_ext(sym.file)) | tokenize(sym.name)
+        for tok in doc_tokens:
+            doc_freq[tok] += 1
+    for route in index.routes:
+        if route.method.upper() == "USE" and route.resolved:
+            continue
+        total_docs += 1
+        doc_tokens = tokenize(_strip_ext(route.file)) | tokenize(route.full_path or route.path)
+        for tok in doc_tokens:
+            doc_freq[tok] += 1
+    denom = max(1, total_docs)
+    return {
+        tok: min(IDF_MAX, max(IDF_MIN, math.log((denom + 1) / (df + 1)) + 1.0))
+        for tok, df in doc_freq.items()
+    }
+
+
+def _weighted_token_score(
+    matched_tokens: set[str],
+    literal_tokens: set[str],
+    idf_map: dict[str, float],
+    field_weight: float,
+) -> float:
+    total = 0.0
+    for tok in matched_tokens:
+        mult = 1.0 if tok in literal_tokens else SYNONYM_MULTIPLIER
+        total += mult * idf_map.get(tok, IDF_MAX) * field_weight
+    return total
+
+
 def map_claim_to_code(
     claim: Claim,
     index: CodeIndex,
     top_k: int = 5,
 ) -> list[CodeMatch]:
-    """Deterministically rank symbols, routes, and files in index matching a Claim."""
-    base_tokens = tokenize(claim.text)
+    """Deterministically rank symbols, routes, and files using literal/synonym + IDF scoring."""
+    literal_tokens = tokenize(claim.text)
     for tech in claim.technologies:
-        base_tokens.update(tokenize(tech))
-    query_tokens = expand_tokens(base_tokens)
+        literal_tokens.update(tokenize(tech))
+    query_tokens = expand_tokens(literal_tokens)
     if not query_tokens:
         return []
 
+    idf_map = _compute_idf_weights(index)
     implied_methods = _claim_methods(claim)
     claimed_caps = {
         TECH_TO_CAPABILITY[t.strip().lower()]
         for t in claim.technologies
         if t.strip().lower() in TECH_TO_CAPABILITY
     }
+
+    # Entry-point bonus for symbols registered as resolved route handlers.
+    route_handler_keys: set[tuple[str, str]] = set()
+    for route in index.routes:
+        for rh in route.resolved_handlers:
+            if rh.role == "handler" and rh.resolved and rh.file and rh.symbol:
+                route_handler_keys.add((rh.file, rh.symbol))
 
     symbols_by_file: dict[str, list[SymbolEntry]] = defaultdict(list)
     for sym in index.symbols:
@@ -451,17 +508,20 @@ def map_claim_to_code(
     seen_files_with_match: set[str] = set()
 
     for sym in index.symbols:
-        score = 0
+        score = 0.0
         reasons: list[str] = []
+        distinct_literal_hits: set[str] = set()
 
-        path_hits = tokenize(sym.file) & query_tokens
+        path_hits = tokenize(_strip_ext(sym.file)) & query_tokens
         if path_hits:
-            score += len(path_hits) * WEIGHT_PATH
+            score += _weighted_token_score(path_hits, literal_tokens, idf_map, WEIGHT_PATH)
+            distinct_literal_hits.update(path_hits & literal_tokens)
             reasons.append(f"path:{','.join(sorted(path_hits))}")
 
         sym_hits = tokenize(sym.name) & query_tokens
         if sym_hits:
-            score += len(sym_hits) * WEIGHT_SYMBOL
+            score += _weighted_token_score(sym_hits, literal_tokens, idf_map, WEIGHT_SYMBOL)
+            distinct_literal_hits.update(sym_hits & literal_tokens)
             reasons.append(f"symbol:{','.join(sorted(sym_hits))}")
 
         sym_key = (sym.file, sym.name, sym.start_line, sym.end_line)
@@ -469,6 +529,8 @@ def map_claim_to_code(
         body_tags = sorted({h.tag.lower() for h in sym_body_hits})
         if body_tags:
             score += len(body_tags) * WEIGHT_CAPABILITY
+            for btag in body_tags:
+                distinct_literal_hits.update(tokenize(btag) & literal_tokens)
             reasons.append(f"capability:{','.join(body_tags)}")
             ev_lines = sorted({f"{h.file}:{h.line}" for h in sym_body_hits})
             reasons.append(f"evidence_lines:{','.join(ev_lines)}")
@@ -487,18 +549,24 @@ def map_claim_to_code(
             reasons.append(f"file_capability:{','.join(unowned_file_tags)}")
 
         imp_hits = imports_by_file.get(sym.file, set()) & query_tokens
-        # Avoid leaking a file's library import boost onto symbols that lack its body evidence.
-        if imp_hits and not (
-            not body_tags and file_tags_with_body_hit.get(sym.file)
-        ):
-            score += len(imp_hits) * WEIGHT_IMPORT
+        if imp_hits and not (not body_tags and file_tags_with_body_hit.get(sym.file)):
+            score += _weighted_token_score(imp_hits, literal_tokens, idf_map, WEIGHT_IMPORT)
             reasons.append(f"import:{','.join(sorted(imp_hits))}")
 
         if sym.comment:
             cmt_hits = tokenize(sym.comment) & query_tokens
             if cmt_hits:
-                score += len(cmt_hits) * WEIGHT_COMMENT
+                score += _weighted_token_score(cmt_hits, literal_tokens, idf_map, WEIGHT_COMMENT)
+                distinct_literal_hits.update(cmt_hits & literal_tokens)
                 reasons.append(f"comment:{','.join(sorted(cmt_hits))}")
+
+        if distinct_literal_hits:
+            score += len(distinct_literal_hits) * LITERAL_DISTINCT_BONUS
+            reasons.append(f"literal:{','.join(sorted(distinct_literal_hits))}")
+
+        if score > 0 and (sym.file, sym.name) in route_handler_keys:
+            score += ROUTE_HANDLER_BONUS
+            reasons.append("route_handler")
 
         if score > 0:
             seen_files_with_match.add(sym.file)
@@ -508,7 +576,7 @@ def map_claim_to_code(
                     symbol=sym.name,
                     start_line=sym.start_line,
                     end_line=sym.end_line,
-                    score=score,
+                    score=round(score, 2),
                     reasons=reasons,
                 )
             )
@@ -521,8 +589,12 @@ def map_claim_to_code(
         route_hits = tokenize(full_path) & query_tokens
         if not route_hits:
             continue
-        score = len(route_hits) * WEIGHT_ROUTE
+        score = _weighted_token_score(route_hits, literal_tokens, idf_map, WEIGHT_ROUTE)
+        lit_hits = sorted(route_hits & literal_tokens)
         reasons = [f"route:{','.join(sorted(route_hits))}"]
+        if lit_hits:
+            score += len(lit_hits) * LITERAL_DISTINCT_BONUS
+            reasons.append(f"literal:{','.join(lit_hits)}")
         if route.method.upper() in implied_methods:
             score += WEIGHT_METHOD
             reasons.append(f"method:{route.method.upper()}")
@@ -537,7 +609,7 @@ def map_claim_to_code(
                 route=f"{route.method.upper()} {full_path}",
                 start_line=route.line,
                 end_line=route.line,
-                score=score,
+                score=round(score, 2),
                 reasons=reasons,
             )
         )
@@ -547,11 +619,11 @@ def map_claim_to_code(
     for file_path in sorted(candidate_files):
         if file_path in seen_files_with_match:
             continue
-        score = 0
+        score = 0.0
         reasons = []
-        path_hits = tokenize(file_path) & query_tokens
+        path_hits = tokenize(_strip_ext(file_path)) & query_tokens
         if path_hits:
-            score += len(path_hits) * WEIGHT_PATH
+            score += _weighted_token_score(path_hits, literal_tokens, idf_map, WEIGHT_PATH)
             reasons.append(f"path:{','.join(sorted(path_hits))}")
         cap_hits_for_file = file_cap_hits.get(file_path, [])
         if cap_hits_for_file:
@@ -562,7 +634,7 @@ def map_claim_to_code(
             reasons.append(f"evidence_lines:{','.join(ev_lines)}")
         imp_hits = imports_by_file.get(file_path, set()) & query_tokens
         if imp_hits:
-            score += len(imp_hits) * WEIGHT_IMPORT
+            score += _weighted_token_score(imp_hits, literal_tokens, idf_map, WEIGHT_IMPORT)
             reasons.append(f"import:{','.join(sorted(imp_hits))}")
         if score > 0:
             matches.append(
@@ -571,7 +643,7 @@ def map_claim_to_code(
                     symbol=None,
                     start_line=1,
                     end_line=1,
-                    score=score,
+                    score=round(score, 2),
                     reasons=reasons,
                 )
             )
