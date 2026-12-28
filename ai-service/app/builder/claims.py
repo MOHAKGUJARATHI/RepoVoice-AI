@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 
 from pydantic import BaseModel, ConfigDict
 
@@ -215,12 +216,32 @@ def _norm_text(value: str) -> str:
     return " ".join(_NON_ALNUM_RE.sub(" ", value.lower()).split())
 
 
+_DASH_TRANSLATE = str.maketrans(
+    {
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+    }
+)
+
+
+def normalize_llm_text(value: str) -> str:
+    """Normalize NFKC, Unicode dashes/quotes, and collapse whitespace."""
+    normalized = unicodedata.normalize("NFKC", value).translate(_DASH_TRANSLATE)
+    return " ".join(normalized.split())
+
+
 def normalize_for_quote(value: str) -> str:
     """Normalize text for verbatim quote matching (case, whitespace, bullets, hyphenation)."""
-    cleaned = value.replace("\u00ad", "")
+    cleaned = normalize_llm_text(value.replace("\u00ad", ""))
     cleaned = _LINE_HYPHEN_RE.sub("", cleaned)
     cleaned = _BULLET_CHARS_RE.sub(" ", cleaned)
-    # Strip leading bullet hyphens on lines and normalize punctuation-adjacent spaces.
     lines = [re.sub(r"^\s*[-*]\s+", "", line) for line in cleaned.splitlines()]
     joined = " ".join(lines).lower()
     joined = re.sub(r"(?<=[a-z])-\s+(?=[a-z])", "", joined)
@@ -304,18 +325,19 @@ def validate_and_filter_claims(
     next_claim_idx = 1
 
     for proj in raw_projects:
-        if _contains_injection(proj.name) or _contains_injection(proj.summary):
+        proj_name = normalize_llm_text(proj.name)
+        summary = normalize_llm_text(proj.summary)
+        if _contains_injection(proj_name) or _contains_injection(summary):
             stats.injection_dropped += 1
             continue
 
-        summary = proj.summary.strip()
         if len(summary) > MAX_PROJECT_SUMMARY_CHARS:
             summary = summary[:MAX_PROJECT_SUMMARY_CHARS].rstrip()
             stats.truncated_items += 1
 
         validated_tech_quote: str | None = None
         if proj.tech_line_quote is not None and proj.tech_line_quote.strip():
-            tq = proj.tech_line_quote.strip()
+            tq = normalize_llm_text(proj.tech_line_quote)
             if _contains_injection(tq):
                 stats.injection_dropped += 1
             elif len(tq) > MAX_QUOTE_CHARS:
@@ -334,8 +356,8 @@ def validate_and_filter_claims(
         kept_claims: list[ResumeClaim] = []
         valid_claim_quotes: list[str] = []
         for claim in raw_proj_claims:
-            c_text = claim.text.strip()
-            c_quote = claim.quote.strip()
+            c_text = normalize_llm_text(claim.text)
+            c_quote = normalize_llm_text(claim.quote)
             if not c_text:
                 continue
             if _contains_injection(c_text) or _contains_injection(c_quote):
@@ -358,7 +380,7 @@ def validate_and_filter_claims(
             c_techs: list[str] = []
             seen_ct: set[str] = set()
             for tech in claim.technologies:
-                t_clean = tech.strip()
+                t_clean = normalize_llm_text(tech)
                 if not t_clean:
                     continue
                 if _contains_injection(t_clean):
@@ -390,7 +412,7 @@ def validate_and_filter_claims(
 
         # A project's technologies MUST appear in its name, validated tech_line_quote,
         # or union of its valid claim quotes — NEVER pulled from the Skills section.
-        project_scope_parts = [proj.name, *valid_claim_quotes]
+        project_scope_parts = [proj_name, *valid_claim_quotes]
         if validated_tech_quote is not None:
             project_scope_parts.append(validated_tech_quote)
         project_scope = " ".join(project_scope_parts)
@@ -403,7 +425,7 @@ def validate_and_filter_claims(
         kept_techs: list[str] = []
         seen_techs: set[str] = set()
         for tech in raw_techs:
-            t_clean = tech.strip()
+            t_clean = normalize_llm_text(tech)
             if not t_clean:
                 continue
             if _contains_injection(t_clean):
@@ -420,7 +442,7 @@ def validate_and_filter_claims(
 
         kept_projects.append(
             ResumeProject(
-                name=proj.name.strip(),
+                name=proj_name,
                 summary=summary,
                 tech_line_quote=validated_tech_quote,
                 technologies=kept_techs,
@@ -431,7 +453,7 @@ def validate_and_filter_claims(
     kept_skills_tech: list[str] = []
     seen_skills: set[str] = set()
     for skill in raw_claims.skills_technical:
-        s_clean = skill.strip()
+        s_clean = normalize_llm_text(skill)
         if not s_clean:
             continue
         if _contains_injection(s_clean):
@@ -446,14 +468,14 @@ def validate_and_filter_claims(
             kept_skills_tech.append(s_clean)
 
     kept_langs = [
-        s.strip()
+        cleaned
         for s in raw_claims.languages_spoken
-        if s.strip() and not _contains_injection(s)
+        if (cleaned := normalize_llm_text(s)) and not _contains_injection(cleaned)
     ]
     kept_soft = [
-        s.strip()
+        cleaned
         for s in raw_claims.soft_skills
-        if s.strip() and not _contains_injection(s)
+        if (cleaned := normalize_llm_text(s)) and not _contains_injection(cleaned)
     ]
 
     stats.projects_kept = len(kept_projects)

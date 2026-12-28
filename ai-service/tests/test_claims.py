@@ -173,3 +173,43 @@ async def test_extract_claims_wraps_untrusted_and_logs_counts_only(
     failing = _FakeLlm(err=BuilderLlmError("invalid json", provider="fake", invalid_json=True))
     with pytest.raises(ClaimExtractionError):
         await extract_claims_with_stats(secret_resume, failing, Settings())
+
+
+def test_normalize_llm_text_non_breaking_hyphens_and_curly_quotes() -> None:
+    """Replaces Unicode hyphens U+2010..U+2014 and curly quotes before validation/storage."""
+    from app.builder.claims import normalize_llm_text
+
+    assert normalize_llm_text("full\u2011stack") == "full-stack"
+    assert normalize_llm_text("real\u2011time") == "real-time"
+    assert normalize_llm_text("per\u2011user") == "per-user"
+    assert normalize_llm_text("\u201cHello\u201d  \u2018world\u2019") == '"Hello" \'world\''
+
+    resume = (
+        "Built a full-stack real-time app with per-user limits tracked in MongoDB."
+    )
+    raw = ResumeClaims(
+        projects=[
+            ResumeProject(
+                name="Demo\u2011App",
+                summary="A full\u2011stack   real\u2013time app.",
+                technologies=["MongoDB"],
+                claims=[
+                    ResumeClaim(
+                        id="c1",
+                        text="Built a full\u2011stack app with per\u2011user limits.",
+                        quote=(
+                            "Built a full\u2011stack real\u2011time app with per\u2011user limits"
+                        ),
+                        technologies=["MongoDB"],
+                    )
+                ],
+            )
+        ]
+    )
+    cleaned, stats = validate_and_filter_claims(raw, resume)
+    assert stats.claims_kept == 1
+    assert cleaned.projects[0].name == "Demo-App"
+    assert cleaned.projects[0].summary == "A full-stack real-time app."
+    assert cleaned.projects[0].claims[0].text == "Built a full-stack app with per-user limits."
+    assert "-" in cleaned.projects[0].claims[0].quote
+    assert "\u2011" not in cleaned.projects[0].claims[0].quote

@@ -124,6 +124,7 @@ def test_plan_nodes_github_mode_rules_and_determinism() -> None:
     seen_keys: set[tuple[str, str]] = set()
     for cp in code_plans:
         ev = cp.evidence[0]
+        assert ev.symbol is not None
         file_counts[ev.file] = file_counts.get(ev.file, 0) + 1
         key = (ev.file, ev.symbol or ev.route or str(ev.start_line))
         assert key not in seen_keys
@@ -131,8 +132,8 @@ def test_plan_nodes_github_mode_rules_and_determinism() -> None:
     assert all(cnt <= 2 for cnt in file_counts.values())
 
 
-def test_discovery_plans_and_near_duplicate_suppression() -> None:
-    """Adds discovery plans for uncovered high-value caps and skips near-duplicate symbols."""
+def test_discovery_picks_cron_callback_and_auth_middleware_with_topics() -> None:
+    """Discovery plans pick symbol-enclosed cron callback and auth middleware with topics."""
     assert symbol_name_overlap("generateWithOpenAI", "generateWithOpenAICompatible") > 0.6
     idx = _build_index(
         [
@@ -142,37 +143,25 @@ def test_discovery_plans_and_near_duplicate_suppression() -> None:
                 '{"dependencies":{"express":"^4","jsonwebtoken":"^9","node-cron":"^3","cors":"^2"}}',
             ),
             (
-                "src/auth.js",
-                "javascript",
-                "\n".join(
-                    [
-                        'const jwt = require("jsonwebtoken");',
-                        "function loginUser(req, res) {",
-                        "  return jwt.sign({ id: 1 }, process.env.JWT_SECRET);",
-                        "}",
-                    ]
-                ),
-            ),
-            (
                 "src/jobs.js",
                 "javascript",
                 "\n".join(
                     [
                         'const cron = require("node-cron");',
-                        "function startCronJob() {",
-                        "  return cron.schedule('* * * * *', () => {});",
-                        "}",
+                        'cron.schedule("0 * * * *", async () => {',
+                        '  return cron.schedule("0 0 * * *", () => {});',
+                        "});",
                     ]
                 ),
             ),
             (
-                "src/server.js",
+                "src/auth.js",
                 "javascript",
                 "\n".join(
                     [
-                        'const cors = require("cors");',
-                        "function configureCors(app) {",
-                        "  return app.use(cors());",
+                        'const jwt = require("jsonwebtoken");',
+                        "function requireAuth(req, res, next) {",
+                        "  return jwt.verify(req.token, process.env.JWT_SECRET);",
                         "}",
                     ]
                 ),
@@ -183,26 +172,43 @@ def test_discovery_plans_and_near_duplicate_suppression() -> None:
         projects=[
             ResumeProject(
                 name="App",
-                summary="JWT auth.",
-                technologies=["JWT"],
-                claims=[
-                    ResumeClaim(
-                        id="c1",
-                        text="Added JWT login authentication.",
-                        technologies=["JWT"],
-                    )
-                ],
+                summary="API app.",
+                technologies=[],
+                claims=[],
             )
         ]
     )
     sel = select_project(rc, None, idx)
     plans = plan_nodes(sel, idx, Settings(graph_max_nodes=6, graph_max_claims=8))
-    assert len(plans) <= 6
     disc = [p for p in plans if p.source == "discovery"]
-    assert disc
-    disc_tags = {t for p in disc for t in p.technologies}
-    assert "queue" in disc_tags
-    assert "jwt" not in disc_tags  # Already covered by claim c1!
+    assert len(disc) == 2
+    by_tag = {p.technologies[0]: p for p in disc}
+    assert by_tag["queue"].topic == "scheduled job"
+    assert by_tag["queue"].evidence[0].symbol is not None
+    assert "cron.schedule" in by_tag["queue"].evidence[0].symbol
+    assert by_tag["jwt"].topic == "auth middleware"
+    assert by_tag["jwt"].evidence[0].symbol == "requireAuth"
+
+
+def test_discovery_excludes_cors_only_repo() -> None:
+    """A cors-only repo produces zero discovery plans."""
+    idx = _build_index(
+        [
+            ("package.json", "json", '{"dependencies":{"express":"^4","cors":"^2"}}'),
+            (
+                "src/server.js",
+                "javascript",
+                'const cors = require("cors");\nfunction setup(app) { return app.use(cors()); }\n',
+            ),
+        ]
+    )
+    sel = select_project(
+        ResumeClaims(projects=[ResumeProject(name="App", summary="Web app.")]),
+        None,
+        idx,
+    )
+    plans = plan_nodes(sel, idx, Settings(graph_max_nodes=6))
+    assert [p for p in plans if p.source == "discovery"] == []
 
 
 def test_plan_nodes_resume_only_mode() -> None:

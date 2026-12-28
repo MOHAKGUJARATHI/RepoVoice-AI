@@ -38,17 +38,19 @@ HIGH_VALUE_CAPABILITIES: frozenset[str] = frozenset(
         "stripe",
     }
 )
-DISCOVERY_CAPABILITY_PRIORITY: tuple[str, ...] = (
-    "stripe",
-    "webhook",
-    "hmac_signature",
-    "rate_limit",
-    "queue",
-    "file_upload",
-    "redis",
-    "jwt",
-    "cors",
-    "helmet",
+DISCOVERY_PRIORITY_TOPICS: tuple[tuple[str, str], ...] = (
+    ("webhook", "payment webhook"),
+    ("hmac_signature", "webhook signature verification"),
+    ("queue", "scheduled job"),
+    ("rate_limit", "rate limiting"),
+    ("file_upload", "file upload"),
+    ("redis", "redis caching"),
+    ("jwt", "auth middleware"),
+    ("error_middleware", "error-handling middleware"),
+    ("stripe", "payment integration"),
+)
+EXCLUDED_DISCOVERY_TAGS: frozenset[str] = frozenset(
+    {"cors", "helmet", "express", "react_hooks", "dotenv", "tests", "docker", "ci"}
 )
 MAX_CROSS_CHECK_NODES = 2
 MAX_DISCOVERY_NODES = 2
@@ -77,6 +79,7 @@ class NodePlan(BaseModel):
     plan_id: str
     node_type: Literal["overview", "code", "claim", "cross_check"]
     source: Literal["overview", "cross_check", "claim", "discovery"] = "claim"
+    topic: str | None = None
     claim: ResumeClaim | None = None
     technologies: list[str] = []
     evidence: list[EvidenceBundle] = []
@@ -86,7 +89,7 @@ class NodePlan(BaseModel):
 
 @dataclass(frozen=True)
 class _CodeCandidate:
-    rank_score: int
+    rank_score: float
     claim: ResumeClaim
     bundle: EvidenceBundle
     dedupe_key: tuple[str, str]
@@ -167,8 +170,8 @@ def _high_value_cap_bonus(match: CodeMatch, index: CodeIndex) -> int:
     return len(tags_hit) * 3
 
 
-def _score_code_candidate(match: CodeMatch, index: CodeIndex) -> int:
-    score = match.score
+def _score_code_candidate(match: CodeMatch, index: CodeIndex) -> float:
+    score = float(match.score)
     if any(r.startswith("evidence_lines:") for r in match.reasons):
         score += 4
     if _route_has_middleware(match, index):
@@ -233,6 +236,21 @@ def _enclosing_symbol(file_path: str, line: int, index: CodeIndex) -> SymbolEntr
     return matches[0]
 
 
+def _find_error_middleware_symbol(index: CodeIndex) -> SymbolEntry | None:
+    """Find Express 4-arg error middleware (err, req, res, next) or *error*handler* symbols."""
+    candidates: list[SymbolEntry] = []
+    for sym in index.symbols:
+        lower = sym.name.lower()
+        is_named_err = "error" in lower and ("handler" in lower or "middleware" in lower)
+        is_four_arg = len(sym.params) == 4 and any(
+            p.lower() in ("err", "error") for p in sym.params[:1]
+        )
+        if is_named_err or is_four_arg:
+            candidates.append(sym)
+    candidates.sort(key=lambda s: (s.file, s.start_line, s.name))
+    return candidates[0] if candidates else None
+
+
 def _build_discovery_plans(
     covered_tags: set[str],
     chosen_bundles: list[EvidenceBundle],
@@ -243,21 +261,41 @@ def _build_discovery_plans(
     local_chosen = list(chosen_bundles)
     local_counts = dict(per_file_counts)
 
-    for cap_tag in DISCOVERY_CAPABILITY_PRIORITY:
+    for cap_tag, topic_hint in DISCOVERY_PRIORITY_TOPICS:
         if len(discovery) >= MAX_DISCOVERY_NODES:
             break
-        if cap_tag in covered_tags:
+        if cap_tag in EXCLUDED_DISCOVERY_TAGS or cap_tag in covered_tags:
             continue
-        cap_hits = [
-            h
-            for h in index.capabilities
-            if h.tag.lower() == cap_tag and h.evidence_kind in ("call", "import")
-        ]
-        cap_hits.sort(key=lambda h: (0 if h.evidence_kind == "call" else 1, h.file, h.line))
+
         picked_bundle: EvidenceBundle | None = None
-        for hit in cap_hits:
-            sym = _enclosing_symbol(hit.file, hit.line, index)
-            if sym is not None:
+        if cap_tag == "error_middleware":
+            err_sym = _find_error_middleware_symbol(index)
+            if err_sym is not None and local_counts.get(err_sym.file, 0) < MAX_CODE_NODES_PER_FILE:
+                cand = EvidenceBundle(
+                    file=err_sym.file,
+                    symbol=err_sym.name,
+                    start_line=err_sym.start_line,
+                    end_line=err_sym.end_line,
+                    snippet=_cap_snippet(err_sym.snippet),
+                    route=None,
+                    reasons=[
+                        "discovery:error_middleware",
+                        f"evidence_lines:{err_sym.file}:{err_sym.start_line}",
+                    ],
+                )
+                if not _is_near_duplicate(cand, local_chosen):
+                    picked_bundle = cand
+        else:
+            cap_hits = [
+                h
+                for h in index.capabilities
+                if h.tag.lower() == cap_tag and h.evidence_kind in ("call", "import")
+            ]
+            cap_hits.sort(key=lambda h: (0 if h.evidence_kind == "call" else 1, h.file, h.line))
+            for hit in cap_hits:
+                sym = _enclosing_symbol(hit.file, hit.line, index)
+                if sym is None:
+                    continue
                 if local_counts.get(sym.file, 0) >= MAX_CODE_NODES_PER_FILE:
                     continue
                 cand = EvidenceBundle(
@@ -275,28 +313,7 @@ def _build_discovery_plans(
                 if not _is_near_duplicate(cand, local_chosen):
                     picked_bundle = cand
                     break
-        # Fall back to top-level call site when no enclosing symbol exists (e.g. server.js).
-        if picked_bundle is None:
-            for hit in cap_hits:
-                if hit.evidence_kind != "call":
-                    continue
-                if local_counts.get(hit.file, 0) >= MAX_CODE_NODES_PER_FILE:
-                    continue
-                cand = EvidenceBundle(
-                    file=hit.file,
-                    symbol=None,
-                    start_line=hit.line,
-                    end_line=hit.line,
-                    snippet="",
-                    route=None,
-                    reasons=[
-                        f"discovery:{cap_tag}",
-                        f"evidence_lines:{hit.file}:{hit.line}",
-                    ],
-                )
-                if not _is_near_duplicate(cand, local_chosen):
-                    picked_bundle = cand
-                    break
+
         if picked_bundle is not None:
             local_chosen.append(picked_bundle)
             local_counts[picked_bundle.file] = local_counts.get(picked_bundle.file, 0) + 1
@@ -306,6 +323,7 @@ def _build_discovery_plans(
                     plan_id="",
                     node_type="code",
                     source="discovery",
+                    topic=topic_hint,
                     claim=None,
                     technologies=[cap_tag],
                     evidence=[picked_bundle],
@@ -384,6 +402,8 @@ def plan_nodes(
             unmatched_claims.append(claim)
         else:
             for match in matches:
+                if match.symbol is None and match.route is None:
+                    continue
                 bundle = EvidenceBundle(
                     file=match.file,
                     symbol=match.symbol,
@@ -473,7 +493,7 @@ def plan_nodes(
                 technologies=list(cand.claim.technologies),
                 evidence=[cand.bundle],
                 finding=None,
-                priority=cand.rank_score,
+                priority=round(cand.rank_score),
             )
         )
 
@@ -495,7 +515,7 @@ def plan_nodes(
                 technologies=list(cand.claim.technologies),
                 evidence=[cand.bundle],
                 finding=None,
-                priority=cand.rank_score,
+                priority=round(cand.rank_score),
             )
         )
 

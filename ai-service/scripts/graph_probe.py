@@ -68,24 +68,30 @@ def _print_plan(plans: list[NodePlan]) -> None:
             if plan.finding
             else ""
         )
+        topic_str = f' topic="{plan.topic}"' if plan.topic else ""
         print(
             f"  {plan.plan_id:<3} type={plan.node_type:<11} src={plan.source:<11} "
-            f"prio={plan.priority:<4} claim={cid:<4} techs=[{techs}] ev=[{ev_str}]{gap_str}"
+            f"prio={plan.priority:<4} claim={cid:<4} techs=[{techs}] "
+            f"ev=[{ev_str}]{gap_str}{topic_str}"
         )
 
 
-def _print_trial_limit_matches(index: CodeIndex | None) -> None:
+def _print_selected_claim_matches(
+    index: CodeIndex | None,
+    claims: list[tuple[str, str, list[str]]],
+) -> None:
     if index is None:
         return
-    matches = map_claim_to_code(
-        Claim(id="trial", text=_TRIAL_LIMIT_CLAIM, technologies=["MongoDB"]),
-        index,
-        top_k=5,
-    )
-    print(f'\ntop_5_matches: "{_TRIAL_LIMIT_CLAIM}"')
-    for m in matches:
-        target = m.route or (m.symbol or "<file>")
-        print(f"  {m.file}:{m.start_line} {target} score={m.score} reasons={m.reasons}")
+    for cid, text, techs in claims:
+        matches = map_claim_to_code(
+            Claim(id=cid, text=text, technologies=techs),
+            index,
+            top_k=5,
+        )
+        print(f'\ntop_5_matches [{cid}]: "{text}"')
+        for m in matches:
+            target = m.route or (m.symbol or "<file>")
+            print(f"  {m.file}:{m.start_line} {target} score={m.score} reasons={m.reasons}")
 
 
 def _strip_snippets(plans: list[NodePlan]) -> list[dict[str, object]]:
@@ -198,7 +204,10 @@ async def _run(args: argparse.Namespace) -> int:
         )
         plans = plan_nodes(selection, index, settings)
         _print_plan(plans)
-        _print_trial_limit_matches(index)
+        _print_selected_claim_matches(
+            index,
+            [(c.id, c.text, c.technologies) for c in selection.claims],
+        )
         return 0
 
     sys_prompt = CLAIM_EXTRACTION_SYSTEM_PROMPT
@@ -231,7 +240,10 @@ async def _run(args: argparse.Namespace) -> int:
         )
         plans = plan_nodes(selection, index, settings)
         _print_plan(plans)
-        _print_trial_limit_matches(index)
+        _print_selected_claim_matches(
+            index,
+            [("trial", _TRIAL_LIMIT_CLAIM, ["MongoDB"])],
+        )
         return 0
 
     async with httpx.AsyncClient() as client:
@@ -287,7 +299,10 @@ async def _run(args: argparse.Namespace) -> int:
     )
     plans = plan_nodes(selection, index, settings)
     _print_plan(plans)
-    _print_trial_limit_matches(index)
+    _print_selected_claim_matches(
+        index,
+        [(c.id, c.text, c.technologies) for c in selection.claims],
+    )
 
     if args.save:
         Path(args.save).parent.mkdir(parents=True, exist_ok=True)
