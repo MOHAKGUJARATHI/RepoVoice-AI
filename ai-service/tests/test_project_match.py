@@ -65,7 +65,7 @@ def _claims() -> ResumeClaims:
                 ],
             ),
         ],
-        skills=["React", "Stripe"],
+        skills_technical=["React", "Stripe"],
     )
 
 
