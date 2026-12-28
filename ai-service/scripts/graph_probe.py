@@ -1,4 +1,4 @@
-"""CLI probe for T3.3a: PII redaction, claim extraction, project matching, and node planning."""
+"""CLI probe for T3.3a: PII redaction, claim extraction, matching, and node planning."""
 
 from __future__ import annotations
 
@@ -21,17 +21,23 @@ from app.builder.claims import (  # noqa: E402
     ResumeClaims,
     build_claim_extraction_user_prompt,
     extract_claims_with_stats,
+    validate_and_filter_claims,
 )
 from app.builder.llm import BudgetExceededError, build_llm_chain  # noqa: E402
 from app.builder.planning import NodePlan, plan_nodes  # noqa: E402
 from app.builder.project_match import select_project  # noqa: E402
 from app.builder.resume_text import redact_resume_pii_with_stats  # noqa: E402
 from app.config import get_settings  # noqa: E402
+from app.ingest.claim_mapping import Claim, map_claim_to_code  # noqa: E402
 from app.ingest.code_index import CodeIndex, build_code_index  # noqa: E402
 from app.ingest.repo_cloner import RepoIngestError  # noqa: E402
 from app.ingest.repo_snapshot import RepoSnapshot, build_snapshot  # noqa: E402
 from app.ingest.repo_url import InvalidRepoUrlError, RepoRef  # noqa: E402
 from app.ingest.resume_parser import ResumeValidationError, scan_resume  # noqa: E402
+
+_TRIAL_LIMIT_CLAIM = (
+    "Designed trial subscription with per-user generation limits stored in MongoDB"
+)
 
 
 def _extract_readme_title(snapshot: RepoSnapshot) -> str | None:
@@ -63,9 +69,23 @@ def _print_plan(plans: list[NodePlan]) -> None:
             else ""
         )
         print(
-            f"  {plan.plan_id:<3} type={plan.node_type:<11} prio={plan.priority:<4} "
-            f"claim={cid:<4} techs=[{techs}] ev=[{ev_str}]{gap_str}"
+            f"  {plan.plan_id:<3} type={plan.node_type:<11} src={plan.source:<11} "
+            f"prio={plan.priority:<4} claim={cid:<4} techs=[{techs}] ev=[{ev_str}]{gap_str}"
         )
+
+
+def _print_trial_limit_matches(index: CodeIndex | None) -> None:
+    if index is None:
+        return
+    matches = map_claim_to_code(
+        Claim(id="trial", text=_TRIAL_LIMIT_CLAIM, technologies=["MongoDB"]),
+        index,
+        top_k=5,
+    )
+    print(f'\ntop_5_matches: "{_TRIAL_LIMIT_CLAIM}"')
+    for m in matches:
+        target = m.route or (m.symbol or "<file>")
+        print(f"  {m.file}:{m.start_line} {target} score={m.score} reasons={m.reasons}")
 
 
 def _strip_snippets(plans: list[NodePlan]) -> list[dict[str, object]]:
@@ -79,6 +99,16 @@ def _strip_snippets(plans: list[NodePlan]) -> list[dict[str, object]]:
                     cast(dict[str, object], ev)["snippet"] = ""
         out.append(data)
     return out
+
+
+def _load_claims_json(path: Path) -> ResumeClaims:
+    raw_obj = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    if isinstance(raw_obj, dict):
+        raw_dict = cast(dict[str, object], raw_obj)
+        if "claims" in raw_dict and isinstance(raw_dict["claims"], dict):
+            return ResumeClaims.model_validate(raw_dict["claims"])
+        return ResumeClaims.model_validate(raw_dict)
+    raise ValueError("Invalid claims JSON payload")
 
 
 async def _run(args: argparse.Namespace) -> int:
@@ -123,6 +153,54 @@ async def _run(args: argparse.Namespace) -> int:
             f"caps={index.stats.capability_count}"
         )
 
+    if args.claims_json:
+        claims_path = Path(args.claims_json)
+        if not claims_path.is_file():
+            print("error: claims JSON file not found")
+            return 1
+        loaded = _load_claims_json(claims_path)
+        rc, st = validate_and_filter_claims(loaded, redacted.text)
+        print(f"\nclaims_loaded: path={args.claims_json} (0 LLM calls)")
+        print(
+            f"drop_stats: projects={st.projects_kept} claims={st.claims_kept} "
+            f"skills_tech={st.skills_technical_kept} langs={st.languages_spoken_count} "
+            f"soft={st.soft_skills_count} techs_dropped={st.techs_dropped_ungrounded} "
+            f"claim_techs_dropped={st.claim_techs_dropped_not_in_quote} "
+            f"proj_techs_dropped={st.project_techs_dropped_not_in_quotes} "
+            f"bad_quotes={st.claims_dropped_bad_quote} "
+            f"claims_dropped={st.claims_dropped_ungrounded} "
+            f"injection_dropped={st.injection_dropped} truncated={st.truncated_items}"
+        )
+        print(f"\nskills_technical ({len(rc.skills_technical)}): {', '.join(rc.skills_technical)}")
+        print(f"languages_spoken ({len(rc.languages_spoken)}): ignored")
+        print(f"soft_skills ({len(rc.soft_skills)}): ignored")
+        print(f"\nprojects ({len(rc.projects)}):")
+        for proj in rc.projects:
+            print(f"  - {proj.name} | techs={proj.technologies}")
+            if proj.tech_line_quote:
+                print(f"    tech_line_quote: {proj.tech_line_quote!r}")
+            print(f"    summary: {proj.summary}")
+            for claim in proj.claims:
+                print(f"    [{claim.id}] {claim.text} | techs={claim.technologies}")
+                print(f"         quote: {claim.quote!r}")
+
+        selection = select_project(
+            rc,
+            repo_ref=repo_ref,
+            index=index,
+            readme_title=readme_title,
+            project_name=args.project,
+        )
+        print(
+            f"\nproject_selection: project={selection.project.name if selection.project else None} "
+            f"score={selection.score} ambiguous={selection.ambiguous} "
+            f"alternatives={selection.alternatives} reason={selection.reason}"
+        )
+        plans = plan_nodes(selection, index, settings)
+        _print_plan(plans)
+        _print_trial_limit_matches(index)
+        return 0
+
     sys_prompt = CLAIM_EXTRACTION_SYSTEM_PROMPT
     user_prompt = build_claim_extraction_user_prompt(redacted.text)
 
@@ -153,20 +231,7 @@ async def _run(args: argparse.Namespace) -> int:
         )
         plans = plan_nodes(selection, index, settings)
         _print_plan(plans)
-        if args.save:
-            Path(args.save).write_text(
-                json.dumps(
-                    {
-                        "mode": "dry_run",
-                        "claims": None,
-                        "selection": selection.model_dump(),
-                        "plan": _strip_snippets(plans),
-                    },
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-            print(f"\nsaved: {args.save}")
+        _print_trial_limit_matches(index)
         return 0
 
     async with httpx.AsyncClient() as client:
@@ -184,20 +249,29 @@ async def _run(args: argparse.Namespace) -> int:
     )
     st = extracted.stats
     print(
-        f"drop_stats: projects={st.projects_kept} claims={st.claims_kept} skills={st.skills_kept} "
-        f"techs_dropped={st.techs_dropped_ungrounded} "
+        f"drop_stats: projects={st.projects_kept} claims={st.claims_kept} "
+        f"skills_tech={st.skills_technical_kept} langs={st.languages_spoken_count} "
+        f"soft={st.soft_skills_count} techs_dropped={st.techs_dropped_ungrounded} "
+        f"claim_techs_dropped={st.claim_techs_dropped_not_in_quote} "
+        f"proj_techs_dropped={st.project_techs_dropped_not_in_quotes} "
+        f"bad_quotes={st.claims_dropped_bad_quote} "
         f"claims_dropped={st.claims_dropped_ungrounded} "
         f"injection_dropped={st.injection_dropped} truncated={st.truncated_items}"
     )
 
     rc = extracted.resume_claims
-    print(f"\nskills ({len(rc.skills)}): {', '.join(rc.skills)}")
+    print(f"\nskills_technical ({len(rc.skills_technical)}): {', '.join(rc.skills_technical)}")
+    print(f"languages_spoken ({len(rc.languages_spoken)}): ignored")
+    print(f"soft_skills ({len(rc.soft_skills)}): ignored")
     print(f"\nprojects ({len(rc.projects)}):")
     for proj in rc.projects:
         print(f"  - {proj.name} | techs={proj.technologies}")
+        if proj.tech_line_quote:
+            print(f"    tech_line_quote: {proj.tech_line_quote!r}")
         print(f"    summary: {proj.summary}")
         for claim in proj.claims:
             print(f"    [{claim.id}] {claim.text} | techs={claim.technologies}")
+            print(f"         quote: {claim.quote!r}")
 
     selection = select_project(
         rc,
@@ -213,8 +287,10 @@ async def _run(args: argparse.Namespace) -> int:
     )
     plans = plan_nodes(selection, index, settings)
     _print_plan(plans)
+    _print_trial_limit_matches(index)
 
     if args.save:
+        Path(args.save).parent.mkdir(parents=True, exist_ok=True)
         Path(args.save).write_text(
             json.dumps(
                 {
@@ -240,6 +316,9 @@ def main() -> int:
     parser.add_argument("--repo", default=None, help="Optional HTTPS GitHub repo URL.")
     parser.add_argument("--project", default=None, help="Optional explicit project name.")
     parser.add_argument("--dry-run", action="store_true", help="Skip LLM call and print estimates.")
+    parser.add_argument(
+        "--claims-json", default=None, help="Reuse saved claims JSON (0 LLM calls)."
+    )
     parser.add_argument("--save", default=None, help="Save claims+plan JSON (snippets stripped).")
     args = parser.parse_args()
     return asyncio.run(_run(args))

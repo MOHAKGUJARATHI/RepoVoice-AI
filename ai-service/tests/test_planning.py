@@ -1,5 +1,5 @@
 from app.builder.claims import ResumeClaim, ResumeClaims, ResumeProject
-from app.builder.planning import plan_nodes
+from app.builder.planning import plan_nodes, symbol_name_overlap
 from app.builder.project_match import select_project
 from app.config import Settings
 from app.ingest.code_index import build_code_index
@@ -110,12 +110,13 @@ def test_plan_nodes_github_mode_rules_and_determinism() -> None:
     assert [p.model_dump() for p in plans_a] == [p.model_dump() for p in plans_b]
     assert len(plans_a) <= 6
     assert plans_a[0].node_type == "overview"
+    assert plans_a[0].source == "overview"
     assert plans_a[0].evidence == []
 
     cc_indices = [i for i, p in enumerate(plans_a) if p.node_type == "cross_check"]
     assert cc_indices and cc_indices[0] <= 2
     cc_techs = {p.finding.technology for p in plans_a if p.finding is not None}
-    assert cc_techs == {"Redis"}  # Kubernetes is not_detectable, never cross_checked.
+    assert cc_techs == {"Redis"}
 
     code_plans = [p for p in plans_a if p.node_type == "code"]
     assert code_plans
@@ -128,6 +129,80 @@ def test_plan_nodes_github_mode_rules_and_determinism() -> None:
         assert key not in seen_keys
         seen_keys.add(key)
     assert all(cnt <= 2 for cnt in file_counts.values())
+
+
+def test_discovery_plans_and_near_duplicate_suppression() -> None:
+    """Adds discovery plans for uncovered high-value caps and skips near-duplicate symbols."""
+    assert symbol_name_overlap("generateWithOpenAI", "generateWithOpenAICompatible") > 0.6
+    idx = _build_index(
+        [
+            (
+                "package.json",
+                "json",
+                '{"dependencies":{"express":"^4","jsonwebtoken":"^9","node-cron":"^3","cors":"^2"}}',
+            ),
+            (
+                "src/auth.js",
+                "javascript",
+                "\n".join(
+                    [
+                        'const jwt = require("jsonwebtoken");',
+                        "function loginUser(req, res) {",
+                        "  return jwt.sign({ id: 1 }, process.env.JWT_SECRET);",
+                        "}",
+                    ]
+                ),
+            ),
+            (
+                "src/jobs.js",
+                "javascript",
+                "\n".join(
+                    [
+                        'const cron = require("node-cron");',
+                        "function startCronJob() {",
+                        "  return cron.schedule('* * * * *', () => {});",
+                        "}",
+                    ]
+                ),
+            ),
+            (
+                "src/server.js",
+                "javascript",
+                "\n".join(
+                    [
+                        'const cors = require("cors");',
+                        "function configureCors(app) {",
+                        "  return app.use(cors());",
+                        "}",
+                    ]
+                ),
+            ),
+        ]
+    )
+    rc = ResumeClaims(
+        projects=[
+            ResumeProject(
+                name="App",
+                summary="JWT auth.",
+                technologies=["JWT"],
+                claims=[
+                    ResumeClaim(
+                        id="c1",
+                        text="Added JWT login authentication.",
+                        technologies=["JWT"],
+                    )
+                ],
+            )
+        ]
+    )
+    sel = select_project(rc, None, idx)
+    plans = plan_nodes(sel, idx, Settings(graph_max_nodes=6, graph_max_claims=8))
+    assert len(plans) <= 6
+    disc = [p for p in plans if p.source == "discovery"]
+    assert disc
+    disc_tags = {t for p in disc for t in p.technologies}
+    assert "queue" in disc_tags
+    assert "jwt" not in disc_tags  # Already covered by claim c1!
 
 
 def test_plan_nodes_resume_only_mode() -> None:

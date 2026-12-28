@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Literal
 
@@ -11,6 +12,7 @@ from app.builder.claims import ResumeClaim
 from app.builder.project_match import ProjectSelection
 from app.config import Settings
 from app.ingest.claim_mapping import (
+    TECH_TO_CAPABILITY,
     Claim,
     CodeMatch,
     CrossCheckFinding,
@@ -21,6 +23,7 @@ from app.ingest.code_index import (
     MAX_SNIPPET_BYTES,
     MAX_SNIPPET_LINES,
     CodeIndex,
+    SymbolEntry,
 )
 
 HIGH_VALUE_CAPABILITIES: frozenset[str] = frozenset(
@@ -35,8 +38,25 @@ HIGH_VALUE_CAPABILITIES: frozenset[str] = frozenset(
         "stripe",
     }
 )
+DISCOVERY_CAPABILITY_PRIORITY: tuple[str, ...] = (
+    "stripe",
+    "webhook",
+    "hmac_signature",
+    "rate_limit",
+    "queue",
+    "file_upload",
+    "redis",
+    "jwt",
+    "cors",
+    "helmet",
+)
 MAX_CROSS_CHECK_NODES = 2
+MAX_DISCOVERY_NODES = 2
 MAX_CODE_NODES_PER_FILE = 2
+DISCOVERY_PRIORITY = 15
+
+_CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_SPLIT_RE = re.compile(r"[^A-Za-z0-9]+")
 
 
 class EvidenceBundle(BaseModel):
@@ -56,6 +76,7 @@ class NodePlan(BaseModel):
 
     plan_id: str
     node_type: Literal["overview", "code", "claim", "cross_check"]
+    source: Literal["overview", "cross_check", "claim", "discovery"] = "claim"
     claim: ResumeClaim | None = None
     technologies: list[str] = []
     evidence: list[EvidenceBundle] = []
@@ -69,6 +90,35 @@ class _CodeCandidate:
     claim: ResumeClaim
     bundle: EvidenceBundle
     dedupe_key: tuple[str, str]
+
+
+def _symbol_tokens(name: str | None) -> set[str]:
+    if not name:
+        return set()
+    expanded = _CAMEL_RE.sub(" ", name)
+    return {p.lower() for p in _SPLIT_RE.split(expanded) if len(p) >= 2}
+
+
+def symbol_name_overlap(a: str | None, b: str | None) -> float:
+    """Jaccard token overlap between two symbol names."""
+    ta = _symbol_tokens(a)
+    tb = _symbol_tokens(b)
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / len(ta | tb)
+
+
+def _is_near_duplicate(cand: EvidenceBundle, chosen: list[EvidenceBundle]) -> bool:
+    for prev in chosen:
+        if prev.file != cand.file:
+            continue
+        if prev.symbol and cand.symbol and prev.symbol == cand.symbol:
+            return True
+        if prev.route and cand.route and prev.route == cand.route:
+            return True
+        if symbol_name_overlap(prev.symbol, cand.symbol) > 0.6:
+            return True
+    return False
 
 
 def _cap_snippet(text: str) -> str:
@@ -88,7 +138,6 @@ def _snippet_for_match(match: CodeMatch, index: CodeIndex) -> str:
             and sym.start_line == match.start_line
         ):
             return _cap_snippet(sym.snippet)
-    # Fallback: resolve handler symbol if match is a route pointing to a known symbol.
     if match.route is not None and match.symbol is not None:
         for sym in index.symbols:
             if sym.name == match.symbol:
@@ -149,6 +198,125 @@ def _project_technologies(selection: ProjectSelection) -> list[str]:
     return out
 
 
+def _covered_capability_tags(
+    selection: ProjectSelection,
+    chosen_bundles: list[EvidenceBundle],
+    index: CodeIndex,
+) -> set[str]:
+    covered: set[str] = set()
+    for tech in _project_technologies(selection):
+        tag = TECH_TO_CAPABILITY.get(tech.strip().lower())
+        if tag is not None:
+            covered.add(tag.lower())
+    for bundle in chosen_bundles:
+        if bundle.symbol is None:
+            continue
+        for hit in index.capabilities:
+            if (
+                hit.evidence_kind in ("call", "import")
+                and hit.file == bundle.file
+                and bundle.start_line <= hit.line <= bundle.end_line
+            ):
+                covered.add(hit.tag.lower())
+    return covered
+
+
+def _enclosing_symbol(file_path: str, line: int, index: CodeIndex) -> SymbolEntry | None:
+    matches = [
+        sym
+        for sym in index.symbols
+        if sym.file == file_path and sym.start_line <= line <= sym.end_line
+    ]
+    if not matches:
+        return None
+    matches.sort(key=lambda s: (s.end_line - s.start_line, s.start_line, s.name))
+    return matches[0]
+
+
+def _build_discovery_plans(
+    covered_tags: set[str],
+    chosen_bundles: list[EvidenceBundle],
+    per_file_counts: dict[str, int],
+    index: CodeIndex,
+) -> list[NodePlan]:
+    discovery: list[NodePlan] = []
+    local_chosen = list(chosen_bundles)
+    local_counts = dict(per_file_counts)
+
+    for cap_tag in DISCOVERY_CAPABILITY_PRIORITY:
+        if len(discovery) >= MAX_DISCOVERY_NODES:
+            break
+        if cap_tag in covered_tags:
+            continue
+        cap_hits = [
+            h
+            for h in index.capabilities
+            if h.tag.lower() == cap_tag and h.evidence_kind in ("call", "import")
+        ]
+        cap_hits.sort(key=lambda h: (0 if h.evidence_kind == "call" else 1, h.file, h.line))
+        picked_bundle: EvidenceBundle | None = None
+        for hit in cap_hits:
+            sym = _enclosing_symbol(hit.file, hit.line, index)
+            if sym is not None:
+                if local_counts.get(sym.file, 0) >= MAX_CODE_NODES_PER_FILE:
+                    continue
+                cand = EvidenceBundle(
+                    file=sym.file,
+                    symbol=sym.name,
+                    start_line=sym.start_line,
+                    end_line=sym.end_line,
+                    snippet=_cap_snippet(sym.snippet),
+                    route=None,
+                    reasons=[
+                        f"discovery:{cap_tag}",
+                        f"evidence_lines:{hit.file}:{hit.line}",
+                    ],
+                )
+                if not _is_near_duplicate(cand, local_chosen):
+                    picked_bundle = cand
+                    break
+        # Fall back to top-level call site when no enclosing symbol exists (e.g. server.js).
+        if picked_bundle is None:
+            for hit in cap_hits:
+                if hit.evidence_kind != "call":
+                    continue
+                if local_counts.get(hit.file, 0) >= MAX_CODE_NODES_PER_FILE:
+                    continue
+                cand = EvidenceBundle(
+                    file=hit.file,
+                    symbol=None,
+                    start_line=hit.line,
+                    end_line=hit.line,
+                    snippet="",
+                    route=None,
+                    reasons=[
+                        f"discovery:{cap_tag}",
+                        f"evidence_lines:{hit.file}:{hit.line}",
+                    ],
+                )
+                if not _is_near_duplicate(cand, local_chosen):
+                    picked_bundle = cand
+                    break
+        if picked_bundle is not None:
+            local_chosen.append(picked_bundle)
+            local_counts[picked_bundle.file] = local_counts.get(picked_bundle.file, 0) + 1
+            covered_tags.add(cap_tag)
+            discovery.append(
+                NodePlan(
+                    plan_id="",
+                    node_type="code",
+                    source="discovery",
+                    claim=None,
+                    technologies=[cap_tag],
+                    evidence=[picked_bundle],
+                    finding=None,
+                    priority=DISCOVERY_PRIORITY,
+                )
+            )
+
+    return discovery
+
+
 def _plan_resume_only(selection: ProjectSelection, max_nodes: int) -> list[NodePlan]:
     if max_nodes <= 0:
         return []
@@ -156,6 +324,7 @@ def _plan_resume_only(selection: ProjectSelection, max_nodes: int) -> list[NodeP
         NodePlan(
             plan_id="p1",
             node_type="overview",
+            source="overview",
             technologies=_project_technologies(selection),
             priority=1000,
         )
@@ -170,6 +339,7 @@ def _plan_resume_only(selection: ProjectSelection, max_nodes: int) -> list[NodeP
             NodePlan(
                 plan_id=f"p{len(plans) + 1}",
                 node_type="claim",
+                source="claim",
                 claim=claim,
                 technologies=list(claim.technologies),
                 evidence=[],
@@ -197,6 +367,7 @@ def plan_nodes(
     overview = NodePlan(
         plan_id="p1",
         node_type="overview",
+        source="overview",
         technologies=_project_technologies(selection),
         priority=1000,
     )
@@ -242,7 +413,6 @@ def plan_nodes(
                     if key not in cross_check_findings:
                         cross_check_findings[key] = finding
 
-    # Also cross-check selected project-level technologies for high-confidence gaps.
     proj_techs = _project_technologies(selection)
     if proj_techs:
         for finding in crosscheck(proj_techs, index):
@@ -258,6 +428,7 @@ def plan_nodes(
             NodePlan(
                 plan_id="",
                 node_type="cross_check",
+                source="cross_check",
                 technologies=[finding.technology],
                 evidence=[],
                 finding=finding,
@@ -265,7 +436,6 @@ def plan_nodes(
             )
         )
 
-    # Deduplicate symbols and cap at MAX_CODE_NODES_PER_FILE per file, deterministic tie-breaks.
     code_candidates.sort(
         key=lambda c: (
             -c.rank_score,
@@ -275,20 +445,30 @@ def plan_nodes(
             c.bundle.route or "",
         )
     )
-    seen_symbols: set[tuple[str, str]] = set()
+
+    chosen_bundles: list[EvidenceBundle] = []
     per_file_counts: dict[str, int] = {}
-    code_plans: list[NodePlan] = []
+    chosen_claims_first_pass: set[str] = set()
+    first_pass_plans: list[NodePlan] = []
+    leftover_cands: list[_CodeCandidate] = []
+
+    # First pass: at most 1 evidence bundle per claim.
     for cand in code_candidates:
-        if cand.dedupe_key in seen_symbols:
+        if cand.claim.id in chosen_claims_first_pass:
+            leftover_cands.append(cand)
             continue
         if per_file_counts.get(cand.bundle.file, 0) >= MAX_CODE_NODES_PER_FILE:
             continue
-        seen_symbols.add(cand.dedupe_key)
+        if _is_near_duplicate(cand.bundle, chosen_bundles):
+            continue
+        chosen_claims_first_pass.add(cand.claim.id)
+        chosen_bundles.append(cand.bundle)
         per_file_counts[cand.bundle.file] = per_file_counts.get(cand.bundle.file, 0) + 1
-        code_plans.append(
+        first_pass_plans.append(
             NodePlan(
                 plan_id="",
                 node_type="code",
+                source="claim",
                 claim=cand.claim,
                 technologies=list(cand.claim.technologies),
                 evidence=[cand.bundle],
@@ -297,10 +477,36 @@ def plan_nodes(
             )
         )
 
+    # Second pass: fill additional code candidates (respecting distinct/near-dup/per-file caps).
+    second_pass_plans: list[NodePlan] = []
+    for cand in leftover_cands:
+        if per_file_counts.get(cand.bundle.file, 0) >= MAX_CODE_NODES_PER_FILE:
+            continue
+        if _is_near_duplicate(cand.bundle, chosen_bundles):
+            continue
+        chosen_bundles.append(cand.bundle)
+        per_file_counts[cand.bundle.file] = per_file_counts.get(cand.bundle.file, 0) + 1
+        second_pass_plans.append(
+            NodePlan(
+                plan_id="",
+                node_type="code",
+                source="claim",
+                claim=cand.claim,
+                technologies=list(cand.claim.technologies),
+                evidence=[cand.bundle],
+                finding=None,
+                priority=cand.rank_score,
+            )
+        )
+
+    covered_tags = _covered_capability_tags(selection, chosen_bundles, index)
+    discovery_plans = _build_discovery_plans(covered_tags, chosen_bundles, per_file_counts, index)
+
     claim_only_plans = [
         NodePlan(
             plan_id="",
             node_type="claim",
+            source="claim",
             claim=claim,
             technologies=list(claim.technologies),
             evidence=[],
@@ -310,13 +516,22 @@ def plan_nodes(
         for claim in unmatched_claims
     ]
 
-    # Order: overview, one cross_check inside first 3 slots if any, code plans, remaining cc,
-    # then claim-only plans; cap at GRAPH_MAX_NODES.
+    # Order: overview, one cross_check in first 3 slots if any, first-pass claim plans,
+    # discovery plans (below top claim plans, above low-score/extra plans), second-pass plans,
+    # remaining cross_checks, claim-only plans.
     ordered: list[NodePlan] = [overview]
     remaining_cc = list(cc_plans)
     if remaining_cc and max_nodes >= 2:
         ordered.append(remaining_cc.pop(0))
-    for plan in code_plans:
+    for plan in first_pass_plans:
+        if len(ordered) >= max_nodes:
+            break
+        ordered.append(plan)
+    for plan in discovery_plans:
+        if len(ordered) >= max_nodes:
+            break
+        ordered.append(plan)
+    for plan in second_pass_plans:
         if len(ordered) >= max_nodes:
             break
         ordered.append(plan)
