@@ -48,7 +48,16 @@ class Settings(BaseSettings):
     llm_first_token_timeout_ms: int = 1200
     llm_max_reply_words: int = 35
     llm_chunk_mode: Literal["sentence", "clause"] = "sentence"
+    graph_builder_provider: Literal["gemini", "groq"] = "gemini"
     graph_builder_model: str | None = None
+    graph_builder_fallback_provider: Literal["gemini", "groq"] | None = None
+    graph_builder_fallback_model: str | None = None
+    graph_llm_timeout_s: float = 60.0
+    graph_llm_concurrency: int = 2
+    graph_max_llm_calls: int = 12
+    graph_max_nodes: int = 6
+    graph_max_claims: int = 8
+    graph_thinking_level: str | None = None
     grader_model: str | None = None
 
     mongodb_uri: SecretStr | None = None
@@ -77,7 +86,15 @@ class Settings(BaseSettings):
             return None
         return value
 
-    @field_validator("tts_voice", "tts_fallback_voice", mode="before")
+    @field_validator(
+        "tts_voice",
+        "tts_fallback_voice",
+        "graph_builder_model",
+        "graph_builder_fallback_provider",
+        "graph_builder_fallback_model",
+        "graph_thinking_level",
+        mode="before",
+    )
     @classmethod
     def _empty_voice_is_none(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():
