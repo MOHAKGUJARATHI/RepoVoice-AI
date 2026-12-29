@@ -237,25 +237,21 @@ async def test_build_github_graph_ordering_progress_warnings_and_no_secret_logs(
 
     draft_by_type = {
         "OVERVIEW": _canned_draft(
-            "Walk me through how PayHub processes requests end to end and what you owned?"
+            "Can you walk me through how PayHub processes requests end to end?"
         ),
         "CROSS_CHECK": _canned_draft(
-            "Redis appears on your resume, though it was not visible in the repository; "
-            "where and how do you use it?"
+            "Redis was not visible in the repository; where do you use it?"
         ),
     }
     code_drafts = [
         _canned_draft(
-            "How did your login flow validate expired credentials and prevent replay issues "
-            "under repeated concurrent attempts?"
+            "What happens inside login when expired credentials arrive during concurrent attempts?"
         ),
         _canned_draft(
-            "How did your webhook verification reject tampered payloads before running "
-            "downstream billing updates in production?"
+            "How does webhook verification reject tampered payloads before updating billing state?"
         ),
         _canned_draft(
-            "How did you handle failed signature checks and retry loops when external events "
-            "arrived out of order?"
+            "Why would signature failures trigger retry loops when events arrive out of order?"
         ),
     ]
     llm = _FakeGraphLlm(draft_seq=code_drafts, draft_by_type=draft_by_type)
@@ -316,15 +312,15 @@ async def test_ingest_errors_fallback_to_resume_only(
 
     monkeypatch.setattr("app.builder.graph.build_snapshot", _boom)
     drafts = [
-        _canned_draft("Walk me through how PayHub handles traffic end to end and your role?"),
+        _canned_draft("Can you walk me through how PayHub handles traffic end to end?"),
         _canned_draft(
-            "How did you design authentication to keep user sessions secure and reliable?"
+            "How does your authentication flow keep active user sessions secure and reliable?"
         ),
         _canned_draft(
-            "How did you structure rate limiting to protect services during traffic spikes?"
+            "What happens in rate limiting when sudden traffic spikes hit your services?"
         ),
         _canned_draft(
-            "How did you validate incoming webhook payloads before updating backend state?"
+            "Suppose webhook deliveries arrive duplicated; how would you protect backend state?"
         ),
     ]
     graph = await build_question_graph(
@@ -354,13 +350,13 @@ async def test_claims_failure_insufficient_nodes_repair_budget_and_replay() -> N
     # Repair flow: first draft bad (2 question marks), second valid -> succeeds with retry=1
     bad_draft = _canned_draft("Why use auth? And why use tokens too?")
     good_draft = _canned_draft(
-        "How did you structure authentication so tokens stay valid across active user sessions?"
+        "Can you walk me through how PayHub keeps user sessions reliable overall?"
     )
     d2 = _canned_draft(
-        "How did you design caching so burst requests do not overwhelm your backend?"
+        "How does caching protect your backend when burst requests arrive suddenly?"
     )
     d3 = _canned_draft(
-        "How did you handle duplicate webhook deliveries before modifying stored billing records?"
+        "What happens when duplicate webhooks arrive before billing records finish updating?"
     )
     graph = await build_question_graph(
         _resume_bytes(),
@@ -404,3 +400,139 @@ async def test_claims_failure_insufficient_nodes_repair_budget_and_replay() -> N
     )
     assert spy_llm.calls == 0
     assert len(replayed.nodes) == 3
+
+
+@pytest.mark.asyncio
+async def test_three_project_scoping_prevents_contamination_and_backfills() -> None:
+    """3-project fixture: S3/Textract from A and JWT never leak into Project B; backfill works."""
+    three_proj = ResumeClaims(
+        projects=[
+            ResumeProject(
+                name="DocParser A",
+                summary="Document OCR pipeline.",
+                technologies=["AWS S3", "Textract", "Python"],
+                claims=[
+                    ResumeClaim(
+                        id="a1",
+                        text="Processed PDFs with AWS S3 and Textract asynchronously.",
+                        quote="Processed PDFs with AWS S3 and Textract asynchronously.",
+                        technologies=["AWS S3", "Textract"],
+                    )
+                ],
+            ),
+            ResumeProject(
+                name="EAR Dashboard B",
+                summary="Live analytics dashboard on Vercel.",
+                technologies=["React", "Vercel"],
+                claims=[
+                    ResumeClaim(
+                        id="b1",
+                        text="Built live analytics dashboard updates using React state.",
+                        quote="Built live analytics dashboard updates using React state.",
+                        technologies=["React"],
+                    ),
+                    ResumeClaim(
+                        id="b2",
+                        text="Deployed dashboard frontend to Vercel with serverless previews.",
+                        quote="Deployed dashboard frontend to Vercel with serverless previews.",
+                        technologies=["Vercel"],
+                    ),
+                    ResumeClaim(
+                        id="b3",
+                        text="Added optimistic chart rendering for smoother live feedback.",
+                        quote="Added optimistic chart rendering for smoother live feedback.",
+                        technologies=["React"],
+                    ),
+                    ResumeClaim(
+                        id="b4",
+                        text="Handled offline reconnection gracefully in the React dashboard.",
+                        quote="Handled offline reconnection gracefully in the React dashboard.",
+                        technologies=["React"],
+                    ),
+                ],
+            ),
+            ResumeProject(
+                name="Auth API C",
+                summary="Auth microservice.",
+                technologies=["JWT", "Express"],
+                claims=[
+                    ResumeClaim(
+                        id="c1",
+                        text="Issued JWT sessions in Express middleware.",
+                        quote="Issued JWT sessions in Express middleware.",
+                        technologies=["JWT", "Express"],
+                    )
+                ],
+            ),
+        ],
+        skills_technical=["AWS S3", "Textract", "React", "Vercel", "JWT", "Express"],
+    )
+    pdf_bytes = _make_resume_pdf(
+        "DocParser A AWS S3 Textract Python\n"
+        "Processed PDFs with AWS S3 and Textract asynchronously.\n"
+        "EAR Dashboard B React Vercel\n"
+        "Built live analytics dashboard updates using React state.\n"
+        "Deployed dashboard frontend to Vercel with serverless previews.\n"
+        "Added optimistic chart rendering for smoother live feedback.\n"
+        "Handled offline reconnection gracefully in the React dashboard.\n"
+        "Auth API C JWT Express\n"
+        "Issued JWT sessions in Express middleware.\n"
+    )
+
+    def _dash_draft(seed: str, *, clarify: str | None = None, sigs: list[str] | None = None):
+        return NodeDraft(
+            concept="Live dashboard",
+            seed_question=seed,
+            expected_signals=sigs
+            or ["state update strategy", "render batching plan", "fallback UI handling"],
+            common_wrong_answers=["Never handle stale data on the frontend."],
+            probes=Probes(
+                clarify=[clarify or "Which React hook owns live chart state updates?"],
+                edge_case=["What happens when a Vercel preview request returns stale data?"],
+                trade_off=["Why choose Vercel instead of Docker for hosting this frontend?"],
+                scale=["How would dashboard rendering behave under ten times more users?"],
+            ),
+            difficulty=2,
+        )
+
+    # p2 carries contaminated JWT probe + S3 signal -> must drop & backfill from p5!
+    contaminated = _dash_draft(
+        "How does React manage live chart updates during bursts?",
+        clarify="How did you manage JWT authentication for the dashboard requests?",
+        sigs=[
+            "state update strategy",
+            "render batching plan",
+            "fallback UI handling",
+            "stores files in S3",
+        ],
+    )
+    drafts = {
+        "p1": _dash_draft("Can you walk me through EAR Dashboard B architecture overall?"),
+        "p2": contaminated,
+        "p3": _dash_draft(
+            "What breaks on Vercel when serverless functions experience cold starts?"
+        ),
+        "p4": _dash_draft(
+            "Why did optimistic chart rendering improve perceived dashboard speed for users?"
+        ),
+        "p5": _dash_draft(
+            "Suppose connectivity drops briefly during usage; how do chart updates recover?"
+        ),
+    }
+    graph = await build_question_graph(
+        pdf_bytes,
+        None,
+        Settings(graph_min_nodes=3, graph_max_nodes=4),
+        replay=ReplayBundle(claims=three_proj, drafts=drafts),
+        project_name="EAR Dashboard B",
+    )
+    assert graph.meta.project_name == "EAR Dashboard B"
+    assert graph.meta.projects_considered == ["DocParser A", "EAR Dashboard B", "Auth API C"]
+    # Backfilled p5 kept graph at max_nodes=4 instead of dropping to 3!
+    assert len(graph.nodes) == 4
+    assert all(n.project_name == "EAR Dashboard B" for n in graph.nodes)
+    blob = graph.model_dump_json().lower()
+    assert "textract" not in blob
+    assert "aws s3" not in blob
+    assert "jwt" not in blob
+    assert graph.meta.builder_stats.drops_by_reason.get("question_unsupported_technology") == 1

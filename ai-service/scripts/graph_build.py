@@ -86,6 +86,7 @@ async def _run(args: argparse.Namespace) -> int:
             force=args.force,
             project_name=args.project,
             max_nodes=args.max_nodes,
+            allow_multi=args.allow_multi,
         )
     except (QuotaLowError, BuildFailedError, InsufficientNodesError, BudgetExceededError) as exc:
         print(f"build_error: {type(exc).__name__}: {exc}")
@@ -93,12 +94,13 @@ async def _run(args: argparse.Namespace) -> int:
 
     total_s = round(time.monotonic() - t0, 1)
     graph = outcome.graph
-    notes_by_plan = {r.plan.plan_id: r for r in outcome.node_results if r.node is not None}
+    notes_by_plan = {r.plan.plan_id: r for r in outcome.node_results}
 
     print(
         f"\ngraph: mode={graph.meta.mode} fallback_reason={graph.meta.fallback_reason} "
         f"project={graph.meta.project_name} nodes={len(graph.nodes)}"
     )
+    print(f"projects_considered: {graph.meta.projects_considered}")
     if graph.meta.repo is not None:
         r = graph.meta.repo
         print(
@@ -106,9 +108,12 @@ async def _run(args: argparse.Namespace) -> int:
             f"routes={r.route_count} langs={r.languages}"
         )
 
+    covered_claims: dict[tuple[str | None, str], list[str]] = {}
     for idx, node in enumerate(graph.nodes, start=1):
         print(
-            f"\n[{idx}] id={node.node_id} type={node.node_type} src={node.source} "
+            f"\n[{idx}] id={node.node_id} plan={node.plan_id or '-'} "
+            f"project={node.project_name or '-'} type={node.node_type} "
+            f"src={node.source} claim_id={node.claim_id or '-'} "
             f"file_ref={node.file_ref or '-'} diff={node.difficulty}"
         )
         print(f"  concept: {node.concept}")
@@ -121,22 +126,38 @@ async def _run(args: argparse.Namespace) -> int:
         print(f"  probes.edge_case: {node.probes.edge_case}")
         print(f"  probes.trade_off: {node.probes.trade_off}")
         print(f"  probes.scale: {node.probes.scale}")
-        for res in notes_by_plan.values():
-            if res.node is not None and res.node.seed_question == node.seed_question:
-                print(
-                    f"  validator: retries={res.retries} signals_removed={res.signals_removed} "
-                    f"wrong_removed={res.wrong_answers_removed} "
-                    f"rules={res.violation_rules or []}"
-                )
-                break
+        res = notes_by_plan.get(node.plan_id or "")
+        if res is not None:
+            print(
+                f"  validator: retries={res.retries} signals_removed={res.signals_removed} "
+                f"wrong_removed={res.wrong_answers_removed} "
+                f"rules={res.violation_rules or []}"
+            )
+        if node.claim_id is not None:
+            key = (node.project_name, node.claim_id)
+            covered_claims.setdefault(key, []).append(node.node_id)
 
     dropped_results = [r for r in outcome.node_results if r.node is None]
     if dropped_results:
         print(f"\ndropped_plans ({len(dropped_results)}):")
         for dr in dropped_results:
             print(
-                f"  plan={dr.plan.plan_id} type={dr.plan.node_type} retries={dr.retries} "
+                f"  plan={dr.plan.plan_id} project={dr.plan.project_name or '-'} "
+                f"src={dr.plan.source} "
+                f"claim_id={dr.plan.claim.id if dr.plan.claim is not None else '-'} "
+                f"type={dr.plan.node_type} retries={dr.retries} "
                 f"reason={dr.drop_reason} rules={dr.violation_rules}"
+            )
+
+    if outcome.selected_claims:
+        print("\nclaim_coverage:")
+        for p_name, claim in outcome.selected_claims:
+            node_ids = covered_claims.get((p_name, claim.id), [])
+            status = "covered" if node_ids else "uncovered"
+            target = ",".join(node_ids) if node_ids else "-"
+            print(
+                f"  [{status}] project={p_name or '-'} claim_id={claim.id} "
+                f"nodes={target} text={claim.text}"
             )
 
     st = graph.meta.builder_stats
@@ -194,6 +215,11 @@ def main() -> int:
     parser.add_argument("--drafts-json", default=None, help="Replay saved drafts JSON (0 calls).")
     parser.add_argument("--save-drafts", default=None, help="Save claims+drafts for replay.")
     parser.add_argument("--save-graph", default=None, help="Save final QuestionGraph JSON.")
+    parser.add_argument(
+        "--allow-multi",
+        action="store_true",
+        help="Allow mixing claims from multiple projects (each tagged with project_name).",
+    )
     parser.add_argument("--force", action="store_true", help="Bypass daily quota guard.")
     args = parser.parse_args()
     return asyncio.run(_run(args))

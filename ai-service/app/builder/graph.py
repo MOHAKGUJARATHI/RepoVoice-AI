@@ -12,20 +12,27 @@ import httpx
 
 from app.builder.claims import (
     ClaimExtractionError,
+    ResumeClaim,
     ResumeClaims,
     extract_claims_with_stats,
     validate_and_filter_claims,
 )
 from app.builder.llm import (
+    BudgetExceededError,
     BuildBudget,
     BuilderLlm,
     BuilderLlmChain,
     QuotaLowError,
     build_llm_chain,
 )
-from app.builder.node_generation import NodeGenerationContext, NodeResult, generate_nodes
-from app.builder.node_validators import dedupe_nodes_by_seed
-from app.builder.planning import NodePlan, plan_nodes
+from app.builder.node_generation import (
+    NodeGenerationContext,
+    NodeResult,
+    generate_node,
+    generate_nodes,
+)
+from app.builder.node_validators import dedupe_nodes_by_seed, extract_seed_opening
+from app.builder.planning import plan_node_pools
 from app.builder.project_match import select_project
 from app.builder.resume_text import redact_resume_pii_with_stats
 from app.builder.schemas import (
@@ -87,6 +94,7 @@ class GraphBuildOutcome:
     claims: ResumeClaims
     raw_drafts: dict[str, NodeDraft]
     node_results: list[NodeResult]
+    selected_claims: list[tuple[str | None, ResumeClaim]]
 
 
 def _emit(cb: ProgressFn | None, stage: str, done: int, total: int) -> None:
@@ -124,14 +132,12 @@ def _order_nodes(
     kept_nodes: list[QuestionNode],
 ) -> list[QuestionNode]:
     """Order: overview first, cross_check within first 3, code by prio desc, claim/discovery."""
-    prio_by_plan_key: dict[tuple[str, str | None, str], int] = {
-        (r.node.node_id, r.node.file_ref, r.node.seed_question): r.plan.priority
-        for r in results
-        if r.node is not None
+    prio_by_plan_id: dict[str, int] = {
+        r.plan.plan_id: r.plan.priority for r in results if r.node is not None
     }
 
     def _prio(n: QuestionNode) -> int:
-        return prio_by_plan_key.get((n.node_id, n.file_ref, n.seed_question), 0)
+        return prio_by_plan_id.get(n.plan_id or "", 0)
 
     overviews = [n for n in kept_nodes if n.node_type == "overview"]
     cross_checks = [n for n in kept_nodes if n.node_type == "cross_check"]
@@ -172,8 +178,9 @@ async def build_question_graph_with_drafts(
     force: bool = False,
     project_name: str | None = None,
     max_nodes: int | None = None,
+    allow_multi: bool = False,
 ) -> GraphBuildOutcome:
-    """Run the full in-memory build pipeline and return graph plus raw drafts for replay."""
+    """Run the full in-memory build pipeline with backfill and return graph + replay data."""
     effective_settings = (
         settings.model_copy(update={"graph_max_nodes": max_nodes})
         if max_nodes is not None
@@ -282,11 +289,12 @@ async def build_question_graph_with_drafts(
             index=index,
             readme_title=readme_title,
             project_name=project_name,
+            allow_multi=allow_multi,
         )
-        plans: list[NodePlan] = plan_nodes(selection, index, effective_settings)
+        primary_plans, backfill_plans = plan_node_pools(selection, index, effective_settings)
         _emit(on_progress, "planning", 1, 1)
 
-        # 6. Generating nodes
+        # 6. Generating nodes (scoped strictly per selected project)
         proj_name = selection.project.name if selection.project is not None else "Project"
         proj_summary = selection.project.summary if selection.project is not None else ""
         tech_stack = (
@@ -306,17 +314,18 @@ async def build_question_graph_with_drafts(
         def _gen_progress(done: int, total: int) -> None:
             _emit(on_progress, "generating_nodes", done, total)
 
+        replay_drafts = replay.drafts if replay is not None else None
         node_results = await generate_nodes(
-            plans,
+            primary_plans,
             ctx,
             active_llm,
             concurrency=effective_settings.graph_llm_concurrency,
             budget=budget,
             on_progress=_gen_progress,
-            replay_drafts=replay.drafts if replay is not None else None,
+            replay_drafts=replay_drafts,
         )
 
-        # 7. Validating, deduplicating, ordering
+        # 7. Validating, deduplicating, backfilling dropped slots from unused plans
         _emit(on_progress, "validating", 0, 1)
         drops: Counter[str] = Counter()
         retries: Counter[str] = Counter()
@@ -337,6 +346,50 @@ async def build_question_graph_with_drafts(
         deduped_nodes, dup_dropped = dedupe_nodes_by_seed(valid_nodes)
         if dup_dropped > 0:
             drops["duplicate_seed_question"] += dup_dropped
+
+        # Backfill up to graph_max_nodes using remaining ranked plans when earlier plans dropped.
+        target_nodes = max(0, effective_settings.graph_max_nodes)
+        used_openings = [
+            op
+            for n in deduped_nodes
+            if (op := extract_seed_opening(n.seed_question))
+        ]
+        for bf_plan in backfill_plans:
+            if len(deduped_nodes) >= target_nodes:
+                break
+            replay_d = replay_drafts.get(bf_plan.plan_id) if replay_drafts is not None else None
+            if replay_d is None and active_llm is None:
+                continue
+            try:
+                bf_res = await generate_node(
+                    bf_plan,
+                    ctx,
+                    active_llm,
+                    budget,
+                    replay_draft=replay_d,
+                    avoid_openings=list(used_openings),
+                )
+            except (BudgetExceededError, QuotaLowError):
+                logger.warning("backfill_stopped_budget_or_quota plan_id=%s", bf_plan.plan_id)
+                break
+            node_results.append(bf_res)
+            if bf_res.raw_draft is not None:
+                raw_drafts[bf_plan.plan_id] = bf_res.raw_draft
+            if bf_res.retries > 0:
+                for rule in bf_res.violation_rules[:1]:
+                    retries[rule] += 1
+            if bf_res.node is None:
+                if bf_res.drop_reason:
+                    drops[bf_res.drop_reason] += 1
+                continue
+            merged, dup_cnt = dedupe_nodes_by_seed([*deduped_nodes, bf_res.node])
+            if dup_cnt > 0:
+                drops["duplicate_seed_question"] += dup_cnt
+                continue
+            deduped_nodes = merged
+            new_op = extract_seed_opening(bf_res.node.seed_question)
+            if new_op and new_op not in used_openings:
+                used_openings.append(new_op)
 
         ordered_nodes = _order_nodes(node_results, deduped_nodes)
         _emit(on_progress, "validating", 1, 1)
@@ -389,6 +442,7 @@ async def build_question_graph_with_drafts(
             mode=mode,
             fallback_reason=fallback_reason,
             project_name=selection.project.name if selection.project is not None else None,
+            projects_considered=list(selection.projects_considered),
             repo=repo_summary,
             builder_stats=b_stats,
             secret_warnings=secret_warnings,
@@ -400,12 +454,23 @@ async def build_question_graph_with_drafts(
             order=[n.node_id for n in ordered_nodes],
             meta=meta,
         )
+
+        selected_claims: list[tuple[str | None, ResumeClaim]] = []
+        if selection.projects:
+            for proj in selection.projects:
+                for claim in proj.claims:
+                    selected_claims.append((proj.name, claim))
+        elif selection.project is not None:
+            for claim in selection.claims:
+                selected_claims.append((selection.project.name, claim))
+
         _emit(on_progress, "done", 1, 1)
         return GraphBuildOutcome(
             graph=graph,
             claims=resume_claims,
             raw_drafts=raw_drafts,
             node_results=node_results,
+            selected_claims=selected_claims,
         )
     finally:
         if owns_client and http_client is not None:
@@ -423,6 +488,7 @@ async def build_question_graph(
     force: bool = False,
     project_name: str | None = None,
     max_nodes: int | None = None,
+    allow_multi: bool = False,
 ) -> QuestionGraph:
     """Build and return an in-memory QuestionGraph."""
     outcome = await build_question_graph_with_drafts(
@@ -435,5 +501,6 @@ async def build_question_graph(
         force=force,
         project_name=project_name,
         max_nodes=max_nodes,
+        allow_multi=allow_multi,
     )
     return outcome.graph

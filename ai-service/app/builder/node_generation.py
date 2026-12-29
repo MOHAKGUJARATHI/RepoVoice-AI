@@ -1,4 +1,4 @@
-"""Per-plan QuestionNode generation with one-shot identifier-only repair and concurrency."""
+"""Per-plan QuestionNode generation with one-shot repair, opening diversity, and concurrency."""
 
 from __future__ import annotations
 
@@ -18,7 +18,11 @@ from app.builder.llm import (
     QuotaLowError,
 )
 from app.builder.node_prompts import build_node_messages
-from app.builder.node_validators import format_violations_for_repair, validate_node_draft
+from app.builder.node_validators import (
+    extract_seed_opening,
+    format_violations_for_repair,
+    validate_node_draft,
+)
 from app.builder.planning import NodePlan
 from app.builder.schemas import (
     GroundingRef,
@@ -100,6 +104,7 @@ def _assemble_node(
     plan: NodePlan,
     draft: NodeDraft,
     mode: SourceMode,
+    default_project_name: str,
 ) -> QuestionNode:
     file_ref: str | None = None
     grounding: list[GroundingRef] = []
@@ -115,13 +120,19 @@ def _assemble_node(
             )
             for ev in plan.evidence
         ]
+    is_discovery = plan.source == "discovery"
     return QuestionNode(
         node_id=_make_base_node_id(plan),
         source_mode=mode,
         node_type=plan.node_type,
         source=_node_source_from_plan(plan),
+        project_name=plan.project_name or default_project_name,
+        plan_id=plan.plan_id,
+        claim_id=(plan.claim.id if (plan.claim is not None and not is_discovery) else None),
         file_ref=file_ref,
-        resume_claim=plan.claim.text if plan.claim is not None else None,
+        resume_claim=(
+            plan.claim.text if (plan.claim is not None and not is_discovery) else None
+        ),
         concept=draft.concept,
         seed_question=draft.seed_question,
         expected_signals=draft.expected_signals,
@@ -162,11 +173,18 @@ async def generate_node(
     budget: BuildBudget | None = None,
     *,
     replay_draft: NodeDraft | None = None,
+    avoid_openings: list[str] | None = None,
 ) -> NodeResult:
     """Generate and validate one QuestionNode, retrying once on validator violations."""
+    effective_proj = plan.project_name or ctx.project_name
     if replay_draft is not None:
         check = validate_node_draft(
-            replay_draft, plan, ctx.index, ctx.mode, project_name=ctx.project_name
+            replay_draft,
+            plan,
+            ctx.index,
+            ctx.mode,
+            project_name=effective_proj,
+            avoid_openings=avoid_openings,
         )
         if not check.is_valid:
             first_rule = check.violations[0].rule
@@ -180,7 +198,7 @@ async def generate_node(
             )
         return NodeResult(
             plan=plan,
-            node=_assemble_node(plan, check.draft, ctx.mode),
+            node=_assemble_node(plan, check.draft, ctx.mode, ctx.project_name),
             raw_draft=replay_draft,
             signals_removed=check.signals_removed,
             wrong_answers_removed=check.wrong_answers_removed,
@@ -196,6 +214,7 @@ async def generate_node(
         project_summary=ctx.project_summary,
         tech_stack=ctx.tech_stack,
         repo_summary=ctx.repo_summary,
+        avoid_openings=avoid_openings,
     )
 
     try:
@@ -206,17 +225,24 @@ async def generate_node(
         logger.warning("node_gen_failed plan_id=%s category=%s", plan.plan_id, exc.category)
         return NodeResult(plan=plan, drop_reason=f"llm_{exc.category}")
 
-    check = validate_node_draft(draft, plan, ctx.index, ctx.mode, project_name=ctx.project_name)
+    check = validate_node_draft(
+        draft,
+        plan,
+        ctx.index,
+        ctx.mode,
+        project_name=effective_proj,
+        avoid_openings=avoid_openings,
+    )
     if check.is_valid:
         return NodeResult(
             plan=plan,
-            node=_assemble_node(plan, check.draft, ctx.mode),
+            node=_assemble_node(plan, check.draft, ctx.mode, ctx.project_name),
             raw_draft=draft,
             signals_removed=check.signals_removed,
             wrong_answers_removed=check.wrong_answers_removed,
         )
 
-    # One repair retry listing violated rule names and offending identifiers only.
+    # One repair retry listing violated rule names and offending tokens only.
     repair_note = format_violations_for_repair(check.violations)
     logger.warning(
         "node_repair_retry plan_id=%s rules=%s",
@@ -243,12 +269,17 @@ async def generate_node(
         )
 
     check2 = validate_node_draft(
-        repaired_draft, plan, ctx.index, ctx.mode, project_name=ctx.project_name
+        repaired_draft,
+        plan,
+        ctx.index,
+        ctx.mode,
+        project_name=effective_proj,
+        avoid_openings=avoid_openings,
     )
     if check2.is_valid:
         return NodeResult(
             plan=plan,
-            node=_assemble_node(plan, check2.draft, ctx.mode),
+            node=_assemble_node(plan, check2.draft, ctx.mode, ctx.project_name),
             raw_draft=repaired_draft,
             retries=1,
             signals_removed=check2.signals_removed,
@@ -276,9 +307,33 @@ async def generate_nodes(
     budget: BuildBudget | None = None,
     on_progress: Callable[[int, int], None] | None = None,
     replay_drafts: dict[str, NodeDraft] | None = None,
+    initial_avoid_openings: list[str] | None = None,
 ) -> list[NodeResult]:
-    """Generate all planned nodes with bounded concurrency while preserving plan order."""
+    """Generate all planned nodes with opening diversity and bounded concurrency."""
     total = len(plans)
+    used_openings: list[str] = list(initial_avoid_openings or [])
+
+    if concurrency <= 1:
+        seq_results: list[NodeResult] = []
+        for idx, plan in enumerate(plans, start=1):
+            replay_d = replay_drafts.get(plan.plan_id) if replay_drafts is not None else None
+            res = await generate_node(
+                plan,
+                ctx,
+                llm,
+                budget,
+                replay_draft=replay_d,
+                avoid_openings=list(used_openings),
+            )
+            if res.node is not None:
+                op = extract_seed_opening(res.node.seed_question)
+                if op and op not in used_openings:
+                    used_openings.append(op)
+            seq_results.append(res)
+            if on_progress is not None:
+                on_progress(idx, total)
+        return seq_results
+
     sem = asyncio.Semaphore(max(1, concurrency))
     completed = 0
     results: list[NodeResult | None] = [None] * total
@@ -287,7 +342,14 @@ async def generate_nodes(
         nonlocal completed
         replay_d = replay_drafts.get(plan.plan_id) if replay_drafts is not None else None
         async with sem:
-            res = await generate_node(plan, ctx, llm, budget, replay_draft=replay_d)
+            res = await generate_node(
+                plan,
+                ctx,
+                llm,
+                budget,
+                replay_draft=replay_d,
+                avoid_openings=list(used_openings),
+            )
         results[idx] = res
         completed += 1
         if on_progress is not None:
