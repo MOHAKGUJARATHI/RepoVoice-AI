@@ -307,6 +307,57 @@ CAPABILITY_RULES: tuple[CapabilityRule, ...] = (
         packages=frozenset({"pydantic"}),
         imports=frozenset({"pydantic"}),
     ),
+    CapabilityRule(
+        tag="llm_api",
+        packages=frozenset(
+            {
+                "openai",
+                "@anthropic-ai/sdk",
+                "anthropic",
+                "groq-sdk",
+                "@google/generative-ai",
+                "google-generativeai",
+                "langchain",
+                "llamaindex",
+                "cohere",
+                "together",
+                "ollama",
+            }
+        ),
+        imports=frozenset(
+            {
+                "openai",
+                "@anthropic-ai/sdk",
+                "anthropic",
+                "groq-sdk",
+                "groq",
+                "@google/generative-ai",
+                "google.generativeai",
+                "google-generativeai",
+                "langchain",
+                "llamaindex",
+                "llama_index",
+                "cohere",
+                "together",
+                "ollama",
+            }
+        ),
+        calls=frozenset(
+            {
+                "openai",
+                "anthropic",
+                "groq",
+                "googlegenerativeai",
+                "cohereclient",
+                "openai.chat.completions.create",
+                "chat.completions.create",
+                "responses.create",
+                "messages.create",
+                "generatetext",
+                "generatecontent",
+            }
+        ),
+    ),
 )
 
 
@@ -318,6 +369,10 @@ def _base_import_matches(module_name: str, targets: frozenset[str]) -> bool:
         parts = norm.split("/")
         scoped = "/".join(parts[:2])
         return scoped in targets
+    # Preserve two-part dotted Python packages such as google.generativeai before root fallback.
+    dotted_two = ".".join(norm.split(".")[:2])
+    if dotted_two in targets:
+        return True
     root = norm.split("/", 1)[0].split(".", 1)[0]
     return root in targets
 

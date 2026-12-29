@@ -237,7 +237,56 @@ TECH_TO_CAPABILITY: dict[str, str] = {
     "express.js": "express",
     "django": "django",
     "pydantic": "pydantic",
+    "openai": "llm_api",
+    "openai api": "llm_api",
+    "gpt": "llm_api",
+    "chatgpt": "llm_api",
+    "llm": "llm_api",
+    "llms": "llm_api",
+    "gemini": "llm_api",
+    "claude": "llm_api",
+    "anthropic": "llm_api",
+    "groq": "llm_api",
+    "langchain": "llm_api",
+    "llamaindex": "llm_api",
+    "cohere": "llm_api",
+    "together": "llm_api",
+    "ollama": "llm_api",
 }
+
+GENERIC_PATH_TOKENS: frozenset[str] = frozenset(
+    {
+        "backend",
+        "frontend",
+        "server",
+        "client",
+        "src",
+        "app",
+        "api",
+        "lib",
+        "utils",
+        "util",
+        "helpers",
+        "helper",
+        "common",
+        "shared",
+        "index",
+        "main",
+        "config",
+        "routes",
+        "route",
+        "controllers",
+        "controller",
+        "models",
+        "model",
+        "middlewares",
+        "middleware",
+        "services",
+    }
+)
+GENERIC_FRAMEWORK_TOKENS: frozenset[str] = frozenset(
+    {"express", "flask", "fastapi", "django", "react", "node", "cors", "helmet"}
+)
 
 NOT_DETECTABLE_KEYWORDS: tuple[str, ...] = (
     "kubernetes",
@@ -407,13 +456,20 @@ def _strip_ext(file_path: str) -> str:
     return file_path
 
 
+def _symbol_match_name(symbol_name: str) -> str:
+    """Strip synthetic '@file:line' suffix from <callback:CALLEE@file:line> names."""
+    if symbol_name.startswith("<callback:") and "@" in symbol_name:
+        return symbol_name.split("@", 1)[0].removeprefix("<callback:")
+    return symbol_name
+
+
 def _compute_idf_weights(index: CodeIndex) -> dict[str, float]:
     """Compute capped IDF weights over symbols + routes (rare tokens higher, common lower)."""
     doc_freq: Counter[str] = Counter()
     total_docs = 0
     for sym in index.symbols:
         total_docs += 1
-        doc_tokens = tokenize(_strip_ext(sym.file)) | tokenize(sym.name)
+        doc_tokens = tokenize(_strip_ext(sym.file)) | tokenize(_symbol_match_name(sym.name))
         for tok in doc_tokens:
             doc_freq[tok] += 1
     for route in index.routes:
@@ -518,7 +574,7 @@ def map_claim_to_code(
             distinct_literal_hits.update(path_hits & literal_tokens)
             reasons.append(f"path:{','.join(sorted(path_hits))}")
 
-        sym_hits = tokenize(sym.name) & query_tokens
+        sym_hits = tokenize(_symbol_match_name(sym.name)) & query_tokens
         if sym_hits:
             score += _weighted_token_score(sym_hits, literal_tokens, idf_map, WEIGHT_SYMBOL)
             distinct_literal_hits.update(sym_hits & literal_tokens)
@@ -567,6 +623,24 @@ def map_claim_to_code(
         if score > 0 and (sym.file, sym.name) in route_handler_keys:
             score += ROUTE_HANDLER_BONUS
             reasons.append("route_handler")
+
+        # Prevent unrelated symbols/callbacks (e.g. cron.schedule in backend/server.js) from
+        # matching solely via generic directory tokens ("backend/") or ubiquitous framework
+        # imports/capabilities ("express").
+        non_generic_imp = imp_hits - GENERIC_FRAMEWORK_TOKENS
+        non_generic_unowned_cap = [
+            t for t in unowned_file_tags if t not in GENERIC_FRAMEWORK_TOKENS
+        ]
+        only_generic_file_signal = (
+            not sym_hits
+            and not body_tags
+            and not non_generic_unowned_cap
+            and not non_generic_imp
+            and not (sym.comment and (tokenize(sym.comment) & query_tokens))
+            and (not path_hits or path_hits.issubset(GENERIC_PATH_TOKENS))
+        )
+        if only_generic_file_signal:
+            continue
 
         if score > 0:
             seen_files_with_match.add(sym.file)
