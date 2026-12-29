@@ -13,6 +13,9 @@ from app.builder.llm import (
     BuilderLlmError,
     GeminiBuilderLlm,
     GroqBuilderLlm,
+    GroqTokenPacer,
+    QuotaLowError,
+    parse_reset_duration_s,
     schema_field_paths,
     to_gemini_response_schema,
 )
@@ -96,7 +99,7 @@ async def test_gemini_429_wait_retry_and_thinking_level() -> None:
     assert res.model == "test-gemini"
     assert res.usage.prompt_tokens == 12
     assert res.usage.completion_tokens == 8
-    assert waits == [20.0]
+    assert waits == [30.0]
     assert seen_payloads[0]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "LOW"}
 
 
@@ -209,3 +212,130 @@ async def test_gemini_error_categories_and_no_body_in_logs(
     assert "category=schema_rejected" in caplog.text
     assert "category=safety_blocked" in caplog.text
     assert "category=empty_candidate" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_groq_pacer_sliding_window_and_header_correction() -> None:
+    """Fake-clock sliding 60s window waits when full and reconciles from usage/headers."""
+    assert parse_reset_duration_s("1m2.5s") == pytest.approx(62.5)
+    assert parse_reset_duration_s("500ms") == pytest.approx(0.5)
+
+    now = [0.0]
+    sleeps: list[float] = []
+
+    async def fake_sleep(s: float) -> None:
+        sleeps.append(s)
+        now[0] += s
+
+    pacer = GroqTokenPacer(1000, clock_fn=lambda: now[0], sleep_fn=fake_sleep)
+    w1, rid1 = await pacer.acquire("m", 700)
+    assert w1 == 0.0
+    pacer.reconcile("m", rid1, 600)
+
+    # Next request needs 600; 600 + 600 > 1000 -> must wait 60s until first expires.
+    w2, rid2 = await pacer.acquire("m", 600)
+    assert w2 == pytest.approx(60000.0)
+    assert sleeps == [pytest.approx(60.0)]
+    pacer.reconcile("m", rid2, 200, remaining_tokens=50, reset_seconds=5.0)
+
+    # Header block forces wait until reset_seconds elapsed.
+    w3, _rid3 = await pacer.acquire("m", 300)
+    assert w3 == pytest.approx(5000.0)
+
+
+@pytest.mark.asyncio
+async def test_groq_429_retries_fallback_length_retry_and_quota_guard() -> None:
+    """Covers 429 retry then success, fallback after 3 failures, length retry, and QuotaLowError."""
+    waits: list[float] = []
+
+    async def fake_sleep(s: float) -> None:
+        waits.append(s)
+
+    # 1) 429 twice then 200 on 3rd primary attempt
+    c1 = 0
+
+    def h_429_then_ok(_req: httpx.Request) -> httpx.Response:
+        nonlocal c1
+        c1 += 1
+        if c1 < 3:
+            return httpx.Response(429, headers={"retry-after": "2"})
+        return httpx.Response(
+            200,
+            headers={"x-ratelimit-remaining-requests": "50"},
+            json={
+                "choices": [{"message": {"content": '{"items":[{"name":"ok"}]}'}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(h_429_then_ok)) as client:
+        groq = GroqBuilderLlm(client, "k", "m", reasoning_effort="low")
+        chain = BuilderLlmChain([groq], budget=BuildBudget(5), sleep_fn=fake_sleep)
+        res = await chain.generate_json("sys json", "usr", _Sample)
+        assert res.parsed.items[0].name == "ok"
+        assert c1 == 3
+        assert waits == [2.0, 2.0]
+        chain.check_quota()
+
+    # 2) 3 primary 429 failures -> fallback to Gemini
+    order: list[str] = []
+
+    def h_fail_to_fb(req: httpx.Request) -> httpx.Response:
+        if "groq.com" in str(req.url):
+            order.append("groq")
+            return httpx.Response(429, headers={"retry-after": "1"})
+        order.append("gemini")
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": '{"items":[{"name":"fb"}]}'}]}}],
+                "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 5},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(h_fail_to_fb)) as client:
+        chain = BuilderLlmChain(
+            [GroqBuilderLlm(client, "k1", "m1"), GeminiBuilderLlm(client, "k2", "m2")],
+            budget=BuildBudget(6),
+            sleep_fn=fake_sleep,
+        )
+        res = await chain.generate_json("sys json", "usr", _Sample)
+        assert order == ["groq", "groq", "groq", "gemini"]
+        assert res.provider == "gemini"
+
+    # 3) finish_reason="length" raises cap once and retries
+    caps: list[int] = []
+
+    def h_length(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        caps.append(body["max_completion_tokens"])
+        if len(caps) == 1:
+            return httpx.Response(
+                200,
+                headers={"x-ratelimit-remaining-requests": "5"},
+                json={
+                    "choices": [{"message": {"content": ""}, "finish_reason": "length"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 1500},
+                },
+            )
+        return httpx.Response(
+            200,
+            headers={"x-ratelimit-remaining-requests": "4"},
+            json={
+                "choices": [{"message": {"content": '{"items":[{"name":"len"}]}'}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 20},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(h_length)) as client:
+        chain = BuilderLlmChain(
+            [GroqBuilderLlm(client, "k", "m", max_completion_tokens=1500)],
+            budget=BuildBudget(4),
+            min_daily_requests=15,
+            sleep_fn=fake_sleep,
+        )
+        res = await chain.generate_json("sys json", "usr", _Sample)
+        assert res.parsed.items[0].name == "len"
+        assert caps == [1500, 3000]
+        with pytest.raises(QuotaLowError):
+            chain.check_quota()

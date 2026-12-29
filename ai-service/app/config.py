@@ -53,10 +53,14 @@ class Settings(BaseSettings):
     graph_builder_fallback_provider: Literal["gemini", "groq"] | None = None
     graph_builder_fallback_model: str | None = None
     graph_llm_timeout_s: float = 60.0
-    graph_llm_concurrency: int = 2
+    graph_llm_concurrency: int = 1
     graph_max_llm_calls: int = 12
+    graph_min_nodes: int = 3
     graph_max_nodes: int = 6
     graph_max_claims: int = 8
+    graph_groq_tpm: int = 8000
+    graph_groq_reasoning_effort: str = "low"
+    graph_min_daily_requests: int = 15
     graph_thinking_level: str | None = None
     grader_model: str | None = None
 
