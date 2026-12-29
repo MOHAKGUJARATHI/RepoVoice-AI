@@ -380,3 +380,34 @@ def test_dedupe_nodes_by_seed() -> None:
     kept, dropped = dedupe_nodes_by_seed([n1, n2, n3])
     assert [n.node_id for n in kept] == ["n1", "n3"]
     assert dropped == 1
+
+
+def test_allowed_identifiers_in_prompt_and_min_signals_two() -> None:
+    """Prompt lists capped allowed_identifiers; 2 signals kept with signals_low=True."""
+    from app.builder.node_prompts import build_node_messages, extract_allowed_identifiers
+
+    plan = _code_plan()
+    allowed = extract_allowed_identifiers(plan)
+    assert "verifyToken" in allowed
+    assert "auth.js" in allowed
+    assert len(allowed) <= 40
+
+    _sys, user = build_node_messages(
+        plan,
+        mode="github",
+        project_name="PayHub",
+        project_summary="Auth API.",
+        tech_stack=["JWT"],
+    )
+    assert "allowed_identifiers:" in user
+    assert "verifyToken" in user
+
+    two_sigs = _valid_draft(expected_signals=["signature expiry check", "refresh token rotation"])
+    res_low = validate_node_draft(two_sigs, plan, None, "github", min_signals=2)
+    assert res_low.is_valid
+    assert res_low.signals_low is True
+
+    one_sig = _valid_draft(expected_signals=["signature expiry check"])
+    res_too_low = validate_node_draft(one_sig, plan, None, "github", min_signals=2)
+    assert not res_too_low.is_valid
+    assert any(v.rule == "expected_signals_count" for v in res_too_low.violations)
