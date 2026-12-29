@@ -14,6 +14,7 @@ from app.builder.claims import (
     ClaimExtractionError,
     ResumeClaim,
     ResumeClaims,
+    ensure_headline_claim,
     extract_claims_with_stats,
     validate_and_filter_claims,
 )
@@ -32,7 +33,7 @@ from app.builder.node_generation import (
     generate_nodes,
 )
 from app.builder.node_validators import dedupe_nodes_by_seed, extract_seed_opening
-from app.builder.planning import plan_node_pools
+from app.builder.planning import is_limit_claim, plan_node_pools
 from app.builder.project_match import select_project
 from app.builder.resume_text import redact_resume_pii_with_stats
 from app.builder.schemas import (
@@ -47,7 +48,7 @@ from app.builder.schemas import (
     SourceMode,
 )
 from app.config import Settings
-from app.ingest.claim_mapping import crosscheck
+from app.ingest.claim_mapping import Claim, CodeMatch, crosscheck, map_claim_to_code
 from app.ingest.code_index import CodeIndex, build_code_index
 from app.ingest.repo_cloner import RepoIngestError
 from app.ingest.repo_snapshot import RepoSnapshot, build_snapshot
@@ -95,6 +96,7 @@ class GraphBuildOutcome:
     raw_drafts: dict[str, NodeDraft]
     node_results: list[NodeResult]
     selected_claims: list[tuple[str | None, ResumeClaim]]
+    limit_claim_debug: list[tuple[str, list[CodeMatch]]]
 
 
 def _emit(cb: ProgressFn | None, stage: str, done: int, total: int) -> None:
@@ -291,6 +293,33 @@ async def build_question_graph_with_drafts(
             project_name=project_name,
             allow_multi=allow_multi,
         )
+        # Synthesize verbatim-grounded headline claim if project lacks a summary claim.
+        if selection.projects:
+            updated_projects = [
+                ensure_headline_claim(proj, redacted.text) for proj in selection.projects
+            ]
+            primary_updated = (
+                next(
+                    (p for p in updated_projects if p.name == selection.project.name),
+                    updated_projects[0],
+                )
+                if selection.project is not None
+                else updated_projects[0]
+            )
+            merged_claims = [c for p in updated_projects for c in p.claims]
+            selection = selection.model_copy(
+                update={
+                    "project": primary_updated,
+                    "projects": updated_projects,
+                    "claims": merged_claims,
+                }
+            )
+        limit_claim_debug: list[tuple[str, list[CodeMatch]]] = []
+        if index is not None:
+            for c in selection.claims:
+                if is_limit_claim(c):
+                    cm_c = Claim(id=c.id, text=c.text, technologies=c.technologies)
+                    limit_claim_debug.append((c.id, map_claim_to_code(cm_c, index, top_k=5)))
         primary_plans, backfill_plans = plan_node_pools(selection, index, effective_settings)
         _emit(on_progress, "planning", 1, 1)
 
@@ -309,6 +338,7 @@ async def build_question_graph_with_drafts(
             tech_stack=tech_stack,
             index=index,
             repo_summary=repo_summary,
+            min_signals=effective_settings.graph_min_signals,
         )
 
         def _gen_progress(done: int, total: int) -> None:
@@ -418,6 +448,7 @@ async def build_question_graph_with_drafts(
                     )
                 )
 
+        signals_low_nodes = [n.node_id for n in ordered_nodes if n.signals_low]
         if isinstance(active_llm, BuilderLlmChain):
             b_stats = BuilderStats(
                 llm_calls=active_llm.calls_made,
@@ -430,12 +461,14 @@ async def build_question_graph_with_drafts(
                 remaining_daily_requests=active_llm.remaining_daily_requests,
                 drops_by_reason=dict(sorted(drops.items())),
                 retries_by_reason=dict(sorted(retries.items())),
+                signals_low_count=len(signals_low_nodes),
             )
         else:
             b_stats = BuilderStats(
                 llm_calls=budget.calls_used,
                 drops_by_reason=dict(sorted(drops.items())),
                 retries_by_reason=dict(sorted(retries.items())),
+                signals_low_count=len(signals_low_nodes),
             )
 
         meta = QuestionGraphMeta(
@@ -447,6 +480,7 @@ async def build_question_graph_with_drafts(
             builder_stats=b_stats,
             secret_warnings=secret_warnings,
             cross_check_summary=cc_summary,
+            signals_low_nodes=signals_low_nodes,
             created_at=datetime.now(UTC).isoformat(),
         )
         graph = QuestionGraph(
@@ -471,6 +505,7 @@ async def build_question_graph_with_drafts(
             raw_drafts=raw_drafts,
             node_results=node_results,
             selected_claims=selected_claims,
+            limit_claim_debug=limit_claim_debug,
         )
     finally:
         if owns_client and http_client is not None:

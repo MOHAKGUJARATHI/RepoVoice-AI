@@ -67,6 +67,7 @@ class QuestionNode(BaseModel):
     probes: Probes
     difficulty: int
     grounding: list[GroundingRef] = []
+    signals_low: bool = False
     audio_ids: list[str] | None = None
 
 
@@ -120,6 +121,7 @@ class BuilderStats(BaseModel):
     remaining_daily_requests: int | None = None
     drops_by_reason: dict[str, int] = {}
     retries_by_reason: dict[str, int] = {}
+    signals_low_count: int = 0
 
 
 class QuestionGraphMeta(BaseModel):
@@ -135,6 +137,7 @@ class QuestionGraphMeta(BaseModel):
     builder_stats: BuilderStats
     secret_warnings: list[SecretWarningSummary] = []
     cross_check_summary: list[CrossCheckSummary] = []
+    signals_low_nodes: list[str] = []
     created_at: str
 
 

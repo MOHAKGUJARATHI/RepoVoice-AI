@@ -366,3 +366,208 @@ def test_llm_api_capability_core_post_route_and_mvc_does_not_steal_cron() -> Non
         if p.evidence and "cron.schedule" in (p.evidence[0].symbol or ""):
             assert p.source == "discovery"
             assert p.claim is None
+
+
+def test_core_flow_independent_of_claims_and_limit_prefers_middleware() -> None:
+    """Core route gets route_chain + core_handler even with no OpenAI claim; limit prefers MW."""
+    from app.builder.planning import plan_node_pools
+
+    idx = _build_index(
+        [
+            (
+                "backend/package.json",
+                "json",
+                '{"dependencies":{"express":"^4","openai":"^4","node-cron":"^3"}}',
+            ),
+            (
+                "backend/controllers/openAIController.js",
+                "javascript",
+                "\n".join(
+                    [
+                        'const OpenAI = require("openai");',
+                        "const openAIController = async (req, res) => {",
+                        "  const client = new OpenAI({ apiKey: process.env.OPENAI_KEY });",
+                        "  return res.json(await client.chat.completions.create({}));",
+                        "};",
+                        "module.exports = { openAIController };",
+                    ]
+                ),
+            ),
+            (
+                "backend/middlewares/isAuthenticated.js",
+                "javascript",
+                "const isAuthenticated = (req, res, next) => next();\n"
+                "module.exports = isAuthenticated;\n",
+            ),
+            (
+                "backend/middlewares/checkApiRequestLimit.js",
+                "javascript",
+                "\n".join(
+                    [
+                        "const checkApiRequestLimit = async (req, res, next) => {",
+                        "  if (req.user.apiRequestCount >= req.user.monthlyRequestCount) {",
+                        '    return res.status(403).json({ message: "limit reached" });',
+                        "  }",
+                        "  return next();",
+                        "};",
+                        "module.exports = checkApiRequestLimit;",
+                    ]
+                ),
+            ),
+            (
+                "backend/controllers/handleStripePayment.js",
+                "javascript",
+                "\n".join(
+                    [
+                        "const handleFreeSubscription = async (req, res) => {",
+                        "  req.user.monthlyRequestCount = 50;",
+                        "  await req.user.save();",
+                        "  return res.json({ ok: true });",
+                        "};",
+                        "module.exports = { handleFreeSubscription };",
+                    ]
+                ),
+            ),
+            (
+                "backend/routes/openAIRouter.js",
+                "javascript",
+                "\n".join(
+                    [
+                        'const express = require("express");',
+                        'const isAuthenticated = require("../middlewares/isAuthenticated");',
+                        'const checkApiRequestLimit = require('
+                        '"../middlewares/checkApiRequestLimit");',
+                        'const { openAIController } = require("../controllers/openAIController");',
+                        "const openAIRouter = express.Router();",
+                        'openAIRouter.post("/generate", isAuthenticated, '
+                        "checkApiRequestLimit, openAIController);",
+                        "module.exports = openAIRouter;",
+                    ]
+                ),
+            ),
+            (
+                "backend/server.js",
+                "javascript",
+                "\n".join(
+                    [
+                        'const express = require("express");',
+                        'const cron = require("node-cron");',
+                        'const openAIRouter = require("./routes/openAIRouter");',
+                        "const app = express();",
+                        'app.use("/api/v1/openai", openAIRouter);',
+                        'cron.schedule("0 * * * *", async () => {',
+                        '  return cron.schedule("0 0 * * *", () => {});',
+                        "});",
+                    ]
+                ),
+            ),
+        ]
+    )
+
+    # ZERO OpenAI claim — core flow must STILL produce route_chain + core_handler!
+    rc = ResumeClaims(
+        projects=[
+            ResumeProject(
+                name="Content App",
+                summary="Web app.",
+                technologies=["Express"],
+                claims=[
+                    ResumeClaim(
+                        id="c9",
+                        text="Designed trial subscription system with per-user generation limits.",
+                        technologies=[],
+                    )
+                ],
+            )
+        ]
+    )
+    sel = select_project(rc, None, idx)
+    primary, backfill = plan_node_pools(sel, idx, Settings(graph_max_nodes=6, graph_max_claims=8))
+    all_plans = [*primary, *backfill]
+
+    topics = [p.topic for p in primary]
+    assert "route_chain" in topics
+    assert "core_handler" in topics
+    rc_plan = next(p for p in primary if p.topic == "route_chain")
+    assert rc_plan.source == "discovery"
+    assert rc_plan.claim is None
+    ev_syms = [e.symbol for e in rc_plan.evidence]
+    assert "isAuthenticated" in ev_syms
+    assert "checkApiRequestLimit" in ev_syms
+
+    # Core flow precedes discovery (cron) plans!
+    rc_idx = primary.index(rc_plan)
+    cron_indices = [
+        i for i, p in enumerate(primary) if p.topic == "scheduled job"
+    ]
+    if cron_indices:
+        assert rc_idx < cron_indices[0]
+
+    # For limit claim c9, checkApiRequestLimit ranks BEFORE handleFreeSubscription!
+    c9_code = [
+        p for p in all_plans if p.claim is not None and p.claim.id == "c9" and p.node_type == "code"
+    ]
+    assert c9_code
+    assert c9_code[0].evidence[0].symbol == "checkApiRequestLimit"
+
+
+def test_per_claim_diversity_cap_with_three_matching_symbols() -> None:
+    """With >2 claims, a single auth claim gets <=1 first-pass and <=2 total plans."""
+    from app.builder.planning import plan_node_pools
+
+    idx = _build_index(
+        [
+            ("package.json", "json", '{"dependencies":{"express":"^4","jsonwebtoken":"^9"}}'),
+            (
+                "src/authA.js",
+                "javascript",
+                'const jwt = require("jsonwebtoken");\n'
+                "function loginUser(req, res) { return jwt.sign({}, 'k'); }\n",
+            ),
+            (
+                "src/authB.js",
+                "javascript",
+                'const jwt = require("jsonwebtoken");\n'
+                "function checkAuth(req, res) { return jwt.verify('t', 'k'); }\n",
+            ),
+            (
+                "src/authC.js",
+                "javascript",
+                'const jwt = require("jsonwebtoken");\n'
+                "function refreshJwt(req, res) { return jwt.sign({}, 'k'); }\n",
+            ),
+            (
+                "src/pay.js",
+                "javascript",
+                "function chargeCard(req, res) { return res.json({ ok: true }); }\n",
+            ),
+            (
+                "src/notify.js",
+                "javascript",
+                "function sendEmail(req, res) { return res.json({ sent: true }); }\n",
+            ),
+        ]
+    )
+    rc = ResumeClaims(
+        projects=[
+            ResumeProject(
+                name="App",
+                summary="API.",
+                technologies=["JWT"],
+                claims=[
+                    ResumeClaim(
+                        id="c1",
+                        text="Implemented JWT authentication.",
+                        technologies=["JWT"],
+                    ),
+                    ResumeClaim(id="c2", text="Built charge card endpoint.", technologies=[]),
+                    ResumeClaim(id="c3", text="Added email notification sender.", technologies=[]),
+                ],
+            )
+        ]
+    )
+    sel = select_project(rc, None, idx)
+    primary, backfill = plan_node_pools(sel, idx, Settings(graph_max_nodes=6, graph_max_claims=8))
+    all_plans = [*primary, *backfill]
+    c1_count = sum(1 for p in all_plans if p.claim is not None and p.claim.id == "c1")
+    assert c1_count <= 2

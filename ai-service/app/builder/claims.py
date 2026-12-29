@@ -130,6 +130,7 @@ class ResumeClaim(BaseModel):
     text: str
     quote: str = ""
     technologies: list[str] = []
+    headline: bool = False
 
 
 class ResumeProject(BaseModel):
@@ -259,6 +260,75 @@ def _is_valid_quote(quote: str, norm_quote_resume: str) -> bool:
     if len(norm_q) < 8:
         return False
     return norm_q in norm_quote_resume
+
+
+def _project_has_headline_claim(project: ResumeProject) -> bool:
+    """Return True if project already has a claim summarizing what the project is."""
+    summary_toks = _content_tokens(project.summary)
+    name_low = project.name.strip().lower()
+    name_toks = _content_tokens(project.name)
+    for claim in project.claims:
+        if claim.headline:
+            return True
+        if name_low and len(name_low) >= 4 and name_low in claim.text.lower():
+            return True
+        c_toks = _content_tokens(claim.text)
+        if summary_toks and len(c_toks & summary_toks) / len(summary_toks) >= 0.5:
+            return True
+        if len(name_toks) >= 2 and len(c_toks & name_toks) >= 2:
+            return True
+    return False
+
+
+def ensure_headline_claim(
+    project: ResumeProject,
+    redacted_resume_text: str,
+) -> ResumeProject:
+    """Synthesize a verbatim-grounded headline claim from project summary if missing."""
+    if not project.summary.strip() or _project_has_headline_claim(project):
+        return project
+
+    norm_resume = normalize_for_quote(redacted_resume_text)
+    matched_quote: str | None = None
+    if _is_valid_quote(project.summary, norm_resume):
+        matched_quote = project.summary.strip()[:MAX_QUOTE_CHARS]
+    else:
+        target_toks = _content_tokens(f"{project.name} {project.summary}")
+        best_ratio = 0.0
+        best_line: str | None = None
+        for raw_line in redacted_resume_text.splitlines():
+            line = normalize_llm_text(raw_line)
+            if len(line) < 8:
+                continue
+            cand_q = line[:MAX_QUOTE_CHARS]
+            if not _is_valid_quote(cand_q, norm_resume):
+                continue
+            line_toks = _content_tokens(line)
+            if not target_toks or not line_toks:
+                continue
+            ratio = len(line_toks & target_toks) / len(target_toks)
+            if ratio > best_ratio:
+                best_ratio = ratio
+                best_line = cand_q
+        if best_line is not None and best_ratio >= 0.40:
+            matched_quote = best_line
+
+    if matched_quote is None:
+        return project
+
+    headline_techs = [
+        tech
+        for tech in project.technologies
+        if _tech_in_text(tech, matched_quote)
+    ]
+    headline_claim = ResumeClaim(
+        id="h1",
+        text=normalize_llm_text(project.summary)[:MAX_CLAIM_TEXT_CHARS],
+        quote=matched_quote,
+        technologies=headline_techs,
+        headline=True,
+    )
+    return project.model_copy(update={"claims": [headline_claim, *project.claims]})
 
 
 def _content_tokens(value: str) -> set[str]:

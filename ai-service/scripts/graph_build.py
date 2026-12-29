@@ -110,11 +110,12 @@ async def _run(args: argparse.Namespace) -> int:
 
     covered_claims: dict[tuple[str | None, str], list[str]] = {}
     for idx, node in enumerate(graph.nodes, start=1):
+        sig_flag = " signals_low=True" if node.signals_low else ""
         print(
             f"\n[{idx}] id={node.node_id} plan={node.plan_id or '-'} "
             f"project={node.project_name or '-'} type={node.node_type} "
             f"src={node.source} claim_id={node.claim_id or '-'} "
-            f"file_ref={node.file_ref or '-'} diff={node.difficulty}"
+            f"file_ref={node.file_ref or '-'} diff={node.difficulty}{sig_flag}"
         )
         print(f"  concept: {node.concept}")
         if node.resume_claim:
@@ -146,8 +147,20 @@ async def _run(args: argparse.Namespace) -> int:
                 f"src={dr.plan.source} "
                 f"claim_id={dr.plan.claim.id if dr.plan.claim is not None else '-'} "
                 f"type={dr.plan.node_type} retries={dr.retries} "
-                f"reason={dr.drop_reason} rules={dr.violation_rules}"
+                f"reason={dr.drop_reason} rules={dr.violation_rules} "
+                f"offending={dr.offending_tokens}"
             )
+
+    if outcome.limit_claim_debug:
+        print("\nlimit_claim_top_matches:")
+        for c_id, matches in outcome.limit_claim_debug:
+            print(f"  claim_id={c_id}:")
+            for m in matches:
+                target = m.route or m.symbol or "-"
+                print(
+                    f"    score={m.score} file={m.file}:{m.start_line} "
+                    f"target={target} reasons={m.reasons}"
+                )
 
     if outcome.selected_claims:
         print("\nclaim_coverage:")
@@ -155,8 +168,9 @@ async def _run(args: argparse.Namespace) -> int:
             node_ids = covered_claims.get((p_name, claim.id), [])
             status = "covered" if node_ids else "uncovered"
             target = ",".join(node_ids) if node_ids else "-"
+            h_tag = " [headline]" if claim.headline else ""
             print(
-                f"  [{status}] project={p_name or '-'} claim_id={claim.id} "
+                f"  [{status}]{h_tag} project={p_name or '-'} claim_id={claim.id} "
                 f"nodes={target} text={claim.text}"
             )
 
@@ -166,8 +180,11 @@ async def _run(args: argparse.Namespace) -> int:
         f"prompt_tokens={st.prompt_tokens} completion_tokens={st.completion_tokens} "
         f"providers={st.providers_used} models={st.models_used} "
         f"llm_latency_ms={st.latency_ms} pace_wait_ms={st.pace_wait_ms} "
-        f"remaining_daily_requests={st.remaining_daily_requests}"
+        f"remaining_daily_requests={st.remaining_daily_requests} "
+        f"signals_low_count={st.signals_low_count}"
     )
+    if graph.meta.signals_low_nodes:
+        print(f"signals_low_nodes: {graph.meta.signals_low_nodes}")
     print(f"drops_by_reason: {st.drops_by_reason}")
     print(f"retries_by_reason: {st.retries_by_reason}")
     if graph.meta.secret_warnings:

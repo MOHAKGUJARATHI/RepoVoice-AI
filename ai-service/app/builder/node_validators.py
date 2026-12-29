@@ -467,6 +467,7 @@ class NodeValidationResult:
     violations: list[Violation]
     signals_removed: int = 0
     wrong_answers_removed: int = 0
+    signals_low: bool = False
 
     @property
     def is_valid(self) -> bool:
@@ -875,6 +876,7 @@ def validate_node_draft(
     *,
     project_name: str | None = None,
     avoid_openings: list[str] | None = None,
+    min_signals: int = MIN_SIGNALS,
 ) -> NodeValidationResult:
     """Normalize and validate a NodeDraft against grounding, premise, voice, and safety rules."""
     draft = _normalize_draft(raw_draft)
@@ -952,8 +954,15 @@ def validate_node_draft(
         update={"expected_signals": kept_signals, "common_wrong_answers": kept_wrongs}
     )
 
-    if len(draft.expected_signals) < MIN_SIGNALS or len(draft.expected_signals) > MAX_SIGNALS:
+    effective_min_signals = max(1, min(min_signals, MAX_SIGNALS))
+    signals_low = False
+    if (
+        len(draft.expected_signals) < effective_min_signals
+        or len(draft.expected_signals) > MAX_SIGNALS
+    ):
         violations.append(Violation(rule="expected_signals_count"))
+    elif len(draft.expected_signals) < MIN_SIGNALS:
+        signals_low = True
     if (
         len(draft.common_wrong_answers) < MIN_WRONG_ANSWERS
         or len(draft.common_wrong_answers) > MAX_WRONG_ANSWERS
@@ -1028,6 +1037,7 @@ def validate_node_draft(
         violations=violations,
         signals_removed=signals_removed,
         wrong_answers_removed=wrongs_removed,
+        signals_low=signals_low,
     )
 
 
