@@ -536,3 +536,104 @@ async def test_three_project_scoping_prevents_contamination_and_backfills() -> N
     assert "aws s3" not in blob
     assert "jwt" not in blob
     assert graph.meta.builder_stats.drops_by_reason.get("question_unsupported_technology") == 1
+
+
+@pytest.mark.asyncio
+async def test_headline_synthesis_signals_patch_and_offending_tokens() -> None:
+    """Tests ensure_headline_claim, tiny SignalsPatch repair, defaults, and offending_tokens."""
+    from app.builder.claims import ensure_headline_claim
+    from app.builder.node_generation import NodeGenerationContext, SignalsPatch, generate_node
+    from app.builder.planning import NodePlan
+
+    s = Settings()
+    assert s.graph_max_llm_calls == 16
+    assert s.graph_min_signals == 2
+
+    resume_text = (
+        "AI Chat Content Generator\n"
+        "Full-stack AI content platform built with React, Express, MongoDB, and OpenAI.\n"
+        "Implemented JWT authentication.\n"
+    )
+    proj = ResumeProject(
+        name="AI Chat Content Generator",
+        summary="Full-stack AI content platform built with React, Express, MongoDB, and OpenAI.",
+        technologies=["React", "Express", "MongoDB", "OpenAI"],
+        claims=[
+            ResumeClaim(
+                id="c1",
+                text="Implemented JWT authentication.",
+                quote="Implemented JWT authentication.",
+                technologies=["JWT"],
+            )
+        ],
+    )
+    updated = ensure_headline_claim(proj, resume_text)
+    assert updated.claims[0].headline is True
+    assert updated.claims[0].id == "h1"
+    # Second call is idempotent.
+    assert len(ensure_headline_claim(updated, resume_text).claims) == len(updated.claims)
+
+    class _PatchLlm:
+        def __init__(self) -> None:
+            self.schemas: list[str] = []
+
+        async def generate_json(
+            self,
+            system: str,
+            user: str,
+            schema_model: type[_T],
+        ) -> BuilderResult[_T]:
+            self.schemas.append(schema_model.__name__)
+            if schema_model is SignalsPatch:
+                return BuilderResult(
+                    parsed=schema_model.model_validate(
+                        {"expected_signals": ["error response mapping", "fallback retry plan"]}
+                    ),
+                    usage=LlmUsage(prompt_tokens=20, completion_tokens=15),
+                    provider="fake",
+                    model="fake",
+                    latency_ms=5.0,
+                )
+            d = _canned_draft(
+                "How does your authentication flow handle expired tokens during active sessions?",
+                signals=["single surviving signal"],
+            )
+            return BuilderResult(
+                parsed=schema_model.model_validate(d.model_dump()),
+                usage=LlmUsage(prompt_tokens=40, completion_tokens=30),
+                provider="fake",
+                model="fake",
+                latency_ms=5.0,
+            )
+
+    plan = NodePlan(
+        plan_id="p2",
+        node_type="claim",
+        source="claim",
+        project_name="PayHub",
+        project_technologies=["JWT"],
+        claim=ResumeClaim(id="c1", text="JWT auth.", quote="JWT auth.", technologies=["JWT"]),
+        technologies=["JWT"],
+        priority=10,
+    )
+    ctx = NodeGenerationContext(
+        mode="resume_only",
+        project_name="PayHub",
+        project_summary="Auth API.",
+        tech_stack=["JWT"],
+        min_signals=2,
+    )
+    patch_llm = _PatchLlm()
+    res = await generate_node(plan, ctx, patch_llm)
+    assert patch_llm.schemas == ["NodeDraft", "SignalsPatch"]
+    assert res.node is not None
+    assert res.retries == 1
+    assert len(res.node.expected_signals) == 3
+
+    # Replay drop populates offending_tokens (names only).
+    bad = _canned_draft(
+        "How did fakeHelper handle expired tokens during active user sessions?"
+    )
+    drop_res = await generate_node(plan, ctx, None, replay_draft=bad)
+    assert drop_res.node is None
+    assert "fakeHelper" in drop_res.offending_tokens
