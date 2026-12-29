@@ -114,15 +114,29 @@ def test_select_project_ambiguous_no_repo_and_explicit_override() -> None:
     ref = RepoRef(owner="o", repo="chat-platform", canonical_url="https://github.com/o/chat-platform")
     amb = select_project(tied, ref, None)
     assert amb.ambiguous is True
-    assert len(amb.claims) == 2
+    assert len(amb.projects) == 1
+    assert len(amb.claims) == 1
+    assert amb.projects_considered == ["Chat App", "Chat Service"]
+
+    amb_multi = select_project(tied, ref, None, allow_multi=True)
+    assert amb_multi.ambiguous is True
+    assert len(amb_multi.projects) == 2
+    assert len(amb_multi.claims) == 2
 
     no_repo = select_project(_claims(), None, None)
     assert no_repo.ambiguous is False
     assert no_repo.project is not None
     assert no_repo.project.name == "Content Generator App v2"
-    assert len(no_repo.claims) == 3
+    assert len(no_repo.projects) == 1
+    assert len(no_repo.claims) == 2
+    assert no_repo.projects_considered == ["Content Generator App v2", "Face Mesh Tracker"]
+
+    no_repo_multi = select_project(_claims(), None, None, allow_multi=True)
+    assert len(no_repo_multi.projects) == 2
+    assert len(no_repo_multi.claims) == 3
 
     explicit = select_project(_claims(), None, None, project_name="face mesh")
     assert explicit.ambiguous is False
     assert explicit.project is not None
     assert explicit.project.name == "Face Mesh Tracker"
+    assert len(explicit.claims) == 1

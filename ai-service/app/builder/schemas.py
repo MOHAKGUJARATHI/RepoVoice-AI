@@ -55,6 +55,9 @@ class QuestionNode(BaseModel):
     source_mode: SourceMode
     node_type: NodeType
     source: NodeSource
+    project_name: str | None = None
+    plan_id: str | None = None
+    claim_id: str | None = None
     file_ref: str | None = None
     resume_claim: str | None = None
     concept: str
@@ -127,6 +130,7 @@ class QuestionGraphMeta(BaseModel):
     mode: SourceMode
     fallback_reason: str | None = None
     project_name: str | None = None
+    projects_considered: list[str] = []
     repo: RepoSummary | None = None
     builder_stats: BuilderStats
     secret_warnings: list[SecretWarningSummary] = []
