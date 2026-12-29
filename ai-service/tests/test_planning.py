@@ -237,3 +237,132 @@ def test_plan_nodes_resume_only_mode() -> None:
     assert plans[1].claim is not None and plans[1].claim.id == "c2"
     assert all(p.evidence == [] for p in plans)
     assert all(p.node_type != "cross_check" for p in plans)
+
+
+def test_llm_api_capability_core_post_route_and_mvc_does_not_steal_cron() -> None:
+    """OpenAI API -> found via llm_api; core POST route precedes discovery; MVC != cron."""
+    from app.ingest.claim_mapping import crosscheck
+
+    idx = _build_index(
+        [
+            (
+                "backend/package.json",
+                "json",
+                (
+                    '{"dependencies":{"express":"^4","openai":"^4",'
+                    '"node-cron":"^3","jsonwebtoken":"^9"}}'
+                ),
+            ),
+            (
+                "backend/controllers/openAIController.js",
+                "javascript",
+                "\n".join(
+                    [
+                        'const OpenAI = require("openai");',
+                        "const openAIController = async (req, res) => {",
+                        "  const client = new OpenAI({ apiKey: process.env.OPENAI_KEY });",
+                        "  return res.json(await client.chat.completions.create({}));",
+                        "};",
+                        "module.exports = { openAIController };",
+                    ]
+                ),
+            ),
+            (
+                "backend/middlewares/isAuthenticated.js",
+                "javascript",
+                "const isAuthenticated = (req, res, next) => next();\n"
+                "module.exports = isAuthenticated;\n",
+            ),
+            (
+                "backend/middlewares/checkApiRequestLimit.js",
+                "javascript",
+                "const checkApiRequestLimit = (req, res, next) => next();\n"
+                "module.exports = checkApiRequestLimit;\n",
+            ),
+            (
+                "backend/routes/openAIRouter.js",
+                "javascript",
+                "\n".join(
+                    [
+                        'const express = require("express");',
+                        'const isAuthenticated = require("../middlewares/isAuthenticated");',
+                        'const checkApiRequestLimit = require('
+                        '"../middlewares/checkApiRequestLimit");',
+                        'const { openAIController } = require("../controllers/openAIController");',
+                        "const openAIRouter = express.Router();",
+                        'openAIRouter.post("/generate", isAuthenticated, '
+                        "checkApiRequestLimit, openAIController);",
+                        "module.exports = openAIRouter;",
+                    ]
+                ),
+            ),
+            (
+                "backend/server.js",
+                "javascript",
+                "\n".join(
+                    [
+                        'const express = require("express");',
+                        'const cron = require("node-cron");',
+                        'const openAIRouter = require("./routes/openAIRouter");',
+                        "const app = express();",
+                        'app.use("/api/v1/openai", openAIRouter);',
+                        'cron.schedule("0 * * * *", async () => {',
+                        '  return cron.schedule("0 0 * * *", () => {});',
+                        "});",
+                    ]
+                ),
+            ),
+        ]
+    )
+
+    # OpenAI API cross-check MUST be found (high) via llm_api!
+    findings = crosscheck(["OpenAI API"], idx)
+    assert len(findings) == 1
+    assert findings[0].status == "found"
+    assert findings[0].confidence == "high"
+
+    rc = ResumeClaims(
+        projects=[
+            ResumeProject(
+                name="AI Chat Content Generator",
+                summary="Full-stack generator using OpenAI API.",
+                technologies=["OpenAI API", "Express", "JWT"],
+                claims=[
+                    ResumeClaim(
+                        id="c1",
+                        text="Structured backend using MVC architecture for maintainability.",
+                        technologies=[],
+                    ),
+                    ResumeClaim(
+                        id="c2",
+                        text="Built AI content generation endpoint using OpenAI API.",
+                        technologies=["OpenAI API"],
+                    ),
+                ],
+            )
+        ]
+    )
+    sel = select_project(rc, None, idx)
+    plans = plan_nodes(sel, idx, Settings(graph_max_nodes=6, graph_max_claims=8))
+
+    # Core LLM feature claim gets a code plan BEFORE discovery, preferring POST route + middleware!
+    core_idx = next(
+        i for i, p in enumerate(plans) if p.claim is not None and p.claim.id == "c2"
+    )
+    disc_indices = [i for i, p in enumerate(plans) if p.source == "discovery"]
+    assert plans[core_idx].node_type == "code"
+    assert plans[core_idx].evidence[0].route == "POST /api/v1/openai/generate"
+    assert plans[core_idx].evidence[0].route_middleware == [
+        "isAuthenticated",
+        "checkApiRequestLimit",
+    ]
+    if disc_indices:
+        assert core_idx < disc_indices[0]
+
+    # Discovery cron node MUST have source="discovery" and claim=None (never MVC claim!).
+    for p in plans:
+        if p.source == "discovery":
+            assert p.claim is None
+        if p.evidence and "cron.schedule" in (p.evidence[0].symbol or ""):
+            assert p.source == "discovery"
+            assert p.claim is None

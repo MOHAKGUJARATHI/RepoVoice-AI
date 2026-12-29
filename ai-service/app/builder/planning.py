@@ -70,6 +70,7 @@ class EvidenceBundle(BaseModel):
     end_line: int
     snippet: str = ""
     route: str | None = None
+    route_middleware: list[str] = []
     reasons: list[str] = []
 
 
@@ -79,6 +80,9 @@ class NodePlan(BaseModel):
     plan_id: str
     node_type: Literal["overview", "code", "claim", "cross_check"]
     source: Literal["overview", "cross_check", "claim", "discovery"] = "claim"
+    project_name: str | None = None
+    project_summary: str = ""
+    project_technologies: list[str] = []
     topic: str | None = None
     claim: ResumeClaim | None = None
     technologies: list[str] = []
@@ -93,6 +97,11 @@ class _CodeCandidate:
     claim: ResumeClaim
     bundle: EvidenceBundle
     dedupe_key: tuple[str, str]
+    owner_project_name: str | None = None
+    owner_project_summary: str = ""
+    owner_project_technologies: tuple[str, ...] = ()
+    is_post_route_with_mw: bool = False
+    has_llm_api: bool = False
 
 
 def _symbol_tokens(name: str | None) -> set[str]:
@@ -148,13 +157,40 @@ def _snippet_for_match(match: CodeMatch, index: CodeIndex) -> str:
     return ""
 
 
-def _route_has_middleware(match: CodeMatch, index: CodeIndex) -> bool:
+def _route_middleware_for_match(match: CodeMatch, index: CodeIndex) -> list[str]:
     if match.route is None:
-        return False
+        return []
     for route in index.routes:
         label = f"{route.method.upper()} {route.full_path or route.path}"
         if label == match.route and route.file == match.file and route.line == match.start_line:
-            return len(route.middleware) > 0
+            return list(route.middleware)
+    return []
+
+
+def _route_has_middleware(match: CodeMatch, index: CodeIndex) -> bool:
+    return len(_route_middleware_for_match(match, index)) > 0
+
+
+def _match_has_llm_api(match: CodeMatch, index: CodeIndex) -> bool:
+    if any("llm_api" in r for r in match.reasons):
+        return True
+    for hit in index.capabilities:
+        if (
+            hit.tag.lower() == "llm_api"
+            and hit.file == match.file
+            and match.start_line <= hit.line <= match.end_line
+        ):
+            return True
+    if match.route is not None and match.symbol is not None:
+        for sym in index.symbols:
+            if sym.name == match.symbol:
+                for hit in index.capabilities:
+                    if (
+                        hit.tag.lower() == "llm_api"
+                        and hit.file == sym.file
+                        and sym.start_line <= hit.line <= sym.end_line
+                    ):
+                        return True
     return False
 
 
@@ -183,22 +219,69 @@ def _score_code_candidate(match: CodeMatch, index: CodeIndex) -> float:
     return score
 
 
-def _project_technologies(selection: ProjectSelection) -> list[str]:
+def _single_project_technologies(
+    proj_techs: list[str],
+    proj_claims: list[ResumeClaim],
+) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
-    for proj in selection.projects:
-        for tech in proj.technologies:
-            key = tech.strip().lower()
-            if key and key not in seen:
-                seen.add(key)
-                out.append(tech.strip())
-    for claim in selection.claims:
+    for tech in proj_techs:
+        key = tech.strip().lower()
+        if key and key not in seen:
+            seen.add(key)
+            out.append(tech.strip())
+    for claim in proj_claims:
         for tech in claim.technologies:
             key = tech.strip().lower()
             if key and key not in seen:
                 seen.add(key)
                 out.append(tech.strip())
     return out
+
+
+def _project_technologies(selection: ProjectSelection) -> list[str]:
+    if selection.project is not None:
+        return _single_project_technologies(
+            list(selection.project.technologies),
+            list(selection.project.claims),
+        )
+    seen: set[str] = set()
+    out: list[str] = []
+    for proj in selection.projects:
+        for tech in _single_project_technologies(list(proj.technologies), list(proj.claims)):
+            key = tech.strip().lower()
+            if key and key not in seen:
+                seen.add(key)
+                out.append(tech)
+    return out
+
+
+def _build_claim_owners(
+    selection: ProjectSelection,
+) -> list[tuple[str | None, str, list[str], ResumeClaim]]:
+    """Return (project_name, project_summary, project_techs, claim) scoped strictly per project."""
+    if selection.projects:
+        owners: list[tuple[str | None, str, list[str], ResumeClaim]] = []
+        seen_keys: set[tuple[str, str]] = set()
+        for proj in selection.projects:
+            p_techs = _single_project_technologies(list(proj.technologies), list(proj.claims))
+            for claim in proj.claims:
+                key = (proj.name.strip().lower(), claim.text.strip().lower())
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                owners.append((proj.name, proj.summary, p_techs, claim))
+        return owners
+    if selection.project is not None:
+        p_techs = _single_project_technologies(
+            list(selection.project.technologies),
+            list(selection.project.claims),
+        )
+        return [
+            (selection.project.name, selection.project.summary, p_techs, c)
+            for c in selection.claims
+        ]
+    return [(None, "", [], c) for c in selection.claims]
 
 
 def _covered_capability_tags(
@@ -256,6 +339,10 @@ def _build_discovery_plans(
     chosen_bundles: list[EvidenceBundle],
     per_file_counts: dict[str, int],
     index: CodeIndex,
+    *,
+    primary_project_name: str | None = None,
+    primary_project_summary: str = "",
+    primary_project_techs: list[str] | None = None,
 ) -> list[NodePlan]:
     discovery: list[NodePlan] = []
     local_chosen = list(chosen_bundles)
@@ -323,6 +410,9 @@ def _build_discovery_plans(
                     plan_id="",
                     node_type="code",
                     source="discovery",
+                    project_name=primary_project_name,
+                    project_summary=primary_project_summary,
+                    project_technologies=list(primary_project_techs or []),
                     topic=topic_hint,
                     claim=None,
                     technologies=[cap_tag],
@@ -335,29 +425,49 @@ def _build_discovery_plans(
     return discovery
 
 
-def _plan_resume_only(selection: ProjectSelection, max_nodes: int) -> list[NodePlan]:
+def _plan_resume_only_pools(
+    selection: ProjectSelection,
+    max_nodes: int,
+) -> tuple[list[NodePlan], list[NodePlan]]:
     if max_nodes <= 0:
-        return []
-    plans: list[NodePlan] = [
+        return [], []
+    primary_proj = selection.project
+    primary_name = primary_proj.name if primary_proj is not None else None
+    primary_summary = primary_proj.summary if primary_proj is not None else ""
+    primary_techs = _project_technologies(selection)
+
+    all_plans: list[NodePlan] = [
         NodePlan(
-            plan_id="p1",
+            plan_id="",
             node_type="overview",
             source="overview",
-            technologies=_project_technologies(selection),
+            project_name=primary_name,
+            project_summary=primary_summary,
+            project_technologies=primary_techs,
+            technologies=primary_techs,
             priority=1000,
         )
     ]
-    ranked_claims = sorted(
-        selection.claims,
-        key=lambda c: (-len({t.lower() for t in c.technologies}), -len(c.text), c.id),
+    owners = _build_claim_owners(selection)
+    ranked_owners = sorted(
+        owners,
+        key=lambda item: (
+            -len({t.lower() for t in item[3].technologies}),
+            -len(item[3].text),
+            item[0] or "",
+            item[3].id,
+        ),
     )
-    for claim in ranked_claims[: max(0, max_nodes - 1)]:
+    for p_name, p_summary, p_techs, claim in ranked_owners:
         prio = 100 + len({t.lower() for t in claim.technologies}) * 10 + min(len(claim.text), 200)
-        plans.append(
+        all_plans.append(
             NodePlan(
-                plan_id=f"p{len(plans) + 1}",
+                plan_id="",
                 node_type="claim",
                 source="claim",
+                project_name=p_name,
+                project_summary=p_summary,
+                project_technologies=p_techs,
                 claim=claim,
                 technologies=list(claim.technologies),
                 evidence=[],
@@ -365,45 +475,66 @@ def _plan_resume_only(selection: ProjectSelection, max_nodes: int) -> list[NodeP
                 priority=prio,
             )
         )
-    return plans
+    numbered = [
+        plan.model_copy(update={"plan_id": f"p{idx}"})
+        for idx, plan in enumerate(all_plans, start=1)
+    ]
+    return numbered[:max_nodes], numbered[max_nodes:]
 
 
-def plan_nodes(
+def plan_node_pools(
     selection: ProjectSelection,
     index: CodeIndex | None,
     settings: Settings,
-) -> list[NodePlan]:
-    """Deterministically plan up to GRAPH_MAX_NODES interview nodes (no LLM calls)."""
+) -> tuple[list[NodePlan], list[NodePlan]]:
+    """Return (primary_plans[:max_nodes], backfill_plans) deterministically (no LLM calls)."""
     max_nodes = max(0, settings.graph_max_nodes)
     max_claims = max(0, settings.graph_max_claims)
     if max_nodes == 0:
-        return []
+        return [], []
 
     if index is None:
-        return _plan_resume_only(selection, max_nodes)
+        return _plan_resume_only_pools(selection, max_nodes)
+
+    primary_proj = selection.project
+    primary_name = primary_proj.name if primary_proj is not None else None
+    primary_summary = primary_proj.summary if primary_proj is not None else ""
+    primary_techs = _project_technologies(selection)
 
     overview = NodePlan(
-        plan_id="p1",
+        plan_id="",
         node_type="overview",
         source="overview",
-        technologies=_project_technologies(selection),
+        project_name=primary_name,
+        project_summary=primary_summary,
+        project_technologies=primary_techs,
+        technologies=primary_techs,
         priority=1000,
     )
 
-    claims_to_consider = selection.claims[:max_claims]
+    owners_to_consider = _build_claim_owners(selection)[:max_claims]
     code_candidates: list[_CodeCandidate] = []
-    unmatched_claims: list[ResumeClaim] = []
-    cross_check_findings: dict[str, CrossCheckFinding] = {}
+    unmatched_owners: list[tuple[str | None, str, list[str], ResumeClaim]] = []
+    cross_check_findings: dict[str, tuple[str | None, str, list[str], CrossCheckFinding]] = {}
+    claim_coverage_score: dict[tuple[str | None, str], tuple[bool, int]] = {}
 
-    for claim in claims_to_consider:
+    for p_name, p_summary, p_techs, claim in owners_to_consider:
         cm_claim = Claim(id=claim.id, text=claim.text, technologies=claim.technologies)
-        matches = map_claim_to_code(cm_claim, index, top_k=3)
-        if not matches:
-            unmatched_claims.append(claim)
+        matches = map_claim_to_code(cm_claim, index, top_k=5)
+        code_matches = [m for m in matches if m.symbol is not None or m.route is not None]
+        if not code_matches:
+            unmatched_owners.append((p_name, p_summary, p_techs, claim))
         else:
-            for match in matches:
-                if match.symbol is None and match.route is None:
-                    continue
+            distinct_targets: set[str] = set()
+            has_llm = False
+            for match in code_matches:
+                mw = _route_middleware_for_match(match, index)
+                is_post_mw = bool(
+                    match.route and match.route.startswith("POST ") and len(mw) > 0
+                )
+                llm_hit = _match_has_llm_api(match, index)
+                has_llm = has_llm or llm_hit
+                distinct_targets.add(match.route or f"{match.file}:{match.symbol}")
                 bundle = EvidenceBundle(
                     file=match.file,
                     symbol=match.symbol,
@@ -411,44 +542,61 @@ def plan_nodes(
                     end_line=match.end_line,
                     snippet=_snippet_for_match(match, index),
                     route=match.route,
+                    route_middleware=mw,
                     reasons=list(match.reasons),
                 )
                 dedupe_key = (
                     match.file,
                     match.symbol or match.route or str(match.start_line),
                 )
+                bonus = 6.0 if is_post_mw else 0.0
+                if llm_hit:
+                    bonus += 5.0
                 code_candidates.append(
                     _CodeCandidate(
-                        rank_score=_score_code_candidate(match, index),
+                        rank_score=_score_code_candidate(match, index) + bonus,
                         claim=claim,
                         bundle=bundle,
                         dedupe_key=dedupe_key,
+                        owner_project_name=p_name,
+                        owner_project_summary=p_summary,
+                        owner_project_technologies=tuple(p_techs),
+                        is_post_route_with_mw=is_post_mw,
+                        has_llm_api=llm_hit,
                     )
                 )
+            claim_coverage_score[(p_name, claim.id)] = (has_llm, len(distinct_targets))
 
         if claim.technologies:
             for finding in crosscheck(claim.technologies, index):
                 if finding.status == "missing" and finding.confidence == "high":
                     key = finding.technology.strip().lower()
                     if key not in cross_check_findings:
-                        cross_check_findings[key] = finding
+                        cross_check_findings[key] = (p_name, p_summary, p_techs, finding)
 
-    proj_techs = _project_technologies(selection)
-    if proj_techs:
-        for finding in crosscheck(proj_techs, index):
+    if primary_techs:
+        for finding in crosscheck(primary_techs, index):
             if finding.status == "missing" and finding.confidence == "high":
                 key = finding.technology.strip().lower()
                 if key not in cross_check_findings:
-                    cross_check_findings[key] = finding
+                    cross_check_findings[key] = (
+                        primary_name,
+                        primary_summary,
+                        primary_techs,
+                        finding,
+                    )
 
     cc_plans: list[NodePlan] = []
     for tech_key in sorted(cross_check_findings)[:MAX_CROSS_CHECK_NODES]:
-        finding = cross_check_findings[tech_key]
+        p_name, p_summary, p_techs, finding = cross_check_findings[tech_key]
         cc_plans.append(
             NodePlan(
                 plan_id="",
                 node_type="cross_check",
                 source="cross_check",
+                project_name=p_name,
+                project_summary=p_summary,
+                project_technologies=p_techs,
                 technologies=[finding.technology],
                 evidence=[],
                 finding=finding,
@@ -456,32 +604,47 @@ def plan_nodes(
             )
         )
 
-    code_candidates.sort(
-        key=lambda c: (
+    # Identify the core feature claim (llm_api tag or largest distinct routes+symbols count).
+    core_claim_key: tuple[str | None, str] | None = None
+    if claim_coverage_score:
+        ranked_keys = sorted(
+            claim_coverage_score.items(),
+            key=lambda kv: (-(1 if kv[1][0] else 0), -kv[1][1], kv[0][0] or "", kv[0][1]),
+        )
+        core_claim_key = ranked_keys[0][0]
+
+    def _cand_sort_key(c: _CodeCandidate) -> tuple[object, ...]:
+        is_core = (c.owner_project_name, c.claim.id) == core_claim_key
+        return (
+            0 if is_core else 1,
+            0 if (is_core and c.is_post_route_with_mw) else 1,
+            0 if (is_core and c.has_llm_api) else 1,
             -c.rank_score,
             c.bundle.file,
             c.bundle.start_line,
             c.bundle.symbol or "",
             c.bundle.route or "",
         )
-    )
+
+    code_candidates.sort(key=_cand_sort_key)
 
     chosen_bundles: list[EvidenceBundle] = []
     per_file_counts: dict[str, int] = {}
-    chosen_claims_first_pass: set[str] = set()
+    chosen_claims_first_pass: set[tuple[str | None, str]] = set()
     first_pass_plans: list[NodePlan] = []
     leftover_cands: list[_CodeCandidate] = []
 
-    # First pass: at most 1 evidence bundle per claim.
+    # First pass: core feature claim first (preferring POST route + middleware), then 1 per claim.
     for cand in code_candidates:
-        if cand.claim.id in chosen_claims_first_pass:
+        ckey = (cand.owner_project_name, cand.claim.id)
+        if ckey in chosen_claims_first_pass:
             leftover_cands.append(cand)
             continue
         if per_file_counts.get(cand.bundle.file, 0) >= MAX_CODE_NODES_PER_FILE:
             continue
         if _is_near_duplicate(cand.bundle, chosen_bundles):
             continue
-        chosen_claims_first_pass.add(cand.claim.id)
+        chosen_claims_first_pass.add(ckey)
         chosen_bundles.append(cand.bundle)
         per_file_counts[cand.bundle.file] = per_file_counts.get(cand.bundle.file, 0) + 1
         first_pass_plans.append(
@@ -489,11 +652,14 @@ def plan_nodes(
                 plan_id="",
                 node_type="code",
                 source="claim",
+                project_name=cand.owner_project_name,
+                project_summary=cand.owner_project_summary,
+                project_technologies=list(cand.owner_project_technologies),
                 claim=cand.claim,
                 technologies=list(cand.claim.technologies),
                 evidence=[cand.bundle],
                 finding=None,
-                priority=round(cand.rank_score),
+                priority=round(cand.rank_score) + (50 if ckey == core_claim_key else 0),
             )
         )
 
@@ -511,6 +677,9 @@ def plan_nodes(
                 plan_id="",
                 node_type="code",
                 source="claim",
+                project_name=cand.owner_project_name,
+                project_summary=cand.owner_project_summary,
+                project_technologies=list(cand.owner_project_technologies),
                 claim=cand.claim,
                 technologies=list(cand.claim.technologies),
                 evidence=[cand.bundle],
@@ -520,51 +689,60 @@ def plan_nodes(
         )
 
     covered_tags = _covered_capability_tags(selection, chosen_bundles, index)
-    discovery_plans = _build_discovery_plans(covered_tags, chosen_bundles, per_file_counts, index)
+    discovery_plans = _build_discovery_plans(
+        covered_tags,
+        chosen_bundles,
+        per_file_counts,
+        index,
+        primary_project_name=primary_name,
+        primary_project_summary=primary_summary,
+        primary_project_techs=primary_techs,
+    )
 
     claim_only_plans = [
         NodePlan(
             plan_id="",
             node_type="claim",
             source="claim",
+            project_name=p_name,
+            project_summary=p_summary,
+            project_technologies=p_techs,
             claim=claim,
             technologies=list(claim.technologies),
             evidence=[],
             finding=None,
             priority=10 + len(claim.technologies),
         )
-        for claim in unmatched_claims
+        for p_name, p_summary, p_techs, claim in unmatched_owners
     ]
 
-    # Order: overview, one cross_check in first 3 slots if any, first-pass claim plans,
-    # discovery plans (below top claim plans, above low-score/extra plans), second-pass plans,
-    # remaining cross_checks, claim-only plans.
-    ordered: list[NodePlan] = [overview]
+    # Full priority-ordered pool: overview, 1 cross_check early, first-pass claim plans
+    # (core feature guaranteed first), discovery plans, second-pass plans, remaining cross_checks,
+    # and unmatched claim-only plans (used for backfill when earlier plans drop).
+    all_ordered: list[NodePlan] = [overview]
     remaining_cc = list(cc_plans)
     if remaining_cc and max_nodes >= 2:
-        ordered.append(remaining_cc.pop(0))
-    for plan in first_pass_plans:
-        if len(ordered) >= max_nodes:
-            break
-        ordered.append(plan)
-    for plan in discovery_plans:
-        if len(ordered) >= max_nodes:
-            break
-        ordered.append(plan)
-    for plan in second_pass_plans:
-        if len(ordered) >= max_nodes:
-            break
-        ordered.append(plan)
-    for plan in remaining_cc:
-        if len(ordered) >= max_nodes:
-            break
-        ordered.append(plan)
-    for plan in claim_only_plans:
-        if len(ordered) >= max_nodes:
-            break
-        ordered.append(plan)
+        all_ordered.append(remaining_cc.pop(0))
+    all_ordered.extend(first_pass_plans)
+    all_ordered.extend(discovery_plans)
+    all_ordered.extend(second_pass_plans)
+    all_ordered.extend(remaining_cc)
+    all_ordered.extend(claim_only_plans)
 
-    final_plans: list[NodePlan] = []
-    for idx, plan in enumerate(ordered[:max_nodes], start=1):
-        final_plans.append(plan.model_copy(update={"plan_id": f"p{idx}"}))
-    return final_plans
+    # Invariant: discovery plans never carry a resume claim.
+    numbered: list[NodePlan] = []
+    for idx, plan in enumerate(all_ordered, start=1):
+        safe_claim = None if plan.source == "discovery" else plan.claim
+        numbered.append(plan.model_copy(update={"plan_id": f"p{idx}", "claim": safe_claim}))
+
+    return numbered[:max_nodes], numbered[max_nodes:]
+
+
+def plan_nodes(
+    selection: ProjectSelection,
+    index: CodeIndex | None,
+    settings: Settings,
+) -> list[NodePlan]:
+    """Deterministically plan up to GRAPH_MAX_NODES interview nodes (no LLM calls)."""
+    primary, _backfill = plan_node_pools(selection, index, settings)
+    return primary

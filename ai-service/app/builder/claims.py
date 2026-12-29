@@ -8,7 +8,13 @@ import unicodedata
 
 from pydantic import BaseModel, ConfigDict
 
-from app.builder.llm import BuilderLlm, BuilderLlmError, BuilderResult
+from app.builder.llm import (
+    CLAIMS_MAX_COMPLETION_TOKENS,
+    BuilderLlm,
+    BuilderLlmChain,
+    BuilderLlmError,
+    BuilderResult,
+)
 from app.config import Settings
 
 logger = logging.getLogger(__name__)
@@ -502,11 +508,19 @@ async def extract_claims_with_stats(
     """Extract and deterministically validate resume claims from redacted text."""
     user_prompt = build_claim_extraction_user_prompt(redacted_text)
     try:
-        result: BuilderResult[ResumeClaims] = await llm.generate_json(
-            CLAIM_EXTRACTION_SYSTEM_PROMPT,
-            user_prompt,
-            ResumeClaims,
-        )
+        if isinstance(llm, BuilderLlmChain):
+            result: BuilderResult[ResumeClaims] = await llm.generate_json(
+                CLAIM_EXTRACTION_SYSTEM_PROMPT,
+                user_prompt,
+                ResumeClaims,
+                max_completion_tokens=CLAIMS_MAX_COMPLETION_TOKENS,
+            )
+        else:
+            result = await llm.generate_json(
+                CLAIM_EXTRACTION_SYSTEM_PROMPT,
+                user_prompt,
+                ResumeClaims,
+            )
     except BuilderLlmError as exc:
         raise ClaimExtractionError(
             f"Claim extraction failed provider={exc.provider} status={exc.status_code}"

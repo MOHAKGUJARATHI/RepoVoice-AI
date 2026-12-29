@@ -58,6 +58,7 @@ class ProjectSelection(BaseModel):
     reason: str = ""
     ambiguous: bool = False
     alternatives: list[str] = []
+    projects_considered: list[str] = []
     claims: list[ResumeClaim] = []
     projects: list[ResumeProject] = []
 
@@ -137,15 +138,18 @@ def select_project(
     readme_title: str | None = None,
     *,
     project_name: str | None = None,
+    allow_multi: bool = False,
 ) -> ProjectSelection:
     """Deterministically select the resume project matching the repo (or explicit name)."""
     projects = resume_claims.projects
+    all_names = [p.name for p in projects]
     if not projects:
         return ProjectSelection(
             project=None,
             score=0.0,
             reason="no_projects_in_resume",
             ambiguous=False,
+            projects_considered=[],
         )
 
     # Explicit --project NAME override (exact case-insensitive, then fuzzy token match).
@@ -159,6 +163,7 @@ def select_project(
                     score=1.0,
                     reason="explicit_exact_match",
                     ambiguous=False,
+                    projects_considered=all_names,
                     claims=list(proj.claims),
                     projects=[proj],
                 )
@@ -177,30 +182,50 @@ def select_project(
                 score=round(best_sim, 3),
                 reason="explicit_fuzzy_match",
                 ambiguous=False,
+                projects_considered=all_names,
                 claims=list(best_proj.claims),
                 projects=[best_proj],
             )
+        if allow_multi:
+            return ProjectSelection(
+                project=projects[0],
+                score=round(best_sim, 3),
+                reason="explicit_project_not_found_multi",
+                ambiguous=True,
+                alternatives=all_names,
+                projects_considered=all_names,
+                claims=_dedupe_claims(projects[:2]),
+                projects=projects[:2],
+            )
+        ordered_fallback = sorted(projects, key=lambda p: (-len(p.claims), p.name.lower()))
+        top_proj = ordered_fallback[0]
         return ProjectSelection(
-            project=None,
+            project=top_proj,
             score=round(best_sim, 3),
-            reason="explicit_project_not_found",
+            reason="explicit_project_not_found_top_only",
             ambiguous=True,
-            alternatives=[p.name for p in projects],
-            claims=_dedupe_claims(projects[:2]),
-            projects=projects[:2],
+            alternatives=all_names,
+            projects_considered=all_names,
+            claims=list(top_proj.claims),
+            projects=[top_proj],
         )
 
-    # Resume-only mode (no repo): return all projects ordered by claim count.
+    # Resume-only mode (no repo): select the single project with the most claims unless allow_multi.
     if repo_ref is None:
         ordered = sorted(projects, key=lambda p: (-len(p.claims), p.name.lower()))
+        chosen_projects = ordered if allow_multi else [ordered[0]]
+        chosen_claims = _dedupe_claims(ordered) if allow_multi else list(ordered[0].claims)
         return ProjectSelection(
             project=ordered[0],
             score=1.0,
-            reason="no_repo_ordered_by_claim_count",
+            reason=(
+                "no_repo_multi_projects" if allow_multi else "no_repo_top_by_claim_count"
+            ),
             ambiguous=False,
             alternatives=[p.name for p in ordered[1:]],
-            claims=_dedupe_claims(ordered),
-            projects=ordered,
+            projects_considered=all_names,
+            claims=chosen_claims,
+            projects=chosen_projects,
         )
 
     repo_tokens = _name_tokens(repo_ref.repo)
@@ -218,9 +243,7 @@ def select_project(
     scored.sort(key=lambda item: (-item[0], -item[1], -item[2], item[4].name.lower()))
     best_total, best_name, best_tech, best_readme, best_proj = scored[0]
 
-    reason = (
-        f"name={best_name:.2f},tech={best_tech:.2f},readme={best_readme:.2f}"
-    )
+    reason = f"name={best_name:.2f},tech={best_tech:.2f},readme={best_readme:.2f}"
 
     is_below_threshold = best_total < MIN_MATCH_SCORE
     is_close_tie = (
@@ -231,14 +254,26 @@ def select_project(
     if is_below_threshold or is_close_tie:
         top_two = [item[4] for item in scored[:2]]
         why = "below_threshold" if is_below_threshold else "top_two_within_10pct"
+        if allow_multi:
+            return ProjectSelection(
+                project=best_proj,
+                score=round(best_total, 3),
+                reason=f"ambiguous:{why} ({reason})",
+                ambiguous=True,
+                alternatives=[p.name for p in top_two],
+                projects_considered=all_names,
+                claims=_dedupe_claims(top_two),
+                projects=top_two,
+            )
         return ProjectSelection(
             project=best_proj,
             score=round(best_total, 3),
-            reason=f"ambiguous:{why} ({reason})",
+            reason=f"ambiguous:{why}:top_only ({reason})",
             ambiguous=True,
             alternatives=[p.name for p in top_two],
-            claims=_dedupe_claims(top_two),
-            projects=top_two,
+            projects_considered=all_names,
+            claims=list(best_proj.claims),
+            projects=[best_proj],
         )
 
     return ProjectSelection(
@@ -247,6 +282,7 @@ def select_project(
         reason=f"matched ({reason})",
         ambiguous=False,
         alternatives=[item[4].name for item in scored[1:3]],
+        projects_considered=all_names,
         claims=list(best_proj.claims),
         projects=[best_proj],
     )

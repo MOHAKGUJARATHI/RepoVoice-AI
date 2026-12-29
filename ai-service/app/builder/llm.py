@@ -5,9 +5,10 @@ Official API docs:
   https://ai.google.dev/gemini-api/docs/structured-output
   https://ai.google.dev/api/generate-content#method:-models.generatecontent
   https://ai.google.dev/gemini-api/docs/thinking
-- Groq chat completions & JSON mode:
+- Groq chat completions, JSON mode, reasoning_effort, and rate-limit headers:
   https://console.groq.com/docs/api-reference#chat-create
   https://console.groq.com/docs/structured-outputs
+  https://console.groq.com/docs/rate-limits
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -31,7 +33,13 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
 
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
-MAX_RETRY_AFTER_WAIT_S = 20.0
+MAX_RETRY_AFTER_WAIT_S = 30.0
+MAX_PRIMARY_ATTEMPTS = 3
+MAX_LENGTH_COMPLETION_TOKENS = 6000
+CLAIMS_MAX_COMPLETION_TOKENS = 3500
+NODE_DRAFT_MAX_COMPLETION_TOKENS = 1500
+PACE_WINDOW_S = 60.0
+
 ErrorCategory = Literal[
     "timeout",
     "connect",
@@ -42,6 +50,7 @@ ErrorCategory = Literal[
     "safety_blocked",
     "empty_candidate",
     "parse_error",
+    "length_truncated",
 ]
 _JSON_TYPE_MAP: dict[str, str] = {
     "string": "STRING",
@@ -54,10 +63,22 @@ _JSON_TYPE_MAP: dict[str, str] = {
 _SAFETY_FINISH_REASONS: frozenset[str] = frozenset(
     {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "RECITATION", "SPII"}
 )
+_RESET_PART_RE = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h)")
 
 
 class BudgetExceededError(RuntimeError):
     """Raised when an offline build exceeds its configured LLM call budget."""
+
+
+class QuotaLowError(RuntimeError):
+    """Raised when remaining daily requests drop below GRAPH_MIN_DAILY_REQUESTS."""
+
+    def __init__(self, remaining_requests: int, min_required: int) -> None:
+        super().__init__(
+            f"Daily request quota low ({remaining_requests} remaining < {min_required} required)"
+        )
+        self.remaining_requests = remaining_requests
+        self.min_required = min_required
 
 
 class BuilderLlmError(RuntimeError):
@@ -88,6 +109,8 @@ class LlmUsage(BaseModel):
 
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    remaining_requests: int | None = None
+    remaining_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -102,7 +125,7 @@ class BuilderResult[T: BaseModel]:
 
 
 class BuildBudget:
-    """Thread/task-safe call counter enforcing GRAPH_MAX_LLM_CALLS."""
+    """Call counter enforcing GRAPH_MAX_LLM_CALLS."""
 
     def __init__(self, max_calls: int) -> None:
         if max_calls < 0:
@@ -128,6 +151,135 @@ class BuilderLlm(Protocol):
         user: str,
         schema_model: type[T],
     ) -> BuilderResult[T]: ...
+
+
+def parse_reset_duration_s(raw: str | None) -> float | None:
+    """Parse Groq x-ratelimit-reset-* durations such as '1m2.5s', '6s', or '500ms'."""
+    if not raw:
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return None
+    total = 0.0
+    matched = False
+    for num_str, unit in _RESET_PART_RE.findall(cleaned):
+        matched = True
+        val = float(num_str)
+        if unit == "ms":
+            total += val / 1000.0
+        elif unit == "s":
+            total += val
+        elif unit == "m":
+            total += val * 60.0
+        elif unit == "h":
+            total += val * 3600.0
+    if matched:
+        return total
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def _parse_int_header(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return None
+
+
+class GroqTokenPacer:
+    """Sliding 60 s TPM pacer per Groq model with header correction."""
+
+    def __init__(
+        self,
+        tpm_limit: int,
+        *,
+        window_s: float = PACE_WINDOW_S,
+        clock_fn: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self.tpm_limit = max(1, tpm_limit)
+        self.window_s = window_s
+        self._clock = clock_fn
+        self._sleep = sleep_fn
+        self._windows: dict[str, list[list[float]]] = {}
+        self._header_blocks: dict[str, tuple[int, float]] = {}
+        self.total_pace_wait_ms: float = 0.0
+
+    def _prune(self, model: str, now: float) -> list[list[float]]:
+        entries = self._windows.setdefault(model, [])
+        cutoff = now - self.window_s
+        pruned = [e for e in entries if e[0] > cutoff]
+        self._windows[model] = pruned
+        return pruned
+
+    def estimate_tokens(self, system: str, user: str, max_completion_tokens: int) -> int:
+        """Conservative token estimate: prompt chars / 4 + max_completion_tokens."""
+        prompt_est = max(1, (len(system) + len(user)) // 4)
+        return prompt_est + max_completion_tokens
+
+    async def acquire(self, model: str, estimated_tokens: int) -> tuple[float, int]:
+        """Wait if sending estimated_tokens would exceed the 60 s window; return (wait_ms, idx)."""
+        needed = min(estimated_tokens, self.tpm_limit)
+        wait_total_s = 0.0
+
+        while True:
+            now = self._clock()
+            entries = self._prune(model, now)
+            header_info = self._header_blocks.get(model)
+            if header_info is not None:
+                rem_tokens, reset_at = header_info
+                if now >= reset_at:
+                    del self._header_blocks[model]
+                elif rem_tokens < needed:
+                    wait_s = max(0.05, reset_at - now)
+                    await self._sleep(wait_s)
+                    wait_total_s += wait_s
+                    continue
+
+            used = sum(e[1] for e in entries)
+            if used + needed <= self.tpm_limit or not entries:
+                entry = [now, float(estimated_tokens)]
+                entries.append(entry)
+                wait_ms = round(wait_total_s * 1000.0, 1)
+                self.total_pace_wait_ms = round(self.total_pace_wait_ms + wait_ms, 1)
+                return wait_ms, id(entry)
+
+            # Sleep until enough oldest entries expire.
+            excess = (used + needed) - self.tpm_limit
+            freed = 0.0
+            wait_until = entries[0][0] + self.window_s
+            for ts, toks in sorted(entries, key=lambda e: e[0]):
+                freed += toks
+                wait_until = ts + self.window_s
+                if freed >= excess:
+                    break
+            wait_s = max(0.05, wait_until - now)
+            await self._sleep(wait_s)
+            wait_total_s += wait_s
+
+    def reconcile(
+        self,
+        model: str,
+        reservation_id: int,
+        actual_tokens: int | None,
+        *,
+        remaining_tokens: int | None = None,
+        reset_seconds: float | None = None,
+    ) -> None:
+        """Replace reserved estimate with actual token usage and record header limits."""
+        now = self._clock()
+        entries = self._prune(model, now)
+        if actual_tokens is not None:
+            for entry in entries:
+                if id(entry) == reservation_id:
+                    entry[1] = float(max(0, actual_tokens))
+                    break
+        if remaining_tokens is not None and reset_seconds is not None and reset_seconds > 0:
+            self._header_blocks[model] = (remaining_tokens, now + reset_seconds)
 
 
 class _GeminiPart(BaseModel):
@@ -173,6 +325,7 @@ class _GroqMessage(BaseModel):
 class _GroqChoice(BaseModel):
     model_config = ConfigDict(extra="ignore")
     message: _GroqMessage = _GroqMessage()
+    finish_reason: str | None = None
 
 
 class _GroqUsage(BaseModel):
@@ -203,7 +356,6 @@ def _classify_http_status(status_code: int, body_text: str) -> ErrorCategory:
     if status_code >= 500:
         return "http_5xx"
     if status_code == 400:
-        # Inspect response body only to classify schema rejection; never log or echo body text.
         lower = body_text.lower()
         if any(marker in lower for marker in ("responseschema", "response_schema", "schema")):
             return "schema_rejected"
@@ -351,6 +503,8 @@ class _SingleProviderLlm:
         system: str,
         user: str,
         schema_model: type[T],
+        *,
+        max_completion_tokens: int | None = None,
     ) -> tuple[str, LlmUsage, float]:
         raise NotImplementedError
 
@@ -359,8 +513,15 @@ class _SingleProviderLlm:
         system: str,
         user: str,
         schema_model: type[T],
+        *,
+        max_completion_tokens: int | None = None,
     ) -> BuilderResult[T]:
-        raw_text, usage, latency_ms = await self._call_once(system, user, schema_model)
+        raw_text, usage, latency_ms = await self._call_once(
+            system,
+            user,
+            schema_model,
+            max_completion_tokens=max_completion_tokens,
+        )
         try:
             parsed = schema_model.model_validate_json(_strip_json_fences(raw_text))
         except (ValidationError, json.JSONDecodeError, ValueError) as exc:
@@ -411,6 +572,8 @@ class GeminiBuilderLlm(_SingleProviderLlm):
         system: str,
         user: str,
         schema_model: type[T],
+        *,
+        max_completion_tokens: int | None = None,
     ) -> tuple[str, LlmUsage, float]:
         url = (
             "https://generativelanguage.googleapis.com/v1beta/models/"
@@ -424,6 +587,8 @@ class GeminiBuilderLlm(_SingleProviderLlm):
             "responseMimeType": "application/json",
             "responseSchema": to_gemini_response_schema(schema_model),
         }
+        if max_completion_tokens is not None:
+            gen_cfg["maxOutputTokens"] = max_completion_tokens
         if self._thinking_level:
             gen_cfg["thinkingConfig"] = {"thinkingLevel": self._thinking_level}
 
@@ -534,11 +699,12 @@ class GeminiBuilderLlm(_SingleProviderLlm):
 
 
 class GroqBuilderLlm(_SingleProviderLlm):
-    """Non-streaming Groq chat completions client using JSON mode.
+    """Non-streaming Groq chat completions client with JSON mode, reasoning_effort, and pacing.
 
     Official docs:
     - https://console.groq.com/docs/api-reference#chat-create
     - https://console.groq.com/docs/structured-outputs
+    - https://console.groq.com/docs/rate-limits
     """
 
     provider = "groq"
@@ -550,19 +716,33 @@ class GroqBuilderLlm(_SingleProviderLlm):
         model: str,
         *,
         timeout_s: float = 60.0,
+        reasoning_effort: str = "low",
+        max_completion_tokens: int = NODE_DRAFT_MAX_COMPLETION_TOKENS,
+        pacer: GroqTokenPacer | None = None,
     ) -> None:
         self._client = client
         self._api_key = api_key
         self.model = model
         self._timeout_s = timeout_s
+        self._reasoning_effort = reasoning_effort
+        self._default_max_completion_tokens = max_completion_tokens
+        self.pacer = pacer
 
     async def _call_once(
         self,
         system: str,
         user: str,
         schema_model: type[T],
+        *,
+        max_completion_tokens: int | None = None,
     ) -> tuple[str, LlmUsage, float]:
         del schema_model
+        cap = max_completion_tokens or self._default_max_completion_tokens
+        res_id: int | None = None
+        if self.pacer is not None:
+            est = self.pacer.estimate_tokens(system, user, cap)
+            _wait_ms, res_id = await self.pacer.acquire(self.model, est)
+
         headers = {
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
@@ -574,6 +754,8 @@ class GroqBuilderLlm(_SingleProviderLlm):
                 {"role": "user", "content": user},
             ],
             "response_format": {"type": "json_object"},
+            "reasoning_effort": self._reasoning_effort,
+            "max_completion_tokens": cap,
             "stream": False,
         }
         t0 = time.monotonic()
@@ -585,6 +767,8 @@ class GroqBuilderLlm(_SingleProviderLlm):
                 timeout=self._timeout_s,
             )
         except httpx.TimeoutException as exc:
+            if self.pacer is not None and res_id is not None:
+                self.pacer.reconcile(self.model, res_id, 0)
             raise BuilderLlmError(
                 f"Groq request timed out model={self.model}",
                 provider=self.provider,
@@ -592,6 +776,8 @@ class GroqBuilderLlm(_SingleProviderLlm):
                 exc_class=type(exc).__name__,
             ) from exc
         except httpx.TransportError as exc:
+            if self.pacer is not None and res_id is not None:
+                self.pacer.reconcile(self.model, res_id, 0)
             raise BuilderLlmError(
                 f"Groq transport error model={self.model}",
                 provider=self.provider,
@@ -600,7 +786,19 @@ class GroqBuilderLlm(_SingleProviderLlm):
             ) from exc
 
         latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        rem_reqs = _parse_int_header(resp.headers.get("x-ratelimit-remaining-requests"))
+        rem_toks = _parse_int_header(resp.headers.get("x-ratelimit-remaining-tokens"))
+        reset_toks = parse_reset_duration_s(resp.headers.get("x-ratelimit-reset-tokens"))
+
         if resp.status_code >= 400:
+            if self.pacer is not None and res_id is not None:
+                self.pacer.reconcile(
+                    self.model,
+                    res_id,
+                    0,
+                    remaining_tokens=rem_toks,
+                    reset_seconds=reset_toks,
+                )
             category = _classify_http_status(resp.status_code, resp.text)
             raise BuilderLlmError(
                 f"Groq HTTP {resp.status_code} category={category} model={self.model}",
@@ -614,6 +812,8 @@ class GroqBuilderLlm(_SingleProviderLlm):
         try:
             body = _GroqResponse.model_validate_json(resp.text)
         except (ValidationError, ValueError) as exc:
+            if self.pacer is not None and res_id is not None:
+                self.pacer.reconcile(self.model, res_id, None)
             raise BuilderLlmError(
                 f"Groq returned unparseable envelope model={self.model}",
                 provider=self.provider,
@@ -621,6 +821,32 @@ class GroqBuilderLlm(_SingleProviderLlm):
                 status_code=resp.status_code,
                 exc_class=type(exc).__name__,
             ) from exc
+
+        prompt_toks = body.usage.prompt_tokens if body.usage else None
+        comp_toks = body.usage.completion_tokens if body.usage else None
+        actual_total = (
+            (prompt_toks or 0) + (comp_toks or 0)
+            if (prompt_toks is not None or comp_toks is not None)
+            else None
+        )
+        if self.pacer is not None and res_id is not None:
+            self.pacer.reconcile(
+                self.model,
+                res_id,
+                actual_total,
+                remaining_tokens=rem_toks,
+                reset_seconds=reset_toks,
+            )
+
+        finish_reason = body.choices[0].finish_reason if body.choices else None
+        if finish_reason == "length":
+            raise BuilderLlmError(
+                f"Groq output truncated at max_completion_tokens={cap} model={self.model}",
+                provider=self.provider,
+                category="length_truncated",
+                status_code=resp.status_code,
+                exc_class="LengthTruncatedError",
+            )
 
         content = body.choices[0].message.content if body.choices else None
         if not content:
@@ -633,32 +859,38 @@ class GroqBuilderLlm(_SingleProviderLlm):
             )
 
         usage = LlmUsage(
-            prompt_tokens=body.usage.prompt_tokens if body.usage else None,
-            completion_tokens=body.usage.completion_tokens if body.usage else None,
+            prompt_tokens=prompt_toks,
+            completion_tokens=comp_toks,
+            remaining_requests=rem_reqs,
+            remaining_tokens=rem_toks,
         )
         logger.info(
             "builder_llm_call provider=%s model=%s status=%d prompt_tokens=%s "
-            "completion_tokens=%s latency_ms=%.1f",
+            "completion_tokens=%s rem_reqs=%s latency_ms=%.1f",
             self.provider,
             self.model,
             resp.status_code,
             usage.prompt_tokens,
             usage.completion_tokens,
+            usage.remaining_requests,
             latency_ms,
         )
         return content, usage, latency_ms
 
 
 class BuilderLlmChain:
-    """Primary -> fallback structured JSON chain with budget, semaphore, 429 wait, and repair."""
+    """Primary -> fallback structured JSON chain with budget, pacing, 429 retry, and quota."""
 
     def __init__(
         self,
         entries: list[_SingleProviderLlm],
         *,
         budget: BuildBudget,
-        concurrency: int = 2,
+        concurrency: int = 1,
         max_retry_wait_s: float = MAX_RETRY_AFTER_WAIT_S,
+        max_primary_attempts: int = MAX_PRIMARY_ATTEMPTS,
+        min_daily_requests: int = 15,
+        force: bool = False,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         if not entries:
@@ -667,44 +899,119 @@ class BuilderLlmChain:
         self.budget = budget
         self._sem = asyncio.Semaphore(max(1, concurrency))
         self._max_retry_wait_s = max_retry_wait_s
+        self._max_primary_attempts = max(1, max_primary_attempts)
+        self._min_daily_requests = min_daily_requests
+        self._force = force
         self._sleep = sleep_fn
+
+        # Non-secret build telemetry
+        self.calls_made: int = 0
+        self.prompt_tokens: int = 0
+        self.completion_tokens: int = 0
+        self.models_used: list[str] = []
+        self.providers_used: list[str] = []
+        self.remaining_daily_requests: int | None = None
+        self.total_latency_ms: float = 0.0
+
+    @property
+    def pace_wait_ms(self) -> float:
+        total = 0.0
+        seen: set[int] = set()
+        for entry in self._entries:
+            if isinstance(entry, GroqBuilderLlm) and entry.pacer is not None:
+                pid = id(entry.pacer)
+                if pid not in seen:
+                    seen.add(pid)
+                    total += entry.pacer.total_pace_wait_ms
+        return round(total, 1)
+
+    def check_quota(self) -> None:
+        """Raise QuotaLowError if daily requests are below threshold and --force is unset."""
+        if (
+            not self._force
+            and self.remaining_daily_requests is not None
+            and self.remaining_daily_requests < self._min_daily_requests
+        ):
+            raise QuotaLowError(self.remaining_daily_requests, self._min_daily_requests)
+
+    def _record_result(self, result: BuilderResult[Any]) -> None:
+        self.calls_made += 1
+        self.prompt_tokens += result.usage.prompt_tokens or 0
+        self.completion_tokens += result.usage.completion_tokens or 0
+        self.total_latency_ms = round(self.total_latency_ms + result.latency_ms, 1)
+        if result.model not in self.models_used:
+            self.models_used.append(result.model)
+        if result.provider not in self.providers_used:
+            self.providers_used.append(result.provider)
+        if result.usage.remaining_requests is not None:
+            self.remaining_daily_requests = result.usage.remaining_requests
 
     async def generate_json(
         self,
         system: str,
         user: str,
         schema_model: type[T],
+        *,
+        max_completion_tokens: int | None = None,
     ) -> BuilderResult[T]:
         last_err: BuilderLlmError | None = None
 
         async with self._sem:
-            for entry in self._entries:
-                waited_429 = False
+            for entry_idx, entry in enumerate(self._entries):
+                attempts_allowed = self._max_primary_attempts if entry_idx == 0 else 2
+                attempts = 0
                 repaired = False
+                length_retried = False
                 cur_system = system
+                cur_cap = max_completion_tokens or (
+                    entry._default_max_completion_tokens  # type: ignore[reportPrivateUsage]
+                    if isinstance(entry, GroqBuilderLlm)
+                    else None
+                )
 
-                while True:
+                while attempts < attempts_allowed:
                     self.budget.consume()
+                    attempts += 1
                     try:
-                        return await entry.generate_json(cur_system, user, schema_model)
+                        res = await entry.generate_json(
+                            cur_system,
+                            user,
+                            schema_model,
+                            max_completion_tokens=cur_cap,
+                        )
+                        self._record_result(res)
+                        return res
                     except BuilderLlmError as exc:
                         last_err = exc
-                        if exc.status_code == 429 and not waited_429:
-                            waited_429 = True
+                        if exc.status_code == 429 and attempts < attempts_allowed:
                             wait_s = min(
-                                max(exc.retry_after_seconds or 1.0, 0.0),
+                                max(exc.retry_after_seconds or 2.0, 0.0),
                                 self._max_retry_wait_s,
                             )
                             logger.warning(
-                                "builder_llm_retry_429 provider=%s model=%s wait_s=%.1f",
+                                "builder_llm_retry_429 provider=%s model=%s attempt=%d wait_s=%.1f",
                                 entry.provider,
                                 entry.model,
+                                attempts,
                                 wait_s,
                             )
                             await self._sleep(wait_s)
                             continue
+                        if exc.category == "length_truncated" and not length_retried:
+                            length_retried = True
+                            base = cur_cap or NODE_DRAFT_MAX_COMPLETION_TOKENS
+                            cur_cap = min(base * 2, MAX_LENGTH_COMPLETION_TOKENS)
+                            attempts_allowed += 1
+                            logger.warning(
+                                "builder_llm_retry_length provider=%s model=%s new_cap=%d",
+                                entry.provider,
+                                entry.model,
+                                cur_cap,
+                            )
+                            continue
                         if exc.invalid_json and not repaired:
                             repaired = True
+                            attempts_allowed += 1
                             logger.warning(
                                 "builder_llm_repair_json provider=%s model=%s",
                                 entry.provider,
@@ -732,6 +1039,7 @@ def _make_provider(
     provider: str,
     model: str,
     settings: Settings,
+    pacer: GroqTokenPacer,
 ) -> _SingleProviderLlm | None:
     if provider == "gemini":
         if settings.gemini_api_key is None:
@@ -751,6 +1059,9 @@ def _make_provider(
             api_key=settings.groq_api_key.get_secret_value(),
             model=model,
             timeout_s=settings.graph_llm_timeout_s,
+            reasoning_effort=settings.graph_groq_reasoning_effort,
+            max_completion_tokens=NODE_DRAFT_MAX_COMPLETION_TOKENS,
+            pacer=pacer,
         )
     return None
 
@@ -760,8 +1071,11 @@ def build_llm_chain(
     settings: Settings,
     *,
     budget: BuildBudget | None = None,
+    force: bool = False,
+    pacer: GroqTokenPacer | None = None,
 ) -> BuilderLlmChain:
     """Create the configured primary -> fallback BuilderLlmChain from settings."""
+    shared_pacer = pacer or GroqTokenPacer(settings.graph_groq_tpm)
     entries: list[_SingleProviderLlm] = []
     if settings.graph_builder_model:
         primary = _make_provider(
@@ -769,6 +1083,7 @@ def build_llm_chain(
             settings.graph_builder_provider,
             settings.graph_builder_model,
             settings,
+            shared_pacer,
         )
         if primary is not None:
             entries.append(primary)
@@ -778,6 +1093,7 @@ def build_llm_chain(
             settings.graph_builder_fallback_provider,
             settings.graph_builder_fallback_model,
             settings,
+            shared_pacer,
         )
         if fallback is not None:
             entries.append(fallback)
@@ -785,4 +1101,6 @@ def build_llm_chain(
         entries,
         budget=budget or BuildBudget(settings.graph_max_llm_calls),
         concurrency=settings.graph_llm_concurrency,
+        min_daily_requests=settings.graph_min_daily_requests,
+        force=force,
     )
