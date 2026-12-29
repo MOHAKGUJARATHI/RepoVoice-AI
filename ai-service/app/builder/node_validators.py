@@ -1,4 +1,4 @@
-"""Pure grounding, structure, safety, leak, wording, and deduplication validators for nodes."""
+"""Pure grounding, premise, voice-quality, safety, leak, and deduplication validators."""
 
 from __future__ import annotations
 
@@ -6,8 +6,10 @@ import re
 from dataclasses import dataclass
 
 from app.builder.claims import normalize_llm_text
+from app.builder.node_prompts import extract_behavior_hints
 from app.builder.planning import NodePlan
 from app.builder.schemas import NodeDraft, Probes, QuestionNode, SourceMode
+from app.ingest.claim_mapping import COMPOSITE_TECH_ALIASES, TECH_TO_CAPABILITY
 from app.ingest.code_index import CodeIndex
 from app.voice.stt_vocab import BASE_TECH_TERMS
 
@@ -17,10 +19,10 @@ MAX_SIGNALS = 6
 MAX_SIGNAL_CHARS = 60
 MIN_WRONG_ANSWERS = 1
 MAX_WRONG_ANSWERS = 3
-SEED_MIN_WORDS = 12
-SEED_MAX_WORDS = 28
+SEED_MIN_WORDS = 10
+SEED_MAX_WORDS = 22
 PROBE_MIN_WORDS = 8
-PROBE_MAX_WORDS = 24
+PROBE_MAX_WORDS = 20
 MAX_IDENTIFIERS_PER_QUESTION = 2
 MAX_IDENTIFIER_CHARS = 30
 DUPLICATE_SEED_JACCARD = 0.60
@@ -39,6 +41,23 @@ _BANNED_PHRASES: tuple[str, ...] = (
     "you are",
     "evidence",
     "snippet",
+)
+_FORBIDDEN_REFERENCE_PHRASES: tuple[str, ...] = (
+    "the above",
+    "the code",
+    "the snippet",
+    "this function",
+)
+_WALKTHROUGH_PHRASE = "can you walk me through"
+_HYPOTHETICAL_MARKERS: tuple[str, ...] = (
+    "instead of",
+    "if you switched",
+    "if you moved",
+    "would you consider",
+    "versus",
+    "compared to",
+    "alternative",
+    "replace",
 )
 _ACCUSATION_WORDS: frozenset[str] = frozenset(
     {
@@ -89,6 +108,31 @@ _DOTTED_ID_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*\b"
 _SNAKE_ID_RE = re.compile(r"\b[a-z][a-z0-9]*_[a-z0-9_]+\b")
 _CAMEL_ID_RE = re.compile(r"\b[a-z][a-z0-9]*[A-Z][A-Za-z0-9]*\b")
 _PASCAL_ID_RE = re.compile(r"\b[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*\b")
+_THIS_IDENT_RE = re.compile(
+    r"\bthis\s+(?:[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z0-9_]+"
+    r"|[a-z][a-z0-9]*_[a-z0-9_]+"
+    r"|[a-z][a-z0-9]*[A-Z][A-Za-z0-9]*"
+    r"|[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*)\b"
+)
+_DOUBLE_INTERROGATIVE_RE = re.compile(
+    r"\b(how|why|what|when|where|which|who)\b[^?]{3,}\b(?:and|,)\s+"
+    r"(?:also\s+)?(how|why|what|when|where|which|who)\b",
+    re.IGNORECASE,
+)
+_SERIAL_VERB_CLAUSE_RE = re.compile(
+    r",\s+[a-z]+(?:s|es|ed)\s+(?:a|an|the|your|its|this|that)\b[^,?]*,"
+    r"\s+and\s+[a-z]+(?:s|es|ed)\b",
+    re.IGNORECASE,
+)
+_SECOND_IMPERATIVE_ASK_RE = re.compile(
+    r",\s+and\s+(?:tell\s+me|explain|describe|walk\s+me\s+through)\b",
+    re.IGNORECASE,
+)
+_LIMIT_PREMISE_RE = re.compile(
+    r"\b(?:enforc(?:e|es|ed|ing)|validat(?:e|es|ed|ing)|restrict(?:s|ed|ing)?)\b"
+    r"[^?.!]{0,45}\b(?:limit|limits|quota|quotas|rate\s+limit|usage\s+cap)\b",
+    re.IGNORECASE,
+)
 _WORD_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 
 _STOPWORDS: frozenset[str] = frozenset(
@@ -240,6 +284,7 @@ _EXTRA_GENERAL_TERMS: frozenset[str] = frozenset(
         "tailwindcss",
         "tensorflow",
         "tensorflow.js",
+        "textract",
         "tls",
         "ts",
         "ttl",
@@ -262,10 +307,153 @@ _EXTRA_GENERAL_TERMS: frozenset[str] = frozenset(
     }
 )
 
+# Canonical technology names and aliases monitored by question_unsupported_technology.
+# Ordered so multi-word names match cleanly before shorter tokens.
+_CANONICAL_TECH_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("aws s3", ("aws s3", "amazon s3", "s3")),
+    ("textract", ("amazon textract", "aws textract", "textract")),
+    ("aws lambda", ("aws lambda", "amazon lambda")),
+    ("dynamodb", ("dynamodb", "amazon dynamodb")),
+    ("aws", ("aws", "amazon web services")),
+    ("gcp", ("gcp", "google cloud", "bigquery", "cloud run")),
+    ("azure", ("azure", "microsoft azure")),
+    ("vercel", ("vercel",)),
+    ("netlify", ("netlify",)),
+    ("heroku", ("heroku",)),
+    ("render", ("render.com",)),
+    ("cloudflare", ("cloudflare",)),
+    ("firebase", ("firebase",)),
+    ("supabase", ("supabase",)),
+    ("mongodb", ("mongodb", "mongo", "mongoose", "pymongo", "motor")),
+    ("mysql", ("mysql", "mysql2", "pymysql", "aiomysql")),
+    ("postgresql", ("postgresql", "postgres", "psycopg", "psycopg2", "asyncpg")),
+    ("sqlite", ("sqlite", "sqlite3", "better-sqlite3", "aiosqlite")),
+    ("redis", ("redis", "ioredis", "upstash", "aioredis")),
+    ("prisma", ("prisma", "@prisma/client")),
+    ("sequelize", ("sequelize",)),
+    ("typeorm", ("typeorm",)),
+    ("sqlalchemy", ("sqlalchemy",)),
+    ("elasticsearch", ("elasticsearch", "opensearch")),
+    ("kafka", ("kafka",)),
+    ("rabbitmq", ("rabbitmq",)),
+    ("bullmq", ("bullmq", "bull")),
+    ("celery", ("celery",)),
+    ("docker", ("docker", "docker compose", "docker-compose", "dockerfile")),
+    ("kubernetes", ("kubernetes", "k8s")),
+    ("jwt", ("jwt", "jsonwebtoken", "json web token", "pyjwt", "jose")),
+    ("bcrypt", ("bcrypt", "bcryptjs", "passlib")),
+    ("oauth", ("oauth", "oauth2", "passport", "next-auth")),
+    ("stripe", ("stripe", "@stripe/stripe-js", "@stripe/react-stripe-js")),
+    ("razorpay", ("razorpay",)),
+    ("twilio", ("twilio",)),
+    ("sendgrid", ("sendgrid", "@sendgrid/mail")),
+    ("nodemailer", ("nodemailer",)),
+    ("resend", ("resend",)),
+    ("openai", ("openai", "openai api", "chatgpt", "gpt")),
+    ("anthropic", ("anthropic", "@anthropic-ai/sdk", "claude")),
+    ("gemini", ("gemini", "@google/generative-ai", "google-generativeai")),
+    ("groq", ("groq", "groq-sdk")),
+    ("langchain", ("langchain",)),
+    ("llamaindex", ("llamaindex", "llama_index")),
+    ("cohere", ("cohere",)),
+    ("ollama", ("ollama",)),
+    ("graphql", ("graphql", "apollo-server", "@apollo/server")),
+    ("socketio", ("socket.io", "socketio", "websocket", "websockets")),
+    ("express", ("express", "express.js")),
+    ("fastapi", ("fastapi",)),
+    ("flask", ("flask",)),
+    ("django", ("django",)),
+    ("pydantic", ("pydantic",)),
+    ("react", ("react", "react.js", "reactjs")),
+    ("next.js", ("next.js", "nextjs")),
+    ("vue", ("vue", "vue.js", "vuejs")),
+    ("angular", ("angular", "@angular/core")),
+    ("node.js", ("node.js", "nodejs", "node")),
+    ("typescript", ("typescript",)),
+    ("python", ("python",)),
+    ("tailwind", ("tailwind", "tailwindcss")),
+    ("vite", ("vite",)),
+    ("vitest", ("vitest",)),
+    ("jest", ("jest",)),
+    ("pytest", ("pytest",)),
+    ("mocha", ("mocha",)),
+    ("multer", ("multer",)),
+    ("boto3", ("boto3",)),
+    ("cors", ("cors",)),
+    ("helmet", ("helmet",)),
+    ("hmac", ("hmac",)),
+    ("github actions", ("github actions",)),
+    ("nginx", ("nginx",)),
+    ("tensorflow", ("tensorflow", "tensorflow.js")),
+    ("mern", ("mern",)),
+    ("mean", ("mean",)),
+    ("mevn", ("mevn",)),
+)
+
+_ALIAS_TO_CANON: dict[str, str] = {}
+for _canon, _aliases in _CANONICAL_TECH_ALIASES:
+    _ALIAS_TO_CANON[_canon] = _canon
+    for _al in _aliases:
+        _ALIAS_TO_CANON[_al] = _canon
+
+_CAP_TAG_TO_CANON: dict[str, tuple[str, ...]] = {
+    "mongodb": ("mongodb",),
+    "mysql": ("mysql",),
+    "postgres": ("postgresql",),
+    "sqlite": ("sqlite",),
+    "redis": ("redis",),
+    "prisma": ("prisma",),
+    "sequelize": ("sequelize",),
+    "typeorm": ("typeorm",),
+    "sqlalchemy": ("sqlalchemy",),
+    "jwt": ("jwt",),
+    "bcrypt": ("bcrypt",),
+    "oauth": ("oauth",),
+    "stripe": ("stripe",),
+    "razorpay": ("razorpay",),
+    "email": ("nodemailer", "sendgrid", "resend"),
+    "queue": ("bullmq", "celery"),
+    "file_upload": ("multer", "boto3", "aws s3"),
+    "docker": ("docker",),
+    "ci": ("github actions",),
+    "graphql": ("graphql",),
+    "socketio": ("socketio",),
+    "express": ("express",),
+    "fastapi": ("fastapi",),
+    "flask": ("flask",),
+    "django": ("django",),
+    "pydantic": ("pydantic",),
+    "react_hooks": ("react",),
+    "cors": ("cors",),
+    "helmet": ("helmet",),
+    "hmac_signature": ("hmac",),
+    "tests": ("jest", "vitest", "pytest", "mocha"),
+}
+
+
+def _compile_tech_patterns() -> list[tuple[str, str, re.Pattern[str]]]:
+    entries: list[tuple[str, str]] = []
+    seen_alias: set[str] = set()
+    for canon, aliases in _CANONICAL_TECH_ALIASES:
+        for al in aliases:
+            if al not in seen_alias:
+                seen_alias.add(al)
+                entries.append((canon, al))
+    entries.sort(key=lambda item: -len(item[1]))
+    compiled: list[tuple[str, str, re.Pattern[str]]] = []
+    for canon, alias in entries:
+        esc = re.escape(alias)
+        pat = re.compile(rf"(?<![A-Za-z0-9_]){esc}(?![A-Za-z0-9_])", re.IGNORECASE)
+        compiled.append((canon, alias, pat))
+    return compiled
+
+
+_TECH_PATTERNS = _compile_tech_patterns()
+
 
 @dataclass(frozen=True)
 class Violation:
-    """Rule name plus offending identifier tokens only (never full question/resume text)."""
+    """Rule name plus offending tokens only (never full question/resume text)."""
 
     rule: str
     tokens: tuple[str, ...] = ()
@@ -302,6 +490,13 @@ def _word_count(text: str) -> int:
     return len(text.split())
 
 
+def extract_seed_opening(seed: str) -> str:
+    """Return the first 3 words of a seed question, lowercased and stripped of punctuation."""
+    words = [re.sub(r"[^a-z0-9']", "", w.lower()) for w in seed.split()]
+    cleaned = [w for w in words if w]
+    return " ".join(cleaned[:3])
+
+
 def _normalize_draft(draft: NodeDraft) -> NodeDraft:
     return NodeDraft(
         concept=normalize_llm_text(draft.concept),
@@ -330,7 +525,6 @@ def extract_identifiers(text: str) -> list[str]:
         if not clean:
             return
         low = clean.lower()
-        # Skip sentence-punctuation decimals or abbreviations like e.g. / i.e.
         if low in ("e.g", "i.e", "vs", "etc", "node.js", "react.js", "next.js", "vue.js"):
             return
         if low not in seen:
@@ -350,6 +544,90 @@ def extract_identifiers(text: str) -> list[str]:
     return found
 
 
+def extract_mentioned_technologies(text: str) -> list[tuple[str, str]]:
+    """Return list of (canonical_tech, matched_display) found in text without overlapping spans."""
+    hits: list[tuple[str, str]] = []
+    seen_canon: set[str] = set()
+    occupied: list[tuple[int, int]] = []
+    for canon, _alias, pattern in _TECH_PATTERNS:
+        if canon in seen_canon:
+            continue
+        for match in pattern.finditer(text):
+            s, e = match.span()
+            if any(not (e <= os_ or s >= oe) for os_, oe in occupied):
+                continue
+            occupied.append((s, e))
+            seen_canon.add(canon)
+            hits.append((canon, match.group(0)))
+            break
+    return hits
+
+
+def _expand_canon_tech(raw: str) -> set[str]:
+    low = raw.strip().lower()
+    if not low:
+        return set()
+    out: set[str] = set()
+    if low in _ALIAS_TO_CANON:
+        out.add(_ALIAS_TO_CANON[low])
+    comp = COMPOSITE_TECH_ALIASES.get(low)
+    if comp is not None:
+        for item in comp:
+            if item in _CAP_TAG_TO_CANON:
+                out.update(_CAP_TAG_TO_CANON[item])
+            elif item in _ALIAS_TO_CANON:
+                out.add(_ALIAS_TO_CANON[item])
+    cap = TECH_TO_CAPABILITY.get(low)
+    if cap is not None and cap in _CAP_TAG_TO_CANON:
+        out.update(_CAP_TAG_TO_CANON[cap])
+    # Also scan compound labels like "AWS S3 / Textract" or "Node.js, Express".
+    for canon, _disp in extract_mentioned_technologies(raw):
+        out.add(canon)
+    return out
+
+
+def _build_allowed_technologies(
+    plan: NodePlan,
+    index: CodeIndex | None,
+    mode: SourceMode,
+) -> set[str]:
+    allowed: set[str] = set()
+    sources: list[str] = list(plan.project_technologies) + list(plan.technologies)
+    if plan.claim is not None:
+        sources.extend(plan.claim.technologies)
+        sources.append(plan.claim.quote)
+        sources.append(plan.claim.text)
+    if plan.finding is not None:
+        sources.append(plan.finding.technology)
+    for src in sources:
+        allowed.update(_expand_canon_tech(src))
+
+    for ev in plan.evidence:
+        if ev.snippet:
+            for canon, _disp in extract_mentioned_technologies(ev.snippet):
+                allowed.add(canon)
+        if index is not None:
+            for imp in index.imports:
+                if imp.file == ev.file and not imp.is_relative:
+                    allowed.update(_expand_canon_tech(imp.module))
+            for hit in index.capabilities:
+                if hit.file == ev.file and hit.tag in _CAP_TAG_TO_CANON:
+                    allowed.update(_CAP_TAG_TO_CANON[hit.tag])
+
+    if mode == "github" and index is not None:
+        for dep in index.dependencies:
+            if dep.section != "scripts":
+                allowed.update(_expand_canon_tech(dep.name))
+        for imp in index.imports:
+            if not imp.is_relative:
+                allowed.update(_expand_canon_tech(imp.module))
+        for hit in index.capabilities:
+            if hit.tag in _CAP_TAG_TO_CANON:
+                allowed.update(_CAP_TAG_TO_CANON[hit.tag])
+
+    return allowed
+
+
 def _build_allowed_identifiers(
     plan: NodePlan,
     index: CodeIndex | None,
@@ -357,11 +635,12 @@ def _build_allowed_identifiers(
     project_name: str | None = None,
 ) -> set[str]:
     allowed: set[str] = set(GENERAL_TECH_ALLOWLIST)
-    if project_name:
-        allowed.add(project_name.lower())
-        for tok in extract_identifiers(project_name):
+    effective_proj = plan.project_name or project_name
+    if effective_proj:
+        allowed.add(effective_proj.lower())
+        for tok in extract_identifiers(effective_proj):
             allowed.add(tok.lower())
-        for part in project_name.lower().split():
+        for part in effective_proj.lower().split():
             allowed.add(part)
     for tech in plan.technologies:
         allowed.add(tech.lower())
@@ -371,28 +650,25 @@ def _build_allowed_identifiers(
         allowed.add(plan.finding.technology.lower())
 
     if mode == "resume_only" or plan.node_type == "claim":
-        # Strict: claim/resume-only nodes only permit tokens present in claim quote/text.
         claim_text = ""
         if plan.claim is not None:
             claim_text = f"{plan.claim.quote} {plan.claim.text}"
         allowed_strict: set[str] = set()
         for tok in extract_identifiers(claim_text):
             allowed_strict.add(tok.lower())
-        for tech in plan.technologies:
+        for tech in plan.technologies + plan.project_technologies:
             allowed_strict.add(tech.lower())
-        if project_name:
-            allowed_strict.add(project_name.lower())
-            for tok in extract_identifiers(project_name):
+        if effective_proj:
+            allowed_strict.add(effective_proj.lower())
+            for tok in extract_identifiers(effective_proj):
                 allowed_strict.add(tok.lower())
-            for part in project_name.lower().split():
+            for part in effective_proj.lower().split():
                 allowed_strict.add(part)
-        # Keep non-code general acronyms/names like MongoDB/JWT/Redis from failing.
         for term in GENERAL_TECH_ALLOWLIST:
             if "/" not in term and not _FILENAME_RE.match(term):
                 allowed_strict.add(term)
         return allowed_strict
 
-    # GitHub mode code/overview/discovery nodes: evidence + index + general terms.
     for ev in plan.evidence:
         allowed.add(ev.file.lower())
         allowed.add(ev.file.rsplit("/", 1)[-1].lower())
@@ -404,6 +680,8 @@ def _build_allowed_identifiers(
             allowed.add(ev.route.lower())
             for sub in extract_identifiers(ev.route):
                 allowed.add(sub.lower())
+        for mw in ev.route_middleware:
+            allowed.add(mw.lower())
         if ev.snippet:
             for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_.]*", ev.snippet):
                 allowed.add(tok.lower())
@@ -436,10 +714,8 @@ def _is_identifier_allowed(token: str, allowed: set[str], *, forbid_paths: bool)
         return False
     if low in allowed:
         return True
-    # Check basename for paths like backend/routes/users.js -> users.js
     if "/" in low and low.rsplit("/", 1)[-1] in allowed:
         return True
-    # Check object prefix for dotted identifiers like express.json -> express + json
     if "." in low:
         head, tail = low.split(".", 1)
         if head in allowed and tail in allowed:
@@ -449,11 +725,23 @@ def _is_identifier_allowed(token: str, allowed: set[str], *, forbid_paths: bool)
 
 def _has_banned_phrase(text: str) -> list[str]:
     low = text.lower()
-    hits: list[str] = []
-    for phrase in _BANNED_PHRASES:
-        if phrase in low:
-            hits.append(phrase)
+    return [phrase for phrase in _BANNED_PHRASES if phrase in low]
+
+
+def _has_forbidden_reference(text: str) -> list[str]:
+    low = text.lower()
+    hits = [phrase for phrase in _FORBIDDEN_REFERENCE_PHRASES if phrase in low]
+    for match in _THIS_IDENT_RE.finditer(text):
+        hits.append(match.group(0))
     return hits
+
+
+def _is_multi_ask(text: str) -> bool:
+    if _DOUBLE_INTERROGATIVE_RE.search(text):
+        return True
+    if _SERIAL_VERB_CLAUSE_RE.search(text):
+        return True
+    return bool(_SECOND_IMPERATIVE_ASK_RE.search(text))
 
 
 def _content_token_set(text: str) -> set[str]:
@@ -481,6 +769,28 @@ def _seed_leaks_signals(seed: str, signals: list[str]) -> int:
     return leaks
 
 
+def _validate_tech_premise(
+    text: str,
+    *,
+    allowed_techs: set[str],
+    allow_hypothetical: bool,
+    violations: list[Violation],
+) -> None:
+    if not allowed_techs:
+        return
+    mentioned = extract_mentioned_technologies(text)
+    unsupported = [disp for canon, disp in mentioned if canon not in allowed_techs]
+    if not unsupported:
+        return
+    if allow_hypothetical:
+        low = text.lower()
+        if any(marker in low for marker in _HYPOTHETICAL_MARKERS):
+            return
+    violations.append(
+        Violation(rule="question_unsupported_technology", tokens=tuple(unsupported))
+    )
+
+
 def _validate_question_text(
     text: str,
     *,
@@ -488,7 +798,12 @@ def _validate_question_text(
     max_words: int,
     rule_prefix: str,
     allowed_ids: set[str],
+    allowed_techs: set[str],
+    allow_hypothetical_tech: bool,
+    allow_walkthrough: bool,
     forbid_paths: bool,
+    check_limit_premise: bool,
+    has_limit_hint: bool,
     violations: list[Violation],
 ) -> None:
     if text.count("?") != 1:
@@ -503,9 +818,24 @@ def _validate_question_text(
     banned = _has_banned_phrase(text)
     if banned:
         violations.append(Violation(rule=f"{rule_prefix}_banned_phrase", tokens=tuple(banned)))
+    if not allow_walkthrough and _WALKTHROUGH_PHRASE in text.lower():
+        violations.append(Violation(rule=f"{rule_prefix}_forbidden_walkthrough"))
+    refs = _has_forbidden_reference(text)
+    if refs:
+        violations.append(Violation(rule=f"{rule_prefix}_forbidden_reference", tokens=tuple(refs)))
+    if _is_multi_ask(text):
+        violations.append(Violation(rule=f"{rule_prefix}_multi_ask"))
+    if check_limit_premise and not has_limit_hint and _LIMIT_PREMISE_RE.search(text):
+        violations.append(Violation(rule="unsupported_behavior_premise"))
+
+    _validate_tech_premise(
+        text,
+        allowed_techs=allowed_techs,
+        allow_hypothetical=allow_hypothetical_tech,
+        violations=violations,
+    )
 
     ids = extract_identifiers(text)
-    # Count only code-like identifiers (not plain general tech words like "MongoDB" or "JWT").
     code_ids = [
         tok
         for tok in ids
@@ -544,12 +874,33 @@ def validate_node_draft(
     mode: SourceMode,
     *,
     project_name: str | None = None,
+    avoid_openings: list[str] | None = None,
 ) -> NodeValidationResult:
-    """Normalize and validate a NodeDraft against grounding, wording, safety, and limits."""
+    """Normalize and validate a NodeDraft against grounding, premise, voice, and safety rules."""
     draft = _normalize_draft(raw_draft)
     violations: list[Violation] = []
     allowed_ids = _build_allowed_identifiers(plan, index, mode, project_name=project_name)
+    allowed_techs = _build_allowed_technologies(plan, index, mode)
     forbid_paths = mode == "resume_only" or plan.node_type == "claim"
+    is_overview = plan.node_type == "overview"
+    has_code_evidence = plan.node_type == "code" and bool(plan.evidence)
+    has_limit_hint = False
+    if has_code_evidence:
+        for ev in plan.evidence:
+            hints = extract_behavior_hints(ev.snippet)
+            if hints.has_limit_logic:
+                has_limit_hint = True
+                break
+            if ev.symbol and any(
+                k in ev.symbol.lower() for k in ("limit", "quota", "ratelimit", "throttle")
+            ):
+                has_limit_hint = True
+                break
+            if any(
+                "limit" in mw.lower() or "quota" in mw.lower() for mw in ev.route_middleware
+            ):
+                has_limit_hint = True
+                break
 
     if not draft.concept or len(draft.concept) > MAX_CONCEPT_CHARS:
         violations.append(Violation(rule="concept_length"))
@@ -558,7 +909,7 @@ def validate_node_draft(
     if draft.difficulty not in (1, 2, 3):
         violations.append(Violation(rule="difficulty_range"))
 
-    # Filter unknown identifiers out of expected_signals / common_wrong_answers individually.
+    # Filter unknown identifiers / unsupported techs out of signals & wrong answers individually.
     kept_signals: list[str] = []
     signals_removed = 0
     for sig in draft.expected_signals:
@@ -568,6 +919,11 @@ def validate_node_draft(
         ids = extract_identifiers(sig)
         if any(
             not _is_identifier_allowed(tok, allowed_ids, forbid_paths=forbid_paths) for tok in ids
+        ):
+            signals_removed += 1
+            continue
+        if allowed_techs and any(
+            canon not in allowed_techs for canon, _d in extract_mentioned_technologies(sig)
         ):
             signals_removed += 1
             continue
@@ -585,6 +941,11 @@ def validate_node_draft(
         ):
             wrongs_removed += 1
             continue
+        if allowed_techs and any(
+            canon not in allowed_techs for canon, _d in extract_mentioned_technologies(wrong)
+        ):
+            wrongs_removed += 1
+            continue
         kept_wrongs.append(wrong)
 
     draft = draft.model_copy(
@@ -599,13 +960,13 @@ def validate_node_draft(
     ):
         violations.append(Violation(rule="common_wrong_answers_count"))
 
-    probe_limits: list[tuple[str, list[str], int, int]] = [
-        ("clarify", draft.probes.clarify, 1, 3),
-        ("edge_case", draft.probes.edge_case, 1, 3),
-        ("trade_off", draft.probes.trade_off, 1, 2),
-        ("scale", draft.probes.scale, 1, 2),
+    probe_limits: list[tuple[str, list[str], int, int, bool]] = [
+        ("clarify", draft.probes.clarify, 1, 3, False),
+        ("edge_case", draft.probes.edge_case, 1, 3, False),
+        ("trade_off", draft.probes.trade_off, 1, 2, True),
+        ("scale", draft.probes.scale, 1, 2, True),
     ]
-    for p_name, p_list, p_min, p_max in probe_limits:
+    for p_name, p_list, p_min, p_max, allow_hyp in probe_limits:
         if len(p_list) < p_min or len(p_list) > p_max:
             violations.append(Violation(rule=f"probes_{p_name}_count"))
         for probe_text in p_list:
@@ -615,7 +976,12 @@ def validate_node_draft(
                 max_words=PROBE_MAX_WORDS,
                 rule_prefix=f"probe_{p_name}",
                 allowed_ids=allowed_ids,
+                allowed_techs=allowed_techs,
+                allow_hypothetical_tech=allow_hyp,
+                allow_walkthrough=False,
                 forbid_paths=forbid_paths,
+                check_limit_premise=has_code_evidence,
+                has_limit_hint=has_limit_hint,
                 violations=violations,
             )
 
@@ -625,9 +991,20 @@ def validate_node_draft(
         max_words=SEED_MAX_WORDS,
         rule_prefix="seed",
         allowed_ids=allowed_ids,
+        allowed_techs=allowed_techs,
+        allow_hypothetical_tech=False,
+        allow_walkthrough=is_overview,
         forbid_paths=forbid_paths,
+        check_limit_premise=has_code_evidence,
+        has_limit_hint=has_limit_hint,
         violations=violations,
     )
+
+    if avoid_openings:
+        opening = extract_seed_opening(draft.seed_question)
+        avoid_norm = {extract_seed_opening(o) for o in avoid_openings if o.strip()}
+        if opening and opening in avoid_norm:
+            violations.append(Violation(rule="seed_duplicate_opening", tokens=(opening,)))
 
     if _seed_leaks_signals(draft.seed_question, draft.expected_signals) > 1:
         violations.append(Violation(rule="seed_answer_leak"))
@@ -655,7 +1032,7 @@ def validate_node_draft(
 
 
 def format_violations_for_repair(violations: list[Violation]) -> str:
-    """Format violated rule names and offending identifiers only (never full text)."""
+    """Format violated rule names and offending tokens only (never full text)."""
     parts: list[str] = []
     for v in violations:
         if v.tokens:
