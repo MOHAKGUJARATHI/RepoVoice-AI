@@ -6,6 +6,8 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Literal, Protocol, cast
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -830,7 +832,42 @@ def _decision_state_payload(decision: Decision) -> dict[str, object]:
         "signals_total": decision.signals_total,
         "time_left_s": decision.time_left_s,
         "reason": decision.reason,
+        "tone": decision.tone,
     }
+
+
+def _append_dev_turn_log(
+    log_path: Path | None,
+    *,
+    turn_index: int,
+    node_id: str | None,
+    intent: str,
+    answer_text: str,
+    decision: Decision,
+    expected_signals: list[str],
+) -> None:
+    """Append one JSONL record to the local gitignored dev turn log (never normal loggers)."""
+    if log_path is None:
+        return
+    record = {
+        "turn": turn_index,
+        "node_id": node_id,
+        "intent": intent,
+        "answer_text": answer_text,
+        "hit_indexes": decision.hit_indexes,
+        "coverage": decision.coverage,
+        "decision_kind": decision.kind,
+        "probe_type": decision.probe_type,
+        "reason": decision.reason,
+        "tone": decision.tone,
+        "expected_signals": expected_signals,
+    }
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")
+    except OSError:
+        logger.warning("ws_turn_log_write_error")
 
 
 async def _run_engine_turn(
@@ -957,6 +994,7 @@ async def _read_stt_events(
     dev_timing_debug: bool,
     tts_pipelining: bool,
     controller: InterviewController | None = None,
+    turn_log_path: Path | None = None,
 ) -> None:
     interim_count = 0
     try:
@@ -999,8 +1037,22 @@ async def _read_stt_events(
                     {"type": "status", "state": "thinking"},
                 )
                 if controller is not None:
+                    prev_node_id = (
+                        controller.turns[-1].node_id if controller.turns else None
+                    )
                     decision = controller.on_answer(normalized_text)
                     timer.mark_decision_done()
+                    if turn_log_path is not None and controller.turns:
+                        last_turn = controller.turns[-1]
+                        _append_dev_turn_log(
+                            turn_log_path,
+                            turn_index=last_turn.index,
+                            node_id=last_turn.node_id or prev_node_id,
+                            intent=last_turn.intent,
+                            answer_text=last_turn.answer_text,
+                            decision=decision,
+                            expected_signals=controller.expected_signals_for(last_turn.node_id),
+                        )
                     await _cancel_active_turn(active_turn)
                     active_turn.reset_for_new_turn()
                     turn_task = asyncio.create_task(
@@ -1190,6 +1242,10 @@ async def handle_interview_ws(
     controller: InterviewController | None = (
         InterviewController(active_graph, settings) if active_graph is not None else None
     )
+    turn_log_path: Path | None = None
+    if controller is not None and settings.interview_turn_log:
+        stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
+        turn_log_path = Path("probe_results") / f"interview_log_{stamp}.jsonl"
 
     try:
         await websocket.accept()
@@ -1348,6 +1404,7 @@ async def handle_interview_ws(
                                 dev_timing_debug=settings.dev_timing_debug,
                                 tts_pipelining=settings.tts_pipelining,
                                 controller=controller,
+                                turn_log_path=turn_log_path,
                             )
                         )
                     if controller is not None:

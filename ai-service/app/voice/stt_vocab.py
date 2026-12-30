@@ -11,6 +11,7 @@ import math
 import re
 from collections.abc import Sequence
 
+from app.builder.schemas import QuestionGraph
 from app.voice.sample_node import QuestionNode
 
 # Documented Deepgram Nova-3 Keyterm Prompting limits:
@@ -206,3 +207,85 @@ def extract_node_keyterms(node: QuestionNode) -> list[str]:
             _add(match)
 
     return extracted
+
+
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_EMAIL_OR_URL_RE = re.compile(r"(@|://|\.(?:com|org|net|io|dev)\b)", re.IGNORECASE)
+_SECRET_LIKE_RE = re.compile(
+    r"(?:sk[-_][A-Za-z0-9]{10,}|ghp_[A-Za-z0-9]{10,}|AKIA[0-9A-Z]{10,}|AIza[0-9A-Za-z_-]{10,})"
+)
+
+
+def _is_safe_keyterm(term: str) -> bool:
+    if len(term) < 2 or len(term) > 40:
+        return False
+    return not (_EMAIL_OR_URL_RE.search(term) or _SECRET_LIKE_RE.search(term))
+
+
+def _add_with_camel_splits(target: list[str], seen: set[str], raw: str) -> None:
+    cleaned = raw.strip().strip(".,;:!?()[]{}'\"")
+    if not _is_safe_keyterm(cleaned):
+        return
+    key = cleaned.casefold()
+    if key not in seen:
+        seen.add(key)
+        target.append(cleaned)
+    parts = [p for p in re.split(r"[^A-Za-z0-9]+", _CAMEL_SPLIT_RE.sub(" ", cleaned)) if p]
+    if len(parts) > 1:
+        for part in parts:
+            if len(part) >= 3 and _is_safe_keyterm(part):
+                pkey = part.casefold()
+                if pkey not in seen:
+                    seen.add(pkey)
+                    target.append(part)
+
+
+def build_session_keyterms(graph: QuestionGraph) -> list[str]:
+    """Build Deepgram Nova-3 keyterms from a QuestionGraph with node identifiers prioritized.
+
+    Official docs (500-token combined limit, max 100 terms):
+    https://developers.deepgram.com/docs/keyterm
+    """
+    base_lower = {term.casefold(): term for term in BASE_TECH_TERMS}
+    node_ids: list[str] = []
+    project_terms: list[str] = []
+    claim_and_signal_terms: list[str] = []
+    seen: set[str] = set()
+
+    # 1. Highest priority: node file_refs, grounding symbols/routes (camelCase kept + split).
+    for node in graph.nodes:
+        if node.file_ref:
+            file_part = node.file_ref.split(":", 1)[0].rsplit("/", 1)[-1]
+            stem_part = file_part.rsplit(".", 1)[0]
+            _add_with_camel_splits(node_ids, seen, file_part)
+            if stem_part != file_part:
+                _add_with_camel_splits(node_ids, seen, stem_part)
+        for g in node.grounding:
+            base_file = g.file.rsplit("/", 1)[-1]
+            _add_with_camel_splits(node_ids, seen, base_file)
+            if g.symbol and not g.symbol.startswith("<"):
+                _add_with_camel_splits(node_ids, seen, g.symbol)
+
+    # 2. Project name and cross-checked project technologies.
+    if graph.meta.project_name:
+        _add_with_camel_splits(project_terms, seen, graph.meta.project_name)
+    for cc in graph.meta.cross_check_summary:
+        _add_with_camel_splits(project_terms, seen, cc.technology)
+
+    # 3. Technical terms from resume claims and expected_signals matching BASE_TECH_TERMS.
+    for node in graph.nodes:
+        texts = [node.concept, *node.expected_signals]
+        if node.resume_claim:
+            texts.append(node.resume_claim)
+        for text in texts:
+            for match in _IDENTIFIER_RE.findall(text):
+                if _is_safe_keyterm(match):
+                    _add_with_camel_splits(claim_and_signal_terms, seen, match)
+            for word in re.findall(r"[A-Za-z][A-Za-z0-9.+#/-]*", text):
+                canonical = base_lower.get(word.casefold())
+                if canonical is not None and canonical.casefold() not in seen:
+                    seen.add(canonical.casefold())
+                    claim_and_signal_terms.append(canonical)
+
+    prioritized = [*node_ids, *project_terms, *claim_and_signal_terms]
+    return build_keyterms(prioritized)

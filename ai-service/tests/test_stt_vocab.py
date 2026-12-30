@@ -1,9 +1,19 @@
+from app.builder.schemas import (
+    BuilderStats,
+    CrossCheckSummary,
+    GroundingRef,
+    Probes,
+    QuestionGraph,
+    QuestionGraphMeta,
+    QuestionNode,
+)
 from app.voice.sample_node import SAMPLE_WEBHOOK_NODE
 from app.voice.stt_vocab import (
     BASE_TECH_TERMS,
     MAX_KEYTERM_COUNT,
     MAX_KEYTERM_TOKENS,
     build_keyterms,
+    build_session_keyterms,
     estimate_keyterm_tokens,
     extract_node_keyterms,
 )
@@ -52,3 +62,56 @@ def test_default_build_keyterms_fits_deepgram_limits() -> None:
     merged = build_keyterms(node_terms)
     assert len(merged) <= MAX_KEYTERM_COUNT
     assert sum(estimate_keyterm_tokens(term) for term in merged) <= MAX_KEYTERM_TOKENS
+
+
+def test_build_session_keyterms_priority_split_dedupe_cap_and_safety() -> None:
+    """Node identifiers come first (camelCase kept + split); emails/secrets filtered; capped."""
+    graph = QuestionGraph(
+        nodes=[
+            QuestionNode(
+                node_id="n1",
+                source_mode="github",
+                node_type="code",
+                source="claim",
+                file_ref="backend/middlewares/checkApiRequestLimit.js:4",
+                resume_claim=(
+                    "Used Redis, JWT, and contact dev@example.com with sk-1234567890abcdef"
+                ),
+                concept="Rate limiting middleware",
+                seed_question="How does checkApiRequestLimit decide quotas?",
+                expected_signals=["verifies JWT with MongoDB", "returns 429 error"],
+                common_wrong_answers=[],
+                probes=Probes(clarify=["q?"], edge_case=["q?"], trade_off=["q?"], scale=["q?"]),
+                difficulty=2,
+                grounding=[
+                    GroundingRef(
+                        file="backend/middlewares/checkApiRequestLimit.js",
+                        start_line=4,
+                        end_line=20,
+                        symbol="checkApiRequestLimit",
+                    )
+                ],
+            )
+        ],
+        order=["n1"],
+        meta=QuestionGraphMeta(
+            mode="github",
+            project_name="PayHub",
+            builder_stats=BuilderStats(),
+            cross_check_summary=[
+                CrossCheckSummary(technology="Stripe", status="found", confidence="high"),
+                CrossCheckSummary(technology="Stripe", status="found", confidence="high"),
+            ],
+            created_at="2026-12-30T00:00:00+00:00",
+        ),
+    )
+    terms = build_session_keyterms(graph)
+    assert len(terms) <= MAX_KEYTERM_COUNT
+    assert sum(estimate_keyterm_tokens(t) for t in terms) <= MAX_KEYTERM_TOKENS
+    assert len({t.casefold() for t in terms}) == len(terms)
+    assert "checkApiRequestLimit" in terms
+    assert any(t.casefold() == "limit" for t in terms)
+    assert terms.index("checkApiRequestLimit") < terms.index("PayHub")
+    assert terms.index("PayHub") < terms.index("Stripe")
+    assert all("@" not in t for t in terms)
+    assert all("sk-" not in t for t in terms)

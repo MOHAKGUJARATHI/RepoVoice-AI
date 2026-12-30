@@ -261,3 +261,67 @@ def test_ws_engine_barge_in_counts_question_as_asked() -> None:
         t1_events = _collect_until(ws, "interview_state")
         st1 = next(e for e in t1_events if e.get("type") == "interview_state")
         assert st1["probes_used"] == 1
+        assert st1["tone"] in ("positive", "neutral")
+
+
+def test_ws_engine_turn_log_off_vs_on(
+    tmp_path: Path,
+    monkeypatch: Any,
+    caplog: LogCaptureFixture,
+) -> None:
+    """Dev turn log writes JSONL only when INTERVIEW_TURN_LOG=true and never logs answer text."""
+    monkeypatch.chdir(tmp_path)
+    secret_ans = "Unique canary answer about Express routes verifying JWT and MongoDB tasks."
+
+    # Flag OFF -> no probe_results log created
+    s_off = Settings(
+        service_token=SecretStr(TEST_SECRET),
+        client_origin=VALID_ORIGIN,
+        interview_graph_path=str(FIXTURE_GRAPH),
+        interview_turn_log=False,
+    )
+    stt_off = _FakeStt()
+    tts_off = _FakeTts()
+    c_off = cast(_WsTestClient, cast(object, TestClient(_make_app(s_off, stt_off, tts_off))))
+    with c_off.websocket_connect(
+        f"/ws/interview/log-off?token={mint_ws_token('log-off', TEST_SECRET, 60)}",
+        headers={"Origin": VALID_ORIGIN},
+    ) as ws:
+        ws.send_json({"type": "start"})
+        _collect_until(ws, "status", stop_state="listening")
+        stt_off.emit(UtteranceComplete(text=secret_ans, source="finalize"))
+        _collect_until(ws, "status", stop_state="listening")
+    assert not (tmp_path / "probe_results").exists()
+
+    # Flag ON -> writes 1 JSONL line to probe_results/interview_log_*.jsonl, NOT normal logs
+    caplog.clear()
+    caplog.set_level(logging.INFO)
+    s_on = Settings(
+        service_token=SecretStr(TEST_SECRET),
+        client_origin=VALID_ORIGIN,
+        interview_graph_path=str(FIXTURE_GRAPH),
+        interview_turn_log=True,
+    )
+    stt_on = _FakeStt()
+    tts_on = _FakeTts()
+    c_on = cast(_WsTestClient, cast(object, TestClient(_make_app(s_on, stt_on, tts_on))))
+    with c_on.websocket_connect(
+        f"/ws/interview/log-on?token={mint_ws_token('log-on', TEST_SECRET, 60)}",
+        headers={"Origin": VALID_ORIGIN},
+    ) as ws:
+        ws.send_json({"type": "start"})
+        _collect_until(ws, "status", stop_state="listening")
+        stt_on.emit(UtteranceComplete(text=secret_ans, source="finalize"))
+        _collect_until(ws, "status", stop_state="listening")
+
+    logs = list((tmp_path / "probe_results").glob("interview_log_*.jsonl"))
+    assert len(logs) == 1
+    lines = logs[0].read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    rec = cast(dict[str, Any], json.loads(lines[0]))
+    assert rec["turn"] == 1
+    assert rec["node_id"] == "overview"
+    assert rec["answer_text"] == secret_ans
+    assert rec["tone"] == "positive"
+    assert len(rec["expected_signals"]) == 3
+    assert secret_ans not in caplog.text

@@ -70,6 +70,7 @@ class Settings(BaseSettings):
     interview_max_probes_per_node: int = 3
     interview_strong_coverage: float = 0.7
     interview_weak_coverage: float = 0.35
+    interview_turn_log: bool = False
 
     mongodb_uri: SecretStr | None = None
     jwt_secret: SecretStr | None = None
