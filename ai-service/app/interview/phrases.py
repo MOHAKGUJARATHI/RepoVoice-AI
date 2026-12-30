@@ -1,4 +1,4 @@
-"""Code-controlled interviewer phrase pools with no-repeat selection (no fillers/ellipses)."""
+"""Code-controlled interviewer phrase pools with tone awareness and no-repeat selection."""
 
 from __future__ import annotations
 
@@ -9,10 +9,15 @@ SUPPORTIVE_POOL: tuple[str, ...] = (
     "No worries.",
     "Fair enough.",
 )
-TRANSITION_POOL: tuple[str, ...] = (
-    "Alright, let's look at another part.",
-    "Okay, moving on.",
-    "Good, let's switch topics.",
+POSITIVE_TRANSITION_POOL: tuple[str, ...] = (
+    "Good, let's look at another part.",
+    "Nice, let's move on.",
+    "Okay, good. Next topic.",
+)
+NEUTRAL_TRANSITION_POOL: tuple[str, ...] = (
+    "Alright, let's move to another part.",
+    "Okay, let's switch topics.",
+    "Let's look at something else.",
 )
 REPEAT_PREFIX_POOL: tuple[str, ...] = (
     "Sure.",
@@ -22,17 +27,18 @@ SKIP_ACK_POOL: tuple[str, ...] = (
     "Okay, no problem.",
     "Got it, let's move ahead.",
 )
+PRAISE_WORDS: frozenset[str] = frozenset({"good", "nice", "great", "excellent", "perfect"})
 
 
 def greeting(project_name: str | None = None) -> str:
     """Return a clean opening greeting with no fillers or ellipses."""
     if project_name and project_name.strip():
-        return f"Hi, I'm ready to talk through your {project_name.strip()} project."
-    return "Hi, I'm ready to talk through your project."
+        return f"Hi, thanks for joining. Let's start with your {project_name.strip()}."
+    return "Hi, thanks for joining. Let's get started."
 
 
 def closing(project_name: str | None = None) -> str:
-    """Return a clean closing line with no fillers or ellipses."""
+    """Return a neutral closing line with no fillers, praise words, or ellipses."""
     if project_name and project_name.strip():
         return (
             f"Thanks for walking through {project_name.strip()} with me today. "
@@ -60,8 +66,10 @@ class PhrasePicker:
     def supportive(self) -> str:
         return self._pick("supportive", SUPPORTIVE_POOL)
 
-    def transition(self) -> str:
-        return self._pick("transition", TRANSITION_POOL)
+    def transition(self, *, positive: bool = False) -> str:
+        if positive:
+            return self._pick("transition_positive", POSITIVE_TRANSITION_POOL)
+        return self._pick("transition_neutral", NEUTRAL_TRANSITION_POOL)
 
     def repeat_prefix(self) -> str:
         return self._pick("repeat_prefix", REPEAT_PREFIX_POOL)

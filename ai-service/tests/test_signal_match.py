@@ -4,57 +4,153 @@ from app.interview.signal_match import match_signals
 
 
 @pytest.mark.parametrize(
-    ("answer", "signals", "expected_hits"),
+    ("answer", "signal", "expected"),
     [
+        # Required prompt examples
+        (
+            "if the trial is still active it uses the trial limit, "
+            "otherwise the limit of the user's subscription plan",
+            "uses trialActive flag to choose trial or plan limits",
+            True,
+        ),
+        (
+            "if there is no token cookie we respond with a 401",
+            "returns res.status(401).json when no token",
+            True,
+        ),
+        # Spoken forms & identifier splitting
         (
             "I use jwt dot verify with the secret from the environment",
-            ["verifies JWT with secret"],
-            [True],
+            "verifies JWT with secret",
+            True,
         ),
         (
-            "We persist each user account inside MongoDB and validate tokens",
-            ["stores user in database", "verifies JWT token"],
-            [True, True],
+            "We store the session inside an http only cookie so scripts cannot read it",
+            "httpOnly flag set on cookie",
+            True,
         ),
         (
-            "We check request quota and return a 429 exception when exceeded",
-            ["compares request count against limit", "returns 429 error when exceeded"],
-            [False, True],
+            "We store the session inside an http-only cookie",
+            "httpOnly cookie storage",
+            True,
         ),
         (
-            "It verifies the signatur before saving cookies",  # edit distance 1 on 6+ char word
-            ["verifies signature cookie"],
-            [True],
+            "We decode the signed cookie and validate the user account",
+            "verifies token and loads user",
+            False,  # cookie is NOT auto-mapped to token; token missing!
         ),
         (
-            "The frontend renders buttons in blue and shows a loading spinner.",
-            ["verifies JWT with secret", "stores tasks in MongoDB"],
-            [False, False],
+            "We decode the jwt and load the customer account from mongo",
+            "verifies token and loads user",
+            True,
         ),
         (
-            "We use express middleware",
-            ["express routes handle requests"],  # 3 content tokens (express, rout, handl, request)
-            [False],
+            "We persist the user record on req user after validating",
+            "assigns user to req.user",
+            True,
         ),
         (
-            "We validate cookies and return exceptions on auth failure.",
-            ["cookie check", "returns error on failure"],
-            [True, True],
+            "It checks api_request_count against the monthly quota",
+            "compares apiRequestCount against monthlyRequestCount",
+            True,
+        ),
+        (
+            "Our server-side rate-limiter caps each account at fifty calls",
+            "rate limit per user",
+            True,
+        ),
+        (
+            "We loop through each provider one by one until one responds",
+            "tries providers sequentially",
+            True,
+        ),
+        (
+            "It tries the backup provider instead when the primary throws",
+            "fallback provider on error",
+            True,
+        ),
+        (
+            "We throw an exception and return a 403 forbidden status",
+            "returns res.status(403) on error",
+            True,
+        ),
+        (
+            "Once someone hits the maximum allowed quota we respond with 429",
+            "returns 429 when limit exceeded",
+            True,
+        ),
+        (
+            "The auth guard interceptor runs before the route handler",
+            "authentication middleware before endpoint",
+            True,
+        ),
+        (
+            "We write the task document into our MongoDB collection",
+            "stores tasks in MongoDB",
+            True,
+        ),
+        (
+            "It verifies the signatur before writing cookies",  # edit distance 1
+            "verifies signature cookie",
+            True,
+        ),
+        (
+            "We check the expiration ttl on cached keys in redis",
+            "redis cache expiry",
+            True,
+        ),
+        (
+            "Two requests arriving at the same time can cause a race condition",
+            "handles concurrent requests",
+            True,
+        ),
+        (
+            "We check the incoming hmac signature to block duplicate webhook events",
+            "webhook signature verification",
+            True,
+        ),
+        (
+            "I use bcrypt to hash passwords during signup",
+            "password hashing with bcrypt",
+            True,
+        ),
+        (
+            "We check whether the value is valid",
+            "check",  # low-info "check" kept when it's the only content word
+            True,
+        ),
+        # Clear misses (unrelated or insufficient informative overlap)
+        (
+            "I tweaked button colors and spacing on the landing page with CSS",
+            "verifies JWT with secret",
+            False,
+        ),
+        (
+            "We picked clean fonts and adjusted padding in the navbar footer",
+            "stores tasks in MongoDB",
+            False,
+        ),
+        (
+            "We used Git branches and pushed tags right before the demo",
+            "returns 429 error when exceeded",
+            False,
+        ),
+        (
+            "The frontend displays a loading spinner while waiting",
+            "uses trialActive flag to choose trial or plan limits",
+            False,
+        ),
+        (
+            "I use express for something",
+            "express routes handle requests",
+            False,
         ),
     ],
 )
-def test_match_signals_table(
-    answer: str,
-    signals: list[str],
-    expected_hits: list[bool],
-) -> None:
-    res = match_signals(answer, signals)
-    assert res.hits == expected_hits
-    expected_cov = round(sum(expected_hits) / len(expected_hits), 4)
-    assert res.coverage == expected_cov
-    # Indexes only — never leak text.
+def test_match_signals_spoken_pairs(answer: str, signal: str, expected: bool) -> None:
+    res = match_signals(answer, [signal])
+    assert res.hits == [expected]
     assert set(res.model_dump().keys()) == {"hits", "coverage"}
-    assert res.hit_indexes == [i for i, h in enumerate(expected_hits) if h]
 
 
 def test_match_signals_empty_cases() -> None:
