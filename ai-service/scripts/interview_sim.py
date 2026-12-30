@@ -22,9 +22,9 @@ def _print_decision(label: str, dec: Decision, *, intent: str | None = None) -> 
     intent_str = f" intent={intent}" if intent is not None else ""
     print(
         f"[{label}] kind={dec.kind} phase={dec.phase} node={dec.node_index}/{dec.node_total} "
-        f"({dec.node_id or '-'}) probe={dec.probe_type or '-'} cov={dec.coverage:.2f} "
-        f"signals={dec.signals_hit}/{dec.signals_total} time_left={dec.time_left_s:.1f}s "
-        f"reason={dec.reason}{intent_str}"
+        f"({dec.node_id or '-'}) probe={dec.probe_type or '-'} tone={dec.tone} "
+        f"cov={dec.coverage:.2f} signals={dec.signals_hit}/{dec.signals_total} "
+        f"time_left={dec.time_left_s:.1f}s reason={dec.reason}{intent_str}"
     )
     print(f"  AI: {' '.join(dec.caption_chunks)}")
 

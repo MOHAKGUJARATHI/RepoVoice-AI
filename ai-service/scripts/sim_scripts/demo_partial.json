@@ -1,0 +1,26 @@
+[
+  {
+    "say": "Requests hit our Express routes first and then we persist the task document inside our Mongo database collection.",
+    "note": "Partial overview (2/3) -> edge_case probe"
+  },
+  {
+    "say": "If the database disconnects mid request we catch the failure and send back an error status.",
+    "note": "Still partial -> trade_off probe"
+  },
+  {
+    "say": "We picked MongoDB over PostgreSQL because our task schema kept evolving during the sprint.",
+    "note": "Still partial -> clarify probe"
+  },
+  {
+    "say": "The authentication layer runs before any task route handler processes the incoming call.",
+    "note": "Hits 3rd signal -> strong_coverage_pivot or max_probes"
+  },
+  {
+    "say": "We decode the incoming cookie with our signing key from environment variables.",
+    "note": "Partial auth answer"
+  },
+  {
+    "say": "If a deleted account still holds a signed cookie, the lookup fails and we reject access with 401.",
+    "note": "Reaches strong coverage on auth -> positive pivot"
+  }
+]

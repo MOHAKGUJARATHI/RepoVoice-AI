@@ -1,0 +1,26 @@
+[
+  {
+    "say": "Honestly I mostly spent time picking button colors and tweaking spacing on the landing page with Tailwind CSS.",
+    "note": "Off-topic overview answer -> clarify ONLY (never edge_case/trade_off/scale)"
+  },
+  {
+    "say": "We also added a dark theme toggle in the top navbar so users could change the background color.",
+    "note": "Second consecutive weak answer -> neutral pivot (no praise!) + shorten next node to 1 probe"
+  },
+  {
+    "say": "On the client side we used Vite because it refreshed the browser preview very fast when editing CSS.",
+    "note": "Off-topic auth answer -> clarify probe (max 1 on shortened node)"
+  },
+  {
+    "say": "I renamed a few folders in my editor to keep my stylesheet files neat and easier to browse.",
+    "note": "Still weak on shortened node -> neutral pivot to rate limit"
+  },
+  {
+    "say": "We tried deploying the static landing page twice last weekend after updating the footer copyright year.",
+    "note": "Off-topic rate limit answer -> clarify"
+  },
+  {
+    "say": "Most of the icons came from a free open-source pack we downloaded before demo day.",
+    "note": "Final weak answer -> neutral closing"
+  }
+]

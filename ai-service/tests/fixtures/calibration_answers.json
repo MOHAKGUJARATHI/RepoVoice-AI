@@ -1,0 +1,101 @@
+{
+  "graph_path": "tests/fixtures/graph_sample.json",
+  "samples": [
+    {
+      "id": "ov-strong",
+      "split": "tune",
+      "node_id": "overview",
+      "kind": "strong",
+      "expected_band": "strong",
+      "answer": "When someone clicks in the browser, the call lands on an Express endpoint, passes through our auth guard that checks the signed JWT token, and then our handler writes the task document straight into our Mongo database so it persists across restarts."
+    },
+    {
+      "id": "ov-partial",
+      "split": "holdout",
+      "node_id": "overview",
+      "kind": "partial",
+      "expected_band": "partial",
+      "answer": "The client talks to a few Express endpoints we wired up on the server, and whenever a user creates or edits an item we persist that document inside Mongo so the list stays up to date after refreshing the page."
+    },
+    {
+      "id": "ov-vague",
+      "split": "tune",
+      "node_id": "overview",
+      "kind": "vague",
+      "expected_band": "weak",
+      "answer": "Basically the frontend sends over whatever the user typed in the form, the server processes it in the background, and then it sends something back so the screen updates nicely without having to reload the entire browser window every time."
+    },
+    {
+      "id": "ov-offtopic",
+      "split": "holdout",
+      "node_id": "overview",
+      "kind": "off_topic",
+      "expected_band": "weak",
+      "answer": "I spent most of the week adjusting spacing and colors on the landing page, choosing cleaner fonts for headings, and making sure the navigation bar collapses properly on smaller laptop screens before showing the demo to our project mentor."
+    },
+    {
+      "id": "auth-strong",
+      "split": "holdout",
+      "node_id": "code-auth-guard",
+      "kind": "strong",
+      "expected_band": "strong",
+      "answer": "Before letting any protected call through, the guard decodes the incoming JWT using the secret loaded from our environment variables, rejects tampered or expired ones with a 401 status code, and attaches the authenticated account record onto the request context."
+    },
+    {
+      "id": "auth-partial",
+      "split": "tune",
+      "node_id": "code-auth-guard",
+      "kind": "partial",
+      "expected_band": "partial",
+      "answer": "So whenever a browser call arrives at a private route, our guard validates the JWT using the signing key we keep in environment settings, and if someone sends garbage or an expired value we stop it before the controller executes."
+    },
+    {
+      "id": "auth-vague",
+      "split": "holdout",
+      "node_id": "code-auth-guard",
+      "kind": "vague",
+      "expected_band": "weak",
+      "answer": "We tried to keep security tight by making sure people sign in on the first screen before browsing around the rest of the app, so random visitors cannot click into private tabs or edit stuff they should not touch."
+    },
+    {
+      "id": "auth-offtopic",
+      "split": "tune",
+      "node_id": "code-auth-guard",
+      "kind": "off_topic",
+      "expected_band": "weak",
+      "answer": "We reorganized the frontend component folders so each button and modal lived in its own file, which made debugging layout bugs much faster and prevented merge conflicts whenever two teammates were editing different views at the same time."
+    },
+    {
+      "id": "lim-strong",
+      "split": "tune",
+      "node_id": "code-rate-limit",
+      "kind": "strong",
+      "expected_band": "strong",
+      "answer": "We track how many calls each account has already made and compare that counter against the maximum allowed quota for their tier, and once someone goes over the cap the server immediately responds with a 429 status code instead of running it."
+    },
+    {
+      "id": "lim-partial",
+      "split": "holdout",
+      "node_id": "code-rate-limit",
+      "kind": "partial",
+      "expected_band": "partial",
+      "answer": "On every protected call we pull the customer's current usage counter from the backend and compare it against their allowed quota so heavy users cannot spam the API endlessly during peak hours without hitting a cap first."
+    },
+    {
+      "id": "lim-vague",
+      "split": "tune",
+      "node_id": "code-rate-limit",
+      "kind": "vague",
+      "expected_band": "weak",
+      "answer": "We mainly wanted to stop people from clicking the submit button over and over really fast, so we disabled the button in the browser UI for a moment after clicking and showed a tiny spinner while waiting for things to finish."
+    },
+    {
+      "id": "lim-offtopic",
+      "split": "holdout",
+      "node_id": "code-rate-limit",
+      "kind": "off_topic",
+      "expected_band": "weak",
+      "answer": "I used Git branches for every feature and wrote short commit messages so our history looked clean, and we also pushed tags before the final presentation so we could always roll back if something broke during the live demo."
+    }
+  ]
+}
