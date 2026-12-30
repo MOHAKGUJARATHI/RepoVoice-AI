@@ -83,6 +83,7 @@ describe("parseServerMessage", () => {
     ).toEqual({
       type: "latency",
       stt_ms: 300,
+      decision_ms: null,
       llm_ms: 500,
       llm_first_chunk_ms: 550,
       tts_ms: 320,
@@ -199,6 +200,80 @@ describe("parseServerMessage", () => {
           tts_done: null,
         },
       },
+    });
+  });
+
+  it("parses interview_state, interview_end, and decision_ms in latency", () => {
+    expect(
+      parseServerMessage(
+        JSON.stringify({
+          type: "latency",
+          stt_ms: 300,
+          decision_ms: 1.5,
+          llm_ms: null,
+          llm_first_chunk_ms: null,
+          tts_ms: 320,
+          opener_ms: 321,
+          first_question_audio_ms: 900,
+          total_ms: 621,
+        }),
+      ),
+    ).toEqual({
+      type: "latency",
+      stt_ms: 300,
+      decision_ms: 1.5,
+      llm_ms: null,
+      llm_first_chunk_ms: null,
+      tts_ms: 320,
+      opener_ms: 321,
+      first_question_audio_ms: 900,
+      total_ms: 621,
+    });
+
+    expect(
+      parseServerMessage(
+        JSON.stringify({
+          type: "interview_state",
+          node_index: 2,
+          node_total: 4,
+          node_id: "code-auth",
+          phase: "asking",
+          probe_state: "edge_case",
+          probes_used: 1,
+          coverage: 0.67,
+          signals_hit: 2,
+          signals_total: 3,
+          time_left_s: 425.2,
+          reason: "partial_probe",
+        }),
+      ),
+    ).toEqual({
+      type: "interview_state",
+      node_index: 2,
+      node_total: 4,
+      node_id: "code-auth",
+      phase: "asking",
+      probe_state: "edge_case",
+      probes_used: 1,
+      coverage: 0.67,
+      signals_hit: 2,
+      signals_total: 3,
+      time_left_s: 425.2,
+      reason: "partial_probe",
+    });
+
+    expect(
+      parseServerMessage(
+        JSON.stringify({
+          type: "interview_end",
+          turns: 5,
+          nodes_covered: 3,
+        }),
+      ),
+    ).toEqual({
+      type: "interview_end",
+      turns: 5,
+      nodes_covered: 3,
     });
   });
 });

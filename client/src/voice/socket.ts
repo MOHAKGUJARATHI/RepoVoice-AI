@@ -3,12 +3,34 @@ export type VoiceStatus = "listening" | "thinking" | "speaking";
 export interface LatencyPayload {
   type: "latency";
   stt_ms: number | null;
+  decision_ms?: number | null;
   llm_ms: number | null;
   llm_first_chunk_ms: number | null;
   tts_ms: number | null;
   opener_ms: number | null;
   first_question_audio_ms: number | null;
   total_ms: number | null;
+}
+
+export interface InterviewStateMessage {
+  type: "interview_state";
+  node_index: number;
+  node_total: number;
+  node_id: string | null;
+  phase: string;
+  probe_state: string | null;
+  probes_used: number;
+  coverage: number;
+  signals_hit: number;
+  signals_total: number;
+  time_left_s: number;
+  reason: string;
+}
+
+export interface InterviewEndMessage {
+  type: "interview_end";
+  turns: number;
+  nodes_covered: number;
 }
 
 export interface ChunkTimingDebug {
@@ -43,6 +65,8 @@ export type ServerMessage =
       channels: number;
     }
   | { type: "audio_end" }
+  | InterviewStateMessage
+  | InterviewEndMessage
   | { type: "error"; code: string }
   | { type: "warning"; code: string };
 
@@ -131,6 +155,7 @@ export function parseServerMessage(raw: string): ServerMessage | null {
       return {
         type: "latency",
         stt_ms: asNullableNumber(parsed["stt_ms"]),
+        decision_ms: asNullableNumber(parsed["decision_ms"]),
         llm_ms: asNullableNumber(parsed["llm_ms"]),
         llm_first_chunk_ms: asNullableNumber(parsed["llm_first_chunk_ms"]),
         tts_ms: asNullableNumber(parsed["tts_ms"]),
@@ -208,6 +233,63 @@ export function parseServerMessage(raw: string): ServerMessage | null {
     }
     case "audio_end":
       return { type: "audio_end" };
+    case "interview_state": {
+      const nodeIndex = asNullableNumber(parsed["node_index"]);
+      const nodeTotal = asNullableNumber(parsed["node_total"]);
+      const probesUsed = asNullableNumber(parsed["probes_used"]);
+      const coverage = asNullableNumber(parsed["coverage"]);
+      const signalsHit = asNullableNumber(parsed["signals_hit"]);
+      const signalsTotal = asNullableNumber(parsed["signals_total"]);
+      const timeLeftS = asNullableNumber(parsed["time_left_s"]);
+      const nodeId =
+        parsed["node_id"] === null || typeof parsed["node_id"] === "string"
+          ? parsed["node_id"]
+          : null;
+      const probeState =
+        parsed["probe_state"] === null ||
+        typeof parsed["probe_state"] === "string"
+          ? parsed["probe_state"]
+          : null;
+      if (
+        nodeIndex !== null &&
+        nodeTotal !== null &&
+        typeof parsed["phase"] === "string" &&
+        probesUsed !== null &&
+        coverage !== null &&
+        signalsHit !== null &&
+        signalsTotal !== null &&
+        timeLeftS !== null &&
+        typeof parsed["reason"] === "string"
+      ) {
+        return {
+          type: "interview_state",
+          node_index: nodeIndex,
+          node_total: nodeTotal,
+          node_id: nodeId,
+          phase: parsed["phase"],
+          probe_state: probeState,
+          probes_used: probesUsed,
+          coverage,
+          signals_hit: signalsHit,
+          signals_total: signalsTotal,
+          time_left_s: timeLeftS,
+          reason: parsed["reason"],
+        };
+      }
+      return null;
+    }
+    case "interview_end": {
+      const turns = asNullableNumber(parsed["turns"]);
+      const nodesCovered = asNullableNumber(parsed["nodes_covered"]);
+      if (turns !== null && nodesCovered !== null) {
+        return {
+          type: "interview_end",
+          turns,
+          nodes_covered: nodesCovered,
+        };
+      }
+      return null;
+    }
     case "error": {
       if (typeof parsed["code"] === "string") {
         return { type: "error", code: parsed["code"] };
