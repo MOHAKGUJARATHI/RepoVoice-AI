@@ -1,0 +1,168 @@
+{
+  "nodes": [
+    {
+      "node_id": "overview",
+      "source_mode": "github",
+      "node_type": "overview",
+      "source": "overview",
+      "project_name": "Sample Task API",
+      "plan_id": "p1",
+      "claim_id": null,
+      "file_ref": null,
+      "resume_claim": null,
+      "concept": "High-level architecture of the task API",
+      "seed_question": "Can you walk me through how requests flow through your Sample Task API from client to database?",
+      "expected_signals": [
+        "express routes handle requests",
+        "verifies JWT before protected routes",
+        "stores tasks in MongoDB"
+      ],
+      "common_wrong_answers": [
+        "The frontend talks directly to the database."
+      ],
+      "probes": {
+        "clarify": [
+          "Which layer checks authentication before a task request reaches the handler?"
+        ],
+        "edge_case": [
+          "What happens if the database connection drops mid request?"
+        ],
+        "trade_off": [
+          "Why did you pick MongoDB instead of PostgreSQL for task records?"
+        ],
+        "scale": [
+          "How would this API handle ten times more concurrent task writes?"
+        ]
+      },
+      "difficulty": 2,
+      "grounding": [],
+      "signals_low": false,
+      "audio_ids": null
+    },
+    {
+      "node_id": "code-auth-guard",
+      "source_mode": "github",
+      "node_type": "code",
+      "source": "claim",
+      "project_name": "Sample Task API",
+      "plan_id": "p2",
+      "claim_id": "c1",
+      "file_ref": "src/auth.js:5",
+      "resume_claim": "Implemented JWT verification middleware.",
+      "concept": "JWT verification middleware behavior",
+      "seed_question": "How does your auth guard verify incoming JWT tokens and handle invalid ones?",
+      "expected_signals": [
+        "verifies JWT with secret",
+        "returns 401 error on failure",
+        "stores user on request object"
+      ],
+      "common_wrong_answers": [
+        "It only checks whether a cookie exists."
+      ],
+      "probes": {
+        "clarify": [
+          "What does the middleware return when the token is missing or expired?",
+          "Where does the signing secret come from during verification?"
+        ],
+        "edge_case": [
+          "What happens if a valid token belongs to a deleted user?"
+        ],
+        "trade_off": [
+          "Why store tokens in cookies instead of an Authorization header?"
+        ],
+        "scale": [
+          "How would token checks behave under heavy concurrent traffic?"
+        ]
+      },
+      "difficulty": 2,
+      "grounding": [
+        {
+          "file": "src/auth.js",
+          "start_line": 5,
+          "end_line": 22,
+          "symbol": "authGuard"
+        }
+      ],
+      "signals_low": false,
+      "audio_ids": null
+    },
+    {
+      "node_id": "code-rate-limit",
+      "source_mode": "github",
+      "node_type": "code",
+      "source": "claim",
+      "project_name": "Sample Task API",
+      "plan_id": "p3",
+      "claim_id": "c2",
+      "file_ref": "src/limit.js:4",
+      "resume_claim": "Added per-user request limits.",
+      "concept": "Per-user request quota check",
+      "seed_question": "How does your limiter decide when a user has exceeded their request quota?",
+      "expected_signals": [
+        "compares request count against quota",
+        "returns 429 error when exceeded"
+      ],
+      "common_wrong_answers": [
+        "It trusts a counter sent by the browser."
+      ],
+      "probes": {
+        "clarify": [
+          "Which field tracks how many requests a user has already made?"
+        ],
+        "edge_case": [
+          "What happens when two requests from the same user arrive simultaneously?"
+        ],
+        "trade_off": [
+          "If you switched to Redis instead of MongoDB for quotas, what changes?"
+        ],
+        "scale": [
+          "How would rate limiting work across multiple server instances?"
+        ]
+      },
+      "difficulty": 2,
+      "grounding": [
+        {
+          "file": "src/limit.js",
+          "start_line": 4,
+          "end_line": 18,
+          "symbol": "checkLimit"
+        }
+      ],
+      "signals_low": true,
+      "audio_ids": null
+    }
+  ],
+  "order": [
+    "overview",
+    "code-auth-guard",
+    "code-rate-limit"
+  ],
+  "meta": {
+    "mode": "github",
+    "fallback_reason": null,
+    "project_name": "Sample Task API",
+    "projects_considered": [
+      "Sample Task API"
+    ],
+    "repo": null,
+    "builder_stats": {
+      "llm_calls": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "models_used": [],
+      "providers_used": [],
+      "latency_ms": 0.0,
+      "pace_wait_ms": 0.0,
+      "remaining_daily_requests": null,
+      "drops_by_reason": {},
+      "retries_by_reason": {},
+      "signals_low_count": 1
+    },
+    "secret_warnings": [],
+    "cross_check_summary": [],
+    "signals_low_nodes": [
+      "code-rate-limit"
+    ],
+    "created_at": "2026-12-30T00:00:00+00:00"
+  }
+}
