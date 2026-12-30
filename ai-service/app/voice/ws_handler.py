@@ -11,7 +11,9 @@ from typing import Literal, Protocol, cast
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ValidationError
 
+from app.builder.schemas import QuestionGraph
 from app.config import Settings
+from app.interview.controller import Decision, InterviewController, load_interview_graph
 from app.providers import ChatMessage
 from app.voice.answer_kind import is_non_answer
 from app.voice.llm_client import LlmUnavailableError
@@ -814,6 +816,130 @@ async def _run_llm_turn(
             del history[: len(history) - MAX_HISTORY_TURNS]
 
 
+def _decision_state_payload(decision: Decision) -> dict[str, object]:
+    return {
+        "type": "interview_state",
+        "node_index": decision.node_index,
+        "node_total": decision.node_total,
+        "node_id": decision.node_id,
+        "phase": decision.phase,
+        "probe_state": decision.probe_type,
+        "probes_used": decision.probes_used,
+        "coverage": decision.coverage,
+        "signals_hit": decision.signals_hit,
+        "signals_total": decision.signals_total,
+        "time_left_s": decision.time_left_s,
+        "reason": decision.reason,
+    }
+
+
+async def _run_engine_turn(
+    websocket: WebSocket,
+    session_id: str,
+    decision: Decision,
+    controller: InterviewController,
+    timer: TurnTimer,
+    tts_state: _TtsRuntime,
+    active_turn: _ActiveTurn,
+    dev_timing_debug: bool,
+    tts_pipelining: bool,
+) -> None:
+    """Speak deterministic controller decision chunks through existing TTS pipelining."""
+    send_lock = active_turn.send_lock
+    barge_in_event = active_turn.barge_in_event
+    state_label = (decision.probe_type or decision.kind).upper()
+
+    await _send_json_locked(websocket, send_lock, _decision_state_payload(decision))
+
+    tts_queue: asyncio.Queue[_TtsItem | None] | None = None
+    tts_task: asyncio.Task[tuple[bool, bool]] | None = None
+    if tts_state.session is not None and decision.speak_chunks:
+        tts_queue = asyncio.Queue()
+        tts_task = asyncio.create_task(
+            _tts_consumer(
+                websocket=websocket,
+                session_id=session_id,
+                tts_state=tts_state,
+                tts_queue=tts_queue,
+                timer=timer,
+                active_turn=active_turn,
+                dev_timing_debug=dev_timing_debug,
+                tts_pipelining=tts_pipelining,
+            )
+        )
+
+    multi = len(decision.caption_chunks) > 1
+    for idx, cap_chunk in enumerate(decision.caption_chunks):
+        if barge_in_event.is_set():
+            break
+        payload: dict[str, object] = {
+            "type": "reply_chunk",
+            "text": cap_chunk,
+            "state": state_label,
+        }
+        is_lead = multi and idx == 0
+        if is_lead:
+            payload["kind"] = "opener"
+        await _send_json_locked(websocket, send_lock, payload)
+
+        if tts_queue is not None and idx < len(decision.speak_chunks):
+            spk = decision.speak_chunks[idx]
+            tts_kind: _TtsKind = "opener" if is_lead else "question"
+            tts_queue.put_nowait(
+                (spk, tts_kind, ChunkTiming(chunk_ready=timer.ms_since_stt_final()))
+            )
+
+    if tts_queue is not None and not barge_in_event.is_set():
+        tts_queue.put_nowait(None)
+
+    if tts_task is not None:
+        try:
+            await tts_task
+        except asyncio.CancelledError:
+            if not tts_task.done():
+                tts_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await tts_task
+            raise
+
+    if barge_in_event.is_set():
+        return
+
+    logger.info(
+        "ws_engine_turn session_id=%s kind=%s node_id=%s probe=%s reason=%s "
+        "cov=%.2f decision_ms=%s tts_ms=%s total_ms=%s",
+        session_id,
+        decision.kind,
+        decision.node_id,
+        decision.probe_type,
+        decision.reason,
+        decision.coverage,
+        timer.decision_ms,
+        timer.tts_ms,
+        timer.total_ms,
+    )
+    if active_turn.audio_started:
+        await _send_json_locked(websocket, send_lock, {"type": "audio_end"})
+    else:
+        await _send_json_locked(
+            websocket,
+            send_lock,
+            cast(dict[str, object], timer.to_latency_payload()),
+        )
+
+    if decision.kind == "close":
+        await _send_json_locked(
+            websocket,
+            send_lock,
+            {
+                "type": "interview_end",
+                "turns": len(controller.turns),
+                "nodes_covered": controller.nodes_covered,
+            },
+        )
+    await _send_json_locked(websocket, send_lock, {"type": "status", "state": "listening"})
+
+
 async def _read_stt_events(
     websocket: WebSocket,
     session_id: str,
@@ -830,6 +956,7 @@ async def _read_stt_events(
     chunk_mode: ChunkMode,
     dev_timing_debug: bool,
     tts_pipelining: bool,
+    controller: InterviewController | None = None,
 ) -> None:
     interim_count = 0
     try:
@@ -871,7 +998,26 @@ async def _read_stt_events(
                     active_turn.send_lock,
                     {"type": "status", "state": "thinking"},
                 )
-                if llm_chain is None:
+                if controller is not None:
+                    decision = controller.on_answer(normalized_text)
+                    timer.mark_decision_done()
+                    await _cancel_active_turn(active_turn)
+                    active_turn.reset_for_new_turn()
+                    turn_task = asyncio.create_task(
+                        _run_engine_turn(
+                            websocket=websocket,
+                            session_id=session_id,
+                            decision=decision,
+                            controller=controller,
+                            timer=timer,
+                            tts_state=tts_state,
+                            active_turn=active_turn,
+                            dev_timing_debug=dev_timing_debug,
+                            tts_pipelining=tts_pipelining,
+                        )
+                    )
+                    active_turn.task = turn_task
+                elif llm_chain is None:
                     await _send_json_locked(
                         websocket,
                         active_turn.send_lock,
@@ -975,6 +1121,7 @@ async def handle_interview_ws(
     tts_factory: TtsSessionFactory | None = None,
     tts_fallback_factory: TtsSessionFactory | None = None,
     tts_first_audio_timeout_s: float = TTS_FIRST_AUDIO_TIMEOUT_SECONDS,
+    interview_graph: QuestionGraph | None = None,
 ) -> None:
     """Authenticate and serve one interview voice WebSocket session."""
     secret = (
@@ -1029,14 +1176,30 @@ async def handle_interview_ws(
     history: list[ChatMessage] = []
     opener_history: list[str] = []
 
+    active_graph = interview_graph
+    if active_graph is None and settings.interview_graph_path:
+        loaded_graph, load_err = load_interview_graph(settings.interview_graph_path)
+        if loaded_graph is not None:
+            active_graph = loaded_graph
+        else:
+            logger.warning(
+                "ws_interview_graph_invalid session_id=%s reason=%s",
+                session_id,
+                load_err or "unknown",
+            )
+    controller: InterviewController | None = (
+        InterviewController(active_graph, settings) if active_graph is not None else None
+    )
+
     try:
         await websocket.accept()
         logger.info(
-            "ws_connected session_id=%s stt=%s llm=%s tts=%s",
+            "ws_connected session_id=%s stt=%s llm=%s tts=%s engine=%s",
             session_id,
             stt_factory is not None,
             llm_chain is not None,
             tts_factory is not None,
+            controller is not None,
         )
 
         audio_frames: list[bytes] = []
@@ -1184,13 +1347,36 @@ async def handle_interview_ws(
                                 chunk_mode=settings.llm_chunk_mode,
                                 dev_timing_debug=settings.dev_timing_debug,
                                 tts_pipelining=settings.tts_pipelining,
+                                controller=controller,
                             )
                         )
-                    await _send_json_locked(
-                        websocket,
-                        active_turn.send_lock,
-                        {"type": "status", "state": "listening"},
-                    )
+                    if controller is not None:
+                        start_timer = TurnTimer()
+                        start_timer.mark_stt_final()
+                        start_decision = controller.on_start()
+                        start_timer.mark_decision_done()
+                        await _cancel_active_turn(active_turn)
+                        active_turn.reset_for_new_turn()
+                        start_task = asyncio.create_task(
+                            _run_engine_turn(
+                                websocket=websocket,
+                                session_id=session_id,
+                                decision=start_decision,
+                                controller=controller,
+                                timer=start_timer,
+                                tts_state=tts_state,
+                                active_turn=active_turn,
+                                dev_timing_debug=settings.dev_timing_debug,
+                                tts_pipelining=settings.tts_pipelining,
+                            )
+                        )
+                        active_turn.task = start_task
+                    else:
+                        await _send_json_locked(
+                            websocket,
+                            active_turn.send_lock,
+                            {"type": "status", "state": "listening"},
+                        )
                 elif client_msg.type == "end_of_speech":
                     if stt_factory is not None:
                         marks.end_of_speech = time.monotonic()
@@ -1253,6 +1439,24 @@ async def handle_interview_ws(
                     )
                 elif client_msg.type == "end":
                     logger.info("ws_end session_id=%s", session_id)
+                    if controller is not None and controller.phase != "done":
+                        await _cancel_active_turn(active_turn)
+                        active_turn.reset_for_new_turn()
+                        end_timer = TurnTimer()
+                        end_timer.mark_stt_final()
+                        end_dec = controller.mark_ended_early()
+                        end_timer.mark_decision_done()
+                        await _run_engine_turn(
+                            websocket=websocket,
+                            session_id=session_id,
+                            decision=end_dec,
+                            controller=controller,
+                            timer=end_timer,
+                            tts_state=tts_state,
+                            active_turn=active_turn,
+                            dev_timing_debug=settings.dev_timing_debug,
+                            tts_pipelining=settings.tts_pipelining,
+                        )
                     closing_event.set()
                     await websocket.close(code=1000)
                     break
