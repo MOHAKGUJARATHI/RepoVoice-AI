@@ -16,6 +16,12 @@ AggregatorState = Literal["idle", "holding", "ready"]
 
 HARD_CAP_NORMAL_S = 25.0
 HARD_CAP_THINKING_S = 45.0
+COMMAND_GRACE_MAX_WORDS = 6
+
+_COMMAND_INTENTS: frozenset[str] = frozenset(
+    {"repeat_request", "clarify_request", "skip_request", "finish_request"}
+)
+_SHORT_NON_ANSWER_INTENTS: frozenset[str] = frozenset({"dont_know", "ack_only"})
 
 _THINKING_PHRASES = (
     r"let\s+me\s+think(?:\s+for\s+a\s+(?:sec|second|moment|minute))?"
@@ -114,6 +120,8 @@ class TurnPoll(BaseModel):
     merged_text: str = ""
     completeness: Completeness | None = None
     held_ms: float = 0.0
+    grace_ms: float = 0.0
+    fragments_count: int = 0
     ack_thinking: bool = False
     timed_out_thinking: bool = False
     last_fragment_ts: float | None = None
@@ -153,7 +161,12 @@ def _ends_with_connector(words: list[str]) -> bool:
 
 
 def assess_completeness(text: str) -> Completeness:
-    """Assess whether an utterance sounds thinking, incomplete, medium, or complete."""
+    """Assess whether an utterance sounds thinking, incomplete, medium, or complete.
+
+    The trailing connector/filler rule applies only when there is no terminal
+    punctuation, or when the text ends with a comma or ellipsis. Sentences ending
+    with `.`, `?`, or `!` are classified as `complete` or `medium` by word count.
+    """
     raw = text.strip()
     if not raw:
         return Completeness(kind="incomplete", reason="empty")
@@ -180,11 +193,11 @@ def assess_completeness(text: str) -> Completeness:
 
     words = _extract_words(effective)
     word_count = len(words)
-    if _ends_with_connector(words):
-        return Completeness(kind="incomplete", reason="trailing_connector")
-
     has_terminal = _TERMINAL_PUNCT_RE.search(effective) is not None
+
     if not has_terminal:
+        if _ends_with_connector(words):
+            return Completeness(kind="incomplete", reason="trailing_connector")
         if word_count >= 15:
             return Completeness(kind="medium", reason="long_unpunctuated")
         if word_count < 4:
@@ -205,14 +218,17 @@ class TurnAggregator:
         self,
         settings: Settings,
         clock: Callable[[], float] | None = None,
+        pending_confirm_end_fn: Callable[[], bool] | None = None,
     ) -> None:
         self._settings = settings
         self._clock = clock if clock is not None else time.monotonic
+        self._pending_confirm_end_fn = pending_confirm_end_fn
         self._fragments: list[str] = []
         self._first_fragment_ts: float | None = None
         self._last_activity_ts: float | None = None
         self._last_fragment_ts: float | None = None
         self._deadline: float | None = None
+        self._applied_grace_s: float = 0.0
         self._completeness: Completeness | None = None
         self._speech_active = False
         self._thinking_seen_in_turn = False
@@ -228,6 +244,46 @@ class TurnAggregator:
         }
         return max(0.0, float(ms_map[kind]) / 1000.0)
 
+    def _is_command_grace_eligible(
+        self,
+        merged: str,
+        comp: Completeness,
+        *,
+        pending_confirm_end: bool,
+    ) -> bool:
+        if comp.kind == "thinking":
+            return False
+        from app.interview.intents import classify_turn, is_no_like, is_yes_like
+
+        if pending_confirm_end and (is_yes_like(merged) or is_no_like(merged)):
+            return True
+
+        cls = classify_turn(merged)
+        if cls.intent in _COMMAND_INTENTS:
+            return True
+
+        if cls.intent in _SHORT_NON_ANSWER_INTENTS:
+            words = _extract_words(merged)
+            if len(words) <= COMMAND_GRACE_MAX_WORDS and not _ends_with_connector(words):
+                return True
+
+        return False
+
+    def _effective_grace_seconds(
+        self,
+        merged: str,
+        comp: Completeness,
+        *,
+        pending_confirm_end: bool,
+    ) -> float:
+        base_s = self._grace_seconds(comp.kind)
+        if self._is_command_grace_eligible(
+            merged, comp, pending_confirm_end=pending_confirm_end
+        ):
+            cmd_s = max(0.0, float(self._settings.interview_grace_command_ms) / 1000.0)
+            return min(base_s, cmd_s)
+        return base_s
+
     def _hard_cap_ts(self) -> float | None:
         if self._first_fragment_ts is None:
             return None
@@ -242,7 +298,13 @@ class TurnAggregator:
     def pending_completeness(self) -> Completeness | None:
         return self._completeness
 
-    def add_fragment(self, text: str, now: float | None = None) -> None:
+    def add_fragment(
+        self,
+        text: str,
+        now: float | None = None,
+        *,
+        pending_confirm_end: bool | None = None,
+    ) -> None:
         """Append one UtteranceComplete fragment and recompute hold deadline on merged text."""
         stripped = text.strip()
         if not stripped:
@@ -269,9 +331,22 @@ class TurnAggregator:
                 self._thinking_seen_in_turn = True
                 self._ack_thinking_pending = True
 
+        confirm_active = (
+            pending_confirm_end
+            if pending_confirm_end is not None
+            else (
+                self._pending_confirm_end_fn()
+                if self._pending_confirm_end_fn is not None
+                else False
+            )
+        )
+        grace_s = self._effective_grace_seconds(
+            merged, comp, pending_confirm_end=confirm_active
+        )
+        self._applied_grace_s = grace_s
         hard_cap = self._hard_cap_ts()
         assert hard_cap is not None
-        self._deadline = min(hard_cap, ts + self._grace_seconds(comp.kind))
+        self._deadline = min(hard_cap, ts + grace_s)
 
     def on_speech_start(self, now: float | None = None) -> None:
         """Record resumed speech and cancel any pending turn finalization."""
@@ -282,7 +357,7 @@ class TurnAggregator:
         self._last_activity_ts = ts
         hard_cap = self._hard_cap_ts()
         if hard_cap is not None and self._completeness is not None:
-            self._deadline = min(hard_cap, ts + self._grace_seconds(self._completeness.kind))
+            self._deadline = min(hard_cap, ts + self._applied_grace_s)
 
     def on_interim(self, now: float | None = None) -> None:
         """Record active interim transcript and extend the hold deadline."""
@@ -293,7 +368,7 @@ class TurnAggregator:
         self._last_activity_ts = ts
         hard_cap = self._hard_cap_ts()
         if hard_cap is not None and self._completeness is not None:
-            self._deadline = min(hard_cap, ts + self._grace_seconds(self._completeness.kind))
+            self._deadline = min(hard_cap, ts + self._applied_grace_s)
 
     def poll(self, now: float | None = None) -> TurnPoll:
         """Poll aggregator state; returns ready once per turn and then resets to idle."""
@@ -312,6 +387,8 @@ class TurnAggregator:
             self._ack_thinking_pending = False
 
         held_ms = round(max(0.0, (ts - self._first_fragment_ts) * 1000.0), 2)
+        grace_ms = round(self._applied_grace_s * 1000.0, 2)
+        frag_count = len(self._fragments)
         merged = " ".join(self._fragments)
         comp = self._completeness
         last_frag_ts = self._last_fragment_ts
@@ -328,6 +405,8 @@ class TurnAggregator:
                 merged_text=merged,
                 completeness=comp,
                 held_ms=held_ms,
+                grace_ms=grace_ms,
+                fragments_count=frag_count,
                 ack_thinking=ack,
                 timed_out_thinking=timed_out_thinking,
                 last_fragment_ts=last_frag_ts,
@@ -340,6 +419,8 @@ class TurnAggregator:
             merged_text=merged,
             completeness=comp,
             held_ms=held_ms,
+            grace_ms=grace_ms,
+            fragments_count=frag_count,
             ack_thinking=ack,
             timed_out_thinking=False,
             last_fragment_ts=last_frag_ts,
@@ -352,6 +433,7 @@ class TurnAggregator:
         self._last_activity_ts = None
         self._last_fragment_ts = None
         self._deadline = None
+        self._applied_grace_s = 0.0
         self._completeness = None
         self._speech_active = False
         self._thinking_seen_in_turn = False

@@ -73,6 +73,9 @@ class Decision(BaseModel):
     coverage: float = 0.0
     signals_hit: int = 0
     signals_total: int = 0
+    answered_cov: float | None = None
+    answered_hits: int | None = None
+    answered_total: int | None = None
     hit_indexes: list[int] = Field(default_factory=_empty_int_list)
     time_left_s: float = 0.0
     node_index: int = 0
@@ -345,6 +348,7 @@ class InterviewController:
         tone: Tone = "neutral",
         intent: TurnIntent | None = None,
         flags: dict[str, bool] | None = None,
+        answered_stats: tuple[float, int, int] | None = None,
     ) -> Decision:
         speak, caption = _format_chunks(raw_chunks)
         if node is not None:
@@ -358,6 +362,9 @@ class InterviewController:
             cov, hit, total, probes_used, node_id = 0.0, 0, 0, 0, None
             hit_idxs = []
             node_index = len(self._nodes)
+        ans_cov = answered_stats[0] if answered_stats is not None else None
+        ans_hit = answered_stats[1] if answered_stats is not None else None
+        ans_tot = answered_stats[2] if answered_stats is not None else None
         return Decision(
             kind=kind,
             speak_chunks=speak,
@@ -371,6 +378,9 @@ class InterviewController:
             coverage=cov,
             signals_hit=hit,
             signals_total=total,
+            answered_cov=ans_cov,
+            answered_hits=ans_hit,
+            answered_total=ans_tot,
             hit_indexes=hit_idxs,
             time_left_s=self._time_left_s(now),
             node_index=node_index,
@@ -395,6 +405,9 @@ class InterviewController:
         close_line = closing(self._graph.meta.project_name)
         chunks = [prefix, close_line] if prefix else [close_line]
         node = self._current_node() if self._nodes else None
+        answered_stats = (
+            self._coverage_stats(node, self._state(node)) if node is not None else None
+        )
         return self._decision(
             "close",
             chunks,
@@ -405,6 +418,7 @@ class InterviewController:
             tone=tone,
             intent=intent,
             flags=flags,
+            answered_stats=answered_stats,
         )
 
     def _maybe_wrap_up_hint(self) -> str | None:
@@ -425,6 +439,8 @@ class InterviewController:
         flags: dict[str, bool] | None = None,
     ) -> Decision:
         tone: Tone = "positive" if positive else "neutral"
+        prev_node = self._current_node()
+        answered_stats = self._coverage_stats(prev_node, self._state(prev_node))
         if self._node_idx + 1 >= len(self._nodes):
             lead_close = supportive_lead if supportive_lead is not None else prefix
             return self._close_decision(
@@ -447,17 +463,18 @@ class InterviewController:
         self._last_probe_type = None
         self._reset_silence()
 
-        lead = prefix if prefix is not None else self._phrases.transition(positive=positive)
+        wrap_hint = self._maybe_wrap_up_hint() if not positive else None
+        if wrap_hint is not None:
+            lead = wrap_hint
+        elif prefix is not None:
+            lead = prefix
+        else:
+            lead = self._phrases.transition(positive=positive)
         if supportive_lead:
             lead = f"{supportive_lead} {lead}"
-        wrap_hint = self._maybe_wrap_up_hint() if not positive else None
-        chunks = [lead, wrap_hint, next_node.seed_question] if wrap_hint else [
-            lead,
-            next_node.seed_question,
-        ]
         return self._decision(
             "pivot",
-            chunks,
+            [lead, next_node.seed_question],
             node=next_node,
             probe_type=None,
             reason=reason,
@@ -465,6 +482,7 @@ class InterviewController:
             tone=tone,
             intent=intent,
             flags=flags,
+            answered_stats=answered_stats,
         )
 
     def _is_strong_on_node(self, node: QuestionNode, state: _NodeState) -> bool:

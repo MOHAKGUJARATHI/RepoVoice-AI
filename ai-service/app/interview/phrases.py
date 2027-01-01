@@ -37,8 +37,8 @@ CONFIRM_END_POOL: tuple[str, ...] = (
     "Would you like to wrap up the interview now?",
 )
 WRAP_UP_HINT_POOL: tuple[str, ...] = (
-    "Let me know if you'd rather wrap up.",
-    "We can wrap up anytime if you prefer.",
+    "Let me know if you'd rather wrap up, otherwise here's the next one.",
+    "We can wrap up anytime if you prefer, otherwise let's try the next topic.",
 )
 GENERIC_FOLLOWUP_POOL: tuple[str, ...] = (
     "Can you say a bit more about that?",

@@ -74,6 +74,7 @@ class Settings(BaseSettings):
     interview_grace_complete_ms: int = 700
     interview_grace_medium_ms: int = 1500
     interview_grace_incomplete_ms: int = 3000
+    interview_grace_command_ms: int = 800
     interview_grace_thinking_ms: int = 20000
     interview_no_response_s: int = 12
 

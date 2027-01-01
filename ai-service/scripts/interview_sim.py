@@ -51,9 +51,19 @@ def _print_decision(
     if flags is not None:
         extras.append(f"flags={_format_flags(flags)}")
     extra_str = (" " + " ".join(extras)) if extras else ""
+    answered_str = ""
+    if (
+        dec.answered_cov is not None
+        and dec.answered_hits is not None
+        and dec.answered_total is not None
+    ):
+        answered_str = (
+            f" answered_cov={dec.answered_cov:.2f}"
+            f" answered_hits={dec.answered_hits}/{dec.answered_total}"
+        )
     print(
         f"[{label}] kind={dec.kind} phase={dec.phase} node={dec.node_index}/{dec.node_total} "
-        f"({dec.node_id or '-'}) probe={dec.probe_type or '-'} tone={dec.tone} "
+        f"({dec.node_id or '-'}) probe={dec.probe_type or '-'} tone={dec.tone}{answered_str} "
         f"cov={dec.coverage:.2f} signals={dec.signals_hit}/{dec.signals_total} "
         f"time_left={dec.time_left_s:.1f}s reason={dec.reason}{extra_str}"
     )
@@ -155,7 +165,11 @@ def _run_script(ctrl: InterviewController, settings: Settings, script_path: Path
         return 1
 
     now_box = [0.0]
-    agg = TurnAggregator(settings, clock=lambda: now_box[0])
+    agg = TurnAggregator(
+        settings,
+        clock=lambda: now_box[0],
+        pending_confirm_end_fn=lambda: ctrl.pending_confirm_end,
+    )
     start_dec = ctrl.on_start(now=now_box[0])
     _print_decision("start", start_dec)
 

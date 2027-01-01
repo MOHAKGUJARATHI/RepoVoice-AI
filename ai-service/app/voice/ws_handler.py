@@ -75,6 +75,21 @@ class LlmChainProtocol(Protocol):
     async def start_stream(self, messages: list[ChatMessage]) -> LlmStreamProtocol: ...
 
 
+class TimerSchedulerProtocol(Protocol):
+    """Protocol for async delay scheduling (default: real asyncio.sleep)."""
+
+    async def sleep(self, delay: float) -> None: ...
+
+
+class _AsyncioTimerScheduler:
+    async def sleep(self, delay: float) -> None:
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+
+default_timer_scheduler = _AsyncioTimerScheduler()
+
+
 @dataclass(frozen=True)
 class WsLimits:
     """Runtime limits for interview WebSocket sessions."""
@@ -871,6 +886,7 @@ class _EngineTurnCoordinator:
         active_turn: _ActiveTurn,
         turn_log_path: Path | None,
         clock: Callable[[], float],
+        scheduler: TimerSchedulerProtocol,
     ) -> None:
         self.websocket = websocket
         self.session_id = session_id
@@ -880,7 +896,12 @@ class _EngineTurnCoordinator:
         self.active_turn = active_turn
         self.turn_log_path = turn_log_path
         self.clock = clock
-        self.aggregator = TurnAggregator(settings, clock=clock)
+        self.scheduler = scheduler
+        self.aggregator = TurnAggregator(
+            settings,
+            clock=clock,
+            pending_confirm_end_fn=lambda: controller.pending_confirm_end,
+        )
         self.agg_task: asyncio.Task[None] | None = None
         self.silence_task: asyncio.Task[None] | None = None
         self.fallback_task: asyncio.Task[None] | None = None
@@ -923,7 +944,7 @@ class _EngineTurnCoordinator:
         async def _wait_and_poll() -> None:
             try:
                 if delay > 0:
-                    await asyncio.sleep(delay)
+                    await self.scheduler.sleep(delay)
                 if self.closed:
                     return
                 self.agg_task = None
@@ -949,7 +970,7 @@ class _EngineTurnCoordinator:
 
         async def _fallback() -> None:
             try:
-                await asyncio.sleep(fallback_delay_s)
+                await self.scheduler.sleep(fallback_delay_s)
                 if self.closed or self.silence_armed or self.aggregator.is_holding:
                     return
                 self.start_silence_escalation()
@@ -968,7 +989,7 @@ class _EngineTurnCoordinator:
 
         async def _ladder() -> None:
             try:
-                await asyncio.sleep(nudge_delay)
+                await self.scheduler.sleep(nudge_delay)
                 if self.closed or self.aggregator.is_holding:
                     return
                 nudge_dec = self.controller.on_silence("nudge", now=self.clock())
@@ -980,7 +1001,7 @@ class _EngineTurnCoordinator:
                         waiting_for="answer",
                     )
 
-                await asyncio.sleep(SILENCE_REPEAT_DELAY_S)
+                await self.scheduler.sleep(SILENCE_REPEAT_DELAY_S)
                 if self.closed or self.aggregator.is_holding:
                     return
                 rep_dec = self.controller.on_silence("repeat", now=self.clock())
@@ -992,24 +1013,33 @@ class _EngineTurnCoordinator:
                         waiting_for="answer",
                     )
 
-                await asyncio.sleep(SILENCE_GIVE_UP_DELAY_S)
+                await self.scheduler.sleep(SILENCE_GIVE_UP_DELAY_S)
                 if self.closed or self.aggregator.is_holding:
                     return
                 give_dec = self.controller.on_silence("give_up", now=self.clock())
                 if give_dec is not None:
-                    self._record_dev_log(give_dec)
                     await self.launch_decision(
                         give_dec,
                         timer=TurnTimer(),
                         rearm_silence=True,
                         waiting_for="answer",
+                        log_turn=True,
+                        fragments_count=0,
                     )
             except asyncio.CancelledError:
                 return
 
         self.silence_task = asyncio.create_task(_ladder())
 
-    def _record_dev_log(self, decision: Decision) -> None:
+    def _record_dev_log(
+        self,
+        decision: Decision,
+        *,
+        completeness: str | None = None,
+        grace_ms: float | None = None,
+        fragments_count: int = 1,
+        turn_gap_ms: float | None = None,
+    ) -> None:
         if self.turn_log_path is None or not self.controller.turns:
             return
         last_turn = self.controller.turns[-1]
@@ -1021,6 +1051,10 @@ class _EngineTurnCoordinator:
             answer_text=last_turn.answer_text,
             decision=decision,
             expected_signals=self.controller.expected_signals_for(last_turn.node_id),
+            completeness=completeness,
+            grace_ms=grace_ms,
+            fragments_count=fragments_count,
+            turn_gap_ms=turn_gap_ms,
         )
 
     async def launch_decision(
@@ -1032,12 +1066,27 @@ class _EngineTurnCoordinator:
         waiting_for: Literal["continuation", "answer"] | None,
         hold_ms: float | None = None,
         completeness: str | None = None,
+        log_turn: bool = False,
+        fragments_count: int = 1,
     ) -> None:
         if decision.kind not in ("ack_thinking", "nudge"):
             self.last_decision = decision
         await _cancel_active_turn(self.active_turn)
         self.active_turn.reset_for_new_turn()
         coordinator = self if rearm_silence else None
+        log_cb: Callable[[float | None], None] | None = None
+        if log_turn and self.turn_log_path is not None:
+
+            def _write_log(gap_ms: float | None) -> None:
+                self._record_dev_log(
+                    decision,
+                    completeness=completeness,
+                    grace_ms=timer.grace_ms,
+                    fragments_count=fragments_count,
+                    turn_gap_ms=gap_ms,
+                )
+
+            log_cb = _write_log
         task = asyncio.create_task(
             _run_engine_turn(
                 websocket=self.websocket,
@@ -1054,6 +1103,7 @@ class _EngineTurnCoordinator:
                 completeness=completeness,
                 coordinator=coordinator,
                 clock=self.clock,
+                on_turn_logged=log_cb,
             )
         )
         self.active_turn.task = task
@@ -1150,7 +1200,6 @@ class _EngineTurnCoordinator:
         else:
             decision = self.controller.on_answer(poll.merged_text, now=now)
         timer.mark_decision_done(self.clock())
-        self._record_dev_log(decision)
 
         rearm = decision.kind not in ("close", "ack_thinking")
         comp_kind = poll.completeness.kind if poll.completeness is not None else None
@@ -1161,6 +1210,8 @@ class _EngineTurnCoordinator:
             waiting_for="answer" if rearm else None,
             hold_ms=poll.held_ms,
             completeness=comp_kind,
+            log_turn=True,
+            fragments_count=poll.fragments_count,
         )
 
 
@@ -1173,21 +1224,33 @@ def _append_dev_turn_log(
     answer_text: str,
     decision: Decision,
     expected_signals: list[str],
+    completeness: str | None = None,
+    grace_ms: float | None = None,
+    fragments_count: int = 1,
+    turn_gap_ms: float | None = None,
 ) -> None:
     """Append one JSONL record to the local gitignored dev turn log (never normal loggers)."""
     if log_path is None:
         return
-    record = {
+    record: dict[str, object] = {
         "turn": turn_index,
         "node_id": node_id,
         "intent": intent,
         "answer_text": answer_text,
         "hit_indexes": decision.hit_indexes,
         "coverage": decision.coverage,
+        "answered_cov": (
+            decision.answered_cov if decision.answered_cov is not None else decision.coverage
+        ),
         "decision_kind": decision.kind,
         "probe_type": decision.probe_type,
         "reason": decision.reason,
         "tone": decision.tone,
+        "flags": decision.flags,
+        "completeness": completeness,
+        "grace_ms": grace_ms,
+        "fragments_count": fragments_count,
+        "turn_gap_ms": turn_gap_ms,
         "expected_signals": expected_signals,
     }
     try:
@@ -1214,12 +1277,20 @@ async def _run_engine_turn(
     completeness: str | None = None,
     coordinator: _EngineTurnCoordinator | None = None,
     clock: Callable[[], float] | None = None,
+    on_turn_logged: Callable[[float | None], None] | None = None,
 ) -> None:
     """Speak deterministic controller decision chunks through existing TTS pipelining."""
     send_lock = active_turn.send_lock
     barge_in_event = active_turn.barge_in_event
     state_label = (decision.probe_type or decision.kind).upper()
     now_fn = clock if clock is not None else time.monotonic
+    logged = False
+
+    def _emit_log() -> None:
+        nonlocal logged
+        if not logged and on_turn_logged is not None:
+            logged = True
+            on_turn_logged(timer.turn_gap_ms)
 
     await _send_json_locked(
         websocket,
@@ -1278,12 +1349,14 @@ async def _run_engine_turn(
         try:
             await tts_task
         except asyncio.CancelledError:
+            _emit_log()
             if not tts_task.done():
                 tts_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await tts_task
             raise
 
+    _emit_log()
     if barge_in_event.is_set():
         return
 
@@ -1544,6 +1617,7 @@ async def handle_interview_ws(
     tts_first_audio_timeout_s: float = TTS_FIRST_AUDIO_TIMEOUT_SECONDS,
     interview_graph: QuestionGraph | None = None,
     clock: Callable[[], float] | None = None,
+    scheduler: TimerSchedulerProtocol | None = None,
 ) -> None:
     """Authenticate and serve one interview voice WebSocket session."""
     secret = (
@@ -1610,6 +1684,9 @@ async def handle_interview_ws(
                 load_err or "unknown",
             )
     clock_fn = clock if clock is not None else time.monotonic
+    scheduler_impl: TimerSchedulerProtocol = (
+        scheduler if scheduler is not None else default_timer_scheduler
+    )
     controller: InterviewController | None = (
         InterviewController(active_graph, settings, clock=clock_fn)
         if active_graph is not None
@@ -1629,6 +1706,7 @@ async def handle_interview_ws(
             active_turn=active_turn,
             turn_log_path=turn_log_path,
             clock=clock_fn,
+            scheduler=scheduler_impl,
         )
         if controller is not None
         else None
