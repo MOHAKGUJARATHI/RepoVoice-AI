@@ -46,6 +46,7 @@ class TurnTimer:
     tts_first_byte: float | None = None
     first_audio_sent: float | None = None
     question_audio_started: float | None = None
+    grace_ms: float | None = None
 
     def mark_end_of_speech(self, ts: float | None = None) -> None:
         """Record monotonic timestamp when end_of_speech is received."""
@@ -125,6 +126,11 @@ class TurnTimer:
         """Return signed end-of-speech to first-audio-sent latency in ms, or None."""
         return _signed_diff_ms(self.end_of_speech, self.first_audio_sent)
 
+    @property
+    def turn_gap_ms(self) -> float | None:
+        """Return last speech end to first audio sent duration in ms, or None."""
+        return _signed_diff_ms(self.end_of_speech, self.first_audio_sent)
+
     def to_latency_payload(self) -> dict[str, str | float | None]:
         """Build the JSON-serializable server latency message."""
         return {
@@ -137,6 +143,8 @@ class TurnTimer:
             "opener_ms": self.opener_ms,
             "first_question_audio_ms": self.first_question_audio_ms,
             "total_ms": self.total_ms,
+            "grace_ms": self.grace_ms,
+            "turn_gap_ms": self.turn_gap_ms,
         }
 
     def ms_since_stt_final(self, ts: float | None = None) -> float | None:
