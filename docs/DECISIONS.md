@@ -147,6 +147,29 @@
   - **Rollback & apology rules (`controller.snapshot`/`restore`, `ws_handler.py`):** Just before each `on_answer` decision, the handler stores a deep-copy snapshot (excluding `PhrasePicker` no-repeat state), the merged text, and the timestamp of the first audio frame sent. On `barge_in` within `CONTINUATION_WINDOW_S` (first interruption of that decision only), TTS stops, state rolls back, `aggregator.reopen(prev_text)` re-opens the turn, and `apology_pending` is set. If the new speech has `<= 4` informative words (e.g. `"wait i wasn't done"`), the interviewer apologizes once (never while speaking) and stays in patient `open` mode; if `> 4` informative words, it merges `prev + new` and prefixes the decision with a short apology line. A second interruption of the same decision is handled normally.
   - **ASR repeat variants & bare repeats (`intents.py`):** Extended `repeat_request` with 20 ASR-style phrasing variants (`"sorry i didn't hear you"`, `"i couldn't hear you"`, `"your voice is breaking"`, `"you are cutting out"`, `"audio is not clear"`, `"can you speak louder"`, `"can you speak slowly"`, etc.), plus bare `"sorry"`/`"what"`/`"huh"` (`<= 3` words) within `6 s` after the interviewer finished speaking. Repeats use `GRACE_CLOSED_MS`, consume no probe, and re-speak the full last question.
   - **Two-latency definitions:** `processing_ms` (`first_audio_sent - decision_done`) measures system responsiveness and targets `<= 2500 ms`. `turn_gap_ms` (`first_audio_sent - last_end_of_speech`) includes deliberate patient grace windows (`grace_ms`) and is intentionally longer than `processing_ms`.
+- 2027-01-01: T4e follow-up #3 — two-regime adaptive silence policy (replacing `INTERVIEW_PATIENCE` presets and `"open = 18 s"`):
+  - **Why punctuation cannot be trusted:** Live testing showed Deepgram omits periods on complete spoken sentences (`assessment=incomplete`, waiting indefinitely toward `18 s`) and inserts periods after mid-thought pauses. Waiting `18 s` for unpunctuated substantive answers feels broken.
+  - **Policy table (`config.py`, `.env.example`, `turn_taking.py`):**
+
+| Setting | Default | Purpose |
+| --- | ---: | --- |
+| `INTERVIEW_SILENCE_AFTER_ANSWER_MS` | `2000` | Initial adaptive `base_ms` after a substantive answer |
+| `INTERVIEW_TAIL_EXTRA_MS` | `1500` | Extra wait when tail ends with connector/filler/comma/ellipsis |
+| `INTERVIEW_SHORT_EXTRA_MS` | `1000` | Extra wait when `< 8` informative tokens |
+| `INTERVIEW_LONG_REDUCE_MS` | `500` | Reduction when `60+` words or `peek_coverage >= STRONG` |
+| `INTERVIEW_SILENCE_MIN_MS` / `MAX_MS` | `800` / `4500` | Clamp bounds for substantive answers |
+| `INTERVIEW_CLOSED_MS` / `COMMAND_MS` | `900` / `800` | Closure cues / explicit commands & confirm replies |
+| `INTERVIEW_NO_ANSWER_NUDGE1/NUDGE2/MOVE_ON_S` | `8` / `14` / `20` | No-answer ladder (empty or thinking without content) |
+| `INTERVIEW_THINKING_MOVE_ON_S` | `20` | Wait after immediate ack when thinking follows substantive content |
+| `INTERVIEW_CONTINUATION_WINDOW_S` | `3.5` | Rollback window from first audio frame sent |
+| `INTERVIEW_MAX_ROLLBACKS_PER_QUESTION` | `2` | Cap rollbacks per question before treating speech as normal answer |
+| `INTERVIEW_ADAPT_STEP_MS` / `MAX_MS` | `600` / `4000` | Raise `base_ms` on each rollback (decay `-200 ms` after 4 clean turns) |
+| `INTERVIEW_APOLOGY_AFTER_MS` | `1200` | Silence required before speaking short-interrupt apology |
+| `INTERVIEW_VAD_HANGOVER_MS` | `350` | Subtracted from `end_of_speech` arrival (`t_end_est`); must match client `redemptionMs` |
+
+  - **Two regimes:** `answer` regime (`>= 5` informative tokens, or tech marker + `>= 3` informative tokens after stripping fillers/thinking cues; or `closed`) decides at `t_end_est + silence_ms` with **no nudges**. Terminal punctuation alone never shortens wait; missing period alone never pushes a substantive answer into the `20 s` ladder. `no_answer` regime (`empty` or `thinking` without content) runs `nudge1` (8 s) -> `nudge2` (14 s) -> `move_on` (20 s). Thinking with prior content emits one immediate ack and waits `20 s` before treating the content as `answer_closed=True`.
+  - **Adaptive `base_ms`, rollback, and apology:** Each rollback (on `speech_start` or `barge_in` within `3.5 s` and `< 2` rollbacks on the question) restores the pre-`on_answer` snapshot (preserving `PhrasePicker` history), raises `base_ms` by `+600 ms` (cap `4000`), and reopens the aggregator with the previous text. After `4` consecutive clean decisions, `base_ms` lowers by `200 ms` (floor: configured initial value). Short new speech (`<= 4` informative words) schedules an apology only after `1200 ms` of silence (never while speaking); longer continuations merge `prev + new` and prefix the reply with `"Thanks, sorry for cutting in earlier."`.
+  - **Two-latency definitions:** `processing_ms` (`first_audio_sent - decision_done`) targets `<= 2500 ms`. `turn_gap_ms` (`first_audio_sent - t_end_est`) intentionally averages `~2.0–3.5 s` due to adaptive silence waiting.
 
 
 
