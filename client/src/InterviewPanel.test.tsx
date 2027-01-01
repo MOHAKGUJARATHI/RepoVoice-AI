@@ -34,12 +34,27 @@ describe("InterviewPanel", () => {
           signals_total: 3,
           time_left_s: 125,
           reason: "strong_deepen",
+          waiting_for: "continuation",
+          hold_ms: 1500,
+          completeness: "medium",
         }}
         endInfo={null}
         summaryRows={[]}
+        turnGapMs={940}
         canEnd={true}
         onEndInterview={onEnd}
       />,
+    );
+
+    expect(screen.getByTestId("interview-waiting-indicator").textContent).toBe(
+      "waiting for you to continue",
+    );
+    expect(screen.getByTestId("interview-hold-ms").textContent).toBe("1500 ms");
+    expect(screen.getByTestId("interview-completeness").textContent).toBe(
+      "medium",
+    );
+    expect(screen.getByTestId("interview-turn-gap-ms").textContent).toBe(
+      "940 ms",
     );
 
     expect(screen.getByTestId("interview-node").textContent).toBe("2/3");

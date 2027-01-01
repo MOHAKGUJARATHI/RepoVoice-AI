@@ -15,8 +15,16 @@ export interface InterviewPanelProps {
   state: InterviewStateMessage | null;
   endInfo: InterviewEndMessage | null;
   summaryRows: InterviewSummaryRow[];
+  turnGapMs?: number | null;
   canEnd: boolean;
   onEndInterview: () => void;
+}
+
+function formatOptionalMs(value: number | null | undefined): string {
+  if (value === null || value === undefined) {
+    return "—";
+  }
+  return `${Math.round(value * 10) / 10} ms`;
 }
 
 function formatTimeLeft(seconds: number): string {
@@ -30,6 +38,7 @@ export function InterviewPanel({
   state,
   endInfo,
   summaryRows,
+  turnGapMs = null,
   canEnd,
   onEndInterview,
 }: InterviewPanelProps) {
@@ -62,6 +71,15 @@ export function InterviewPanel({
 
       {state && (
         <div className="space-y-3">
+          {state.waiting_for === "continuation" && (
+            <div
+              data-testid="interview-waiting-indicator"
+              className="rounded-lg border border-amber-700 bg-amber-950/60 px-3 py-1.5 text-xs font-medium text-amber-200"
+            >
+              waiting for you to continue
+            </div>
+          )}
+
           <div className="grid grid-cols-2 gap-3 text-xs text-slate-300 sm:grid-cols-5">
             <div>
               <span className="block text-[10px] uppercase text-slate-500">
@@ -101,6 +119,33 @@ export function InterviewPanel({
               </span>
               <span data-testid="interview-reason" className="font-mono">
                 {state.reason}
+              </span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-3 text-xs text-slate-300">
+            <div>
+              <span className="block text-[10px] uppercase text-slate-500">
+                Hold
+              </span>
+              <span data-testid="interview-hold-ms" className="font-mono">
+                {formatOptionalMs(state.hold_ms)}
+              </span>
+            </div>
+            <div>
+              <span className="block text-[10px] uppercase text-slate-500">
+                Completeness
+              </span>
+              <span data-testid="interview-completeness" className="font-mono">
+                {state.completeness ?? "—"}
+              </span>
+            </div>
+            <div>
+              <span className="block text-[10px] uppercase text-slate-500">
+                Turn gap
+              </span>
+              <span data-testid="interview-turn-gap-ms" className="font-mono">
+                {formatOptionalMs(turnGapMs)}
               </span>
             </div>
           </div>

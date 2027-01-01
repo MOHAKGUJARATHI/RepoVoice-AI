@@ -58,6 +58,8 @@ export type UiStatus =
 export interface SocketLike {
   connect(): Promise<void>;
   sendAudio(frame: Uint8Array): void;
+  sendSpeechStart?(): void;
+  sendPlaybackEnded?(): void;
   sendEndOfSpeech(): void;
   sendBargeIn(): void;
   sendEnd?(): void;
@@ -197,6 +199,7 @@ export function DevVoicePage({
   const currentFirstQuestionMsRef = useRef<number | null>(null);
   const currentGapMsRef = useRef<number | null>(null);
   const activeRef = useRef<boolean>(false);
+  const audioEndedRef = useRef<boolean>(false);
   const startBufferMsRef = useRef<number>(DEFAULT_START_BUFFER_MS);
   const turnAudioChunksRef = useRef<Uint8Array[]>([]);
   const lastReplyPcmRef = useRef<Uint8Array | null>(null);
@@ -312,6 +315,7 @@ export function DevVoicePage({
         setUtteranceText(msg.text);
         setInterimText("");
         setCaptionText("");
+        audioEndedRef.current = false;
         currentFirstQuestionMsRef.current = null;
         currentGapMsRef.current = null;
         pendingAnswerWordsRef.current = msg.text.trim()
@@ -325,12 +329,19 @@ export function DevVoicePage({
       case "reply_done":
         break;
       case "audio_start":
+        audioEndedRef.current = false;
         lastReplySampleRateRef.current = msg.sample_rate;
         resetTurnAudioStats();
         playerRef.current?.configure(msg.sample_rate, startBufferMsRef.current);
         break;
       case "audio_end":
         commitTurnMetrics();
+        if (playerRef.current && !playerRef.current.isPlaying()) {
+          audioEndedRef.current = false;
+          socketRef.current?.sendPlaybackEnded?.();
+        } else {
+          audioEndedRef.current = true;
+        }
         break;
       case "latency":
         setLastLatency(msg);
@@ -409,6 +420,12 @@ export function DevVoicePage({
           currentGapMsRef.current = gap;
         }
       },
+      onQueueDrained: () => {
+        if (audioEndedRef.current) {
+          audioEndedRef.current = false;
+          socketRef.current?.sendPlaybackEnded?.();
+        }
+      },
     });
     playerRef.current = player;
 
@@ -467,11 +484,16 @@ export function DevVoicePage({
       onAudioFrame: (frame) => {
         socket.sendAudio(frame);
       },
+      onSpeechStart: () => {
+        audioEndedRef.current = false;
+        socket.sendSpeechStart?.();
+      },
       onEndOfSpeech: (sentAtMs) => {
         endOfSpeechMsRef.current = sentAtMs;
         socket.sendEndOfSpeech();
       },
       onBargeIn: () => {
+        audioEndedRef.current = false;
         player.stop();
         socket.sendBargeIn();
         setCaptionText("");
@@ -769,7 +791,9 @@ export function DevVoicePage({
         {lastLatency && (
           <p className="mt-3 font-mono text-xs text-slate-400">
             server latency: stt={formatMs(lastLatency.stt_ms)} decision=
-            {formatMs(lastLatency.decision_ms)} llm=
+            {formatMs(lastLatency.decision_ms)} grace=
+            {formatMs(lastLatency.grace_ms)} gap=
+            {formatMs(lastLatency.turn_gap_ms)} llm=
             {formatMs(lastLatency.llm_ms)} chunk=
             {formatMs(lastLatency.llm_first_chunk_ms)} tts=
             {formatMs(lastLatency.tts_ms)} opener=
@@ -791,6 +815,7 @@ export function DevVoicePage({
         state={interviewState}
         endInfo={interviewEnd}
         summaryRows={summaryRows}
+        turnGapMs={lastLatency?.turn_gap_ms ?? null}
         canEnd={isActive}
         onEndInterview={handleEndInterview}
       />

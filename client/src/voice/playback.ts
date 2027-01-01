@@ -35,6 +35,7 @@ export interface PcmPlayerOptions {
   now?: () => number;
   onFirstPlaybackStart?: (wallMs: number) => void;
   onGapPlaybackStart?: (prevEndWallMs: number, newStartWallMs: number) => void;
+  onQueueDrained?: () => void;
 }
 
 export const DEFAULT_PLAYBACK_SAMPLE_RATE = 16000;
@@ -67,6 +68,7 @@ export class PcmPlayer {
   private readonly onFirstPlaybackStart: ((wallMs: number) => void) | undefined;
   private readonly onGapPlaybackStart:
     ((prevEndWallMs: number, newStartWallMs: number) => void) | undefined;
+  private readonly onQueueDrained: (() => void) | undefined;
 
   private ctx: AudioContextLike | null = null;
   private sampleRate: number;
@@ -95,6 +97,7 @@ export class PcmPlayer {
     this.now = options.now ?? (() => performance.now());
     this.onFirstPlaybackStart = options.onFirstPlaybackStart;
     this.onGapPlaybackStart = options.onGapPlaybackStart;
+    this.onQueueDrained = options.onQueueDrained;
   }
 
   private ensureContext(): AudioContextLike {
@@ -194,6 +197,9 @@ export class PcmPlayer {
     this.activeSources.add(source);
     source.onended = () => {
       this.activeSources.delete(source);
+      if (this.activeSources.size === 0) {
+        this.onQueueDrained?.();
+      }
     };
     source.start(startTime);
   }

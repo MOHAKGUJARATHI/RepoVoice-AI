@@ -10,6 +10,8 @@ export interface LatencyPayload {
   opener_ms: number | null;
   first_question_audio_ms: number | null;
   total_ms: number | null;
+  grace_ms?: number | null;
+  turn_gap_ms?: number | null;
 }
 
 export interface InterviewStateMessage {
@@ -25,6 +27,10 @@ export interface InterviewStateMessage {
   signals_total: number;
   time_left_s: number;
   reason: string;
+  tone?: string | null;
+  waiting_for?: "continuation" | "answer" | null;
+  hold_ms?: number | null;
+  completeness?: string | null;
 }
 
 export interface InterviewEndMessage {
@@ -164,6 +170,8 @@ export function parseServerMessage(raw: string): ServerMessage | null {
           parsed["first_question_audio_ms"],
         ),
         total_ms: asNullableNumber(parsed["total_ms"]),
+        grace_ms: asNullableNumber(parsed["grace_ms"]),
+        turn_gap_ms: asNullableNumber(parsed["turn_gap_ms"]),
       };
     }
     case "latency_question": {
@@ -261,6 +269,16 @@ export function parseServerMessage(raw: string): ServerMessage | null {
         timeLeftS !== null &&
         typeof parsed["reason"] === "string"
       ) {
+        const rawWaiting = parsed["waiting_for"];
+        const waitingFor: "continuation" | "answer" | null =
+          rawWaiting === "continuation" || rawWaiting === "answer"
+            ? rawWaiting
+            : null;
+        const completeness =
+          typeof parsed["completeness"] === "string"
+            ? parsed["completeness"]
+            : null;
+        const tone = typeof parsed["tone"] === "string" ? parsed["tone"] : null;
         return {
           type: "interview_state",
           node_index: nodeIndex,
@@ -274,6 +292,10 @@ export function parseServerMessage(raw: string): ServerMessage | null {
           signals_total: signalsTotal,
           time_left_s: timeLeftS,
           reason: parsed["reason"],
+          tone,
+          waiting_for: waitingFor,
+          hold_ms: asNullableNumber(parsed["hold_ms"]),
+          completeness,
         };
       }
       return null;
@@ -439,6 +461,14 @@ export class VoiceSocketClient {
 
   sendEndOfSpeech(): void {
     this.sendJson({ type: "end_of_speech" });
+  }
+
+  sendSpeechStart(): void {
+    this.sendJson({ type: "speech_start" });
+  }
+
+  sendPlaybackEnded(): void {
+    this.sendJson({ type: "playback_ended" });
   }
 
   sendBargeIn(): void {
