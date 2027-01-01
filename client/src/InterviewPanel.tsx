@@ -1,3 +1,5 @@
+import { useEffect, useState } from "react";
+
 import type {
   InterviewEndMessage,
   InterviewStateMessage,
@@ -20,18 +22,18 @@ export interface InterviewPanelProps {
   onEndInterview: () => void;
 }
 
-function formatOptionalMs(value: number | null | undefined): string {
-  if (value === null || value === undefined) {
-    return "—";
-  }
-  return `${Math.round(value * 10) / 10} ms`;
-}
-
 function formatTimeLeft(seconds: number): string {
   const clamped = Math.max(0, Math.floor(seconds));
   const mins = Math.floor(clamped / 60);
   const secs = clamped % 60;
   return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+function formatOptionalMs(value: number | null | undefined): string {
+  if (value === null || value === undefined) {
+    return "—";
+  }
+  return `${Math.round(value * 10) / 10} ms`;
 }
 
 export function InterviewPanel({
@@ -42,6 +44,84 @@ export function InterviewPanel({
   canEnd,
   onEndInterview,
 }: InterviewPanelProps) {
+  const hasCountdown =
+    state !== null &&
+    state.waiting_for === "continuation" &&
+    state.next_action_in_ms !== null &&
+    state.next_action_in_ms !== undefined;
+  const [tick, setTick] = useState<{ key: object; elapsedMs: number } | null>(
+    null,
+  );
+
+  useEffect(() => {
+    if (!hasCountdown || state === null) {
+      return;
+    }
+    const startedAt = Date.now();
+    const key = state;
+    const id = setInterval(() => {
+      const elapsedMs = Date.now() - startedAt;
+      setTick({ key, elapsedMs });
+      if (
+        state.next_action_in_ms !== null &&
+        state.next_action_in_ms !== undefined &&
+        elapsedMs >= state.next_action_in_ms
+      ) {
+        clearInterval(id);
+      }
+    }, 100);
+    return () => clearInterval(id);
+  }, [hasCountdown, state]);
+
+  const countdownMs =
+    hasCountdown &&
+    state !== null &&
+    typeof state.next_action_in_ms === "number"
+      ? Math.max(
+          0,
+          state.next_action_in_ms -
+            (tick !== null && tick.key === state ? tick.elapsedMs : 0),
+        )
+      : null;
+
+  const hasCountdown =
+    state !== null &&
+    state.waiting_for === "continuation" &&
+    state.next_action_in_ms !== null &&
+    state.next_action_in_ms !== undefined;
+  const [tick, setTick] = useState<{ key: object; elapsedMs: number } | null>(
+    null,
+  );
+
+  useEffect(() => {
+    if (!hasCountdown || state === null) {
+      return;
+    }
+    const startedAt = Date.now();
+    const key = state;
+    const id = setInterval(() => {
+      const elapsedMs = Date.now() - startedAt;
+      setTick({ key, elapsedMs });
+      if (
+        state.next_action_in_ms !== null &&
+        state.next_action_in_ms !== undefined &&
+        elapsedMs >= state.next_action_in_ms
+      ) {
+        clearInterval(id);
+      }
+    }, 100);
+    return () => clearInterval(id);
+  }, [hasCountdown, state]);
+
+  const countdownMs =
+    hasCountdown && state !== null && typeof state.next_action_in_ms === "number"
+      ? Math.max(
+          0,
+          state.next_action_in_ms -
+            (tick !== null && tick.key === state ? tick.elapsedMs : 0),
+        )
+      : null;
+
   if (state === null && endInfo === null) {
     return null;
   }
@@ -49,6 +129,10 @@ export function InterviewPanel({
   const coveragePct = state
     ? Math.max(0, Math.min(100, Math.round(state.coverage * 100)))
     : 0;
+  const isAnswerRegime = state?.regime === "answer";
+  const indicatorText = isAnswerRegime
+    ? "Waiting a moment in case you continue"
+    : "Listening... take your time";
 
   return (
     <div
@@ -74,9 +158,17 @@ export function InterviewPanel({
           {state.waiting_for === "continuation" && (
             <div
               data-testid="interview-waiting-indicator"
-              className="rounded-lg border border-amber-700 bg-amber-950/60 px-3 py-1.5 text-xs font-medium text-amber-200"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-700 bg-amber-950/60 px-3 py-1.5 text-xs font-medium text-amber-200"
             >
-              Listening... take your time
+              <span>{indicatorText}</span>
+              {countdownMs !== null && (
+                <span
+                  data-testid="interview-countdown"
+                  className="font-mono text-amber-100"
+                >
+                  deciding in {(countdownMs / 1000).toFixed(1)}s
+                </span>
+              )}
             </div>
           )}
 
@@ -123,7 +215,23 @@ export function InterviewPanel({
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-3 text-xs text-slate-300 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-3 text-xs text-slate-300 sm:grid-cols-6">
+            <div>
+              <span className="block text-[10px] uppercase text-slate-500">
+                Regime
+              </span>
+              <span data-testid="interview-regime" className="font-mono">
+                {state.regime ?? "—"}
+              </span>
+            </div>
+            <div>
+              <span className="block text-[10px] uppercase text-slate-500">
+                Base
+              </span>
+              <span data-testid="interview-base-ms" className="font-mono">
+                {formatOptionalMs(state.base_ms)}
+              </span>
+            </div>
             <div>
               <span className="block text-[10px] uppercase text-slate-500">
                 Hold

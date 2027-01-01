@@ -792,7 +792,8 @@ export function DevVoicePage({
           <p className="mt-3 font-mono text-xs text-slate-400">
             server latency: stt={formatMs(lastLatency.stt_ms)} decision=
             {formatMs(lastLatency.decision_ms)} proc=
-            {formatMs(lastLatency.processing_ms)} grace=
+            {formatMs(lastLatency.processing_ms)} base=
+            {formatMs(lastLatency.base_ms)} grace=
             {formatMs(lastLatency.grace_ms)} gap=
             {formatMs(lastLatency.turn_gap_ms)} llm=
             {formatMs(lastLatency.llm_ms)} chunk=

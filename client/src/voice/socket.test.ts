@@ -92,6 +92,7 @@ describe("parseServerMessage", () => {
       first_question_audio_ms: null,
       total_ms: 900,
       grace_ms: null,
+      base_ms: null,
       turn_gap_ms: null,
     });
     expect(
@@ -233,6 +234,7 @@ describe("parseServerMessage", () => {
       first_question_audio_ms: 900,
       total_ms: 621,
       grace_ms: null,
+      base_ms: null,
       turn_gap_ms: null,
     });
 
@@ -254,8 +256,13 @@ describe("parseServerMessage", () => {
           tone: "neutral",
           waiting_for: "continuation",
           hold_ms: 1450,
-          completeness: "incomplete",
-          patience_stage: "nudge1",
+          completeness: "answer",
+          patience_stage: "none",
+          regime: "answer",
+          silence_ms: 2000,
+          next_action_in_ms: 1500,
+          rollbacks: 1,
+          base_ms: 2600,
         }),
       ),
     ).toEqual({
@@ -274,8 +281,13 @@ describe("parseServerMessage", () => {
       tone: "neutral",
       waiting_for: "continuation",
       hold_ms: 1450,
-      completeness: "incomplete",
-      patience_stage: "nudge1",
+      completeness: "answer",
+      patience_stage: "none",
+      regime: "answer",
+      silence_ms: 2000,
+      next_action_in_ms: 1500,
+      rollbacks: 1,
+      base_ms: 2600,
     });
 
     expect(

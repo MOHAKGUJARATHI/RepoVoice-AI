@@ -5,6 +5,7 @@ export interface LatencyPayload {
   stt_ms: number | null;
   decision_ms?: number | null;
   processing_ms?: number | null;
+  base_ms?: number | null;
   llm_ms: number | null;
   llm_first_chunk_ms: number | null;
   tts_ms: number | null;
@@ -33,6 +34,11 @@ export interface InterviewStateMessage {
   hold_ms?: number | null;
   completeness?: string | null;
   patience_stage?: string | null;
+  regime?: "answer" | "no_answer" | null;
+  silence_ms?: number | null;
+  next_action_in_ms?: number | null;
+  rollbacks?: number | null;
+  base_ms?: number | null;
 }
 
 export interface InterviewEndMessage {
@@ -165,6 +171,7 @@ export function parseServerMessage(raw: string): ServerMessage | null {
         stt_ms: asNullableNumber(parsed["stt_ms"]),
         decision_ms: asNullableNumber(parsed["decision_ms"]),
         processing_ms: asNullableNumber(parsed["processing_ms"]),
+        base_ms: asNullableNumber(parsed["base_ms"]),
         llm_ms: asNullableNumber(parsed["llm_ms"]),
         llm_first_chunk_ms: asNullableNumber(parsed["llm_first_chunk_ms"]),
         tts_ms: asNullableNumber(parsed["tts_ms"]),
@@ -286,6 +293,11 @@ export function parseServerMessage(raw: string): ServerMessage | null {
           typeof parsed["patience_stage"] === "string"
             ? parsed["patience_stage"]
             : null;
+        const rawRegime = parsed["regime"];
+        const regime: "answer" | "no_answer" | null =
+          rawRegime === "answer" || rawRegime === "no_answer"
+            ? rawRegime
+            : null;
         return {
           type: "interview_state",
           node_index: nodeIndex,
@@ -304,6 +316,11 @@ export function parseServerMessage(raw: string): ServerMessage | null {
           hold_ms: asNullableNumber(parsed["hold_ms"]),
           completeness,
           patience_stage: patienceStage,
+          regime,
+          silence_ms: asNullableNumber(parsed["silence_ms"]),
+          next_action_in_ms: asNullableNumber(parsed["next_action_in_ms"]),
+          rollbacks: asNullableNumber(parsed["rollbacks"]),
+          base_ms: asNullableNumber(parsed["base_ms"]),
         };
       }
       return null;
