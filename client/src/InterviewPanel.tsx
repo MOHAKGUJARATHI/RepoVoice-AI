@@ -84,44 +84,6 @@ export function InterviewPanel({
         )
       : null;
 
-  const hasCountdown =
-    state !== null &&
-    state.waiting_for === "continuation" &&
-    state.next_action_in_ms !== null &&
-    state.next_action_in_ms !== undefined;
-  const [tick, setTick] = useState<{ key: object; elapsedMs: number } | null>(
-    null,
-  );
-
-  useEffect(() => {
-    if (!hasCountdown || state === null) {
-      return;
-    }
-    const startedAt = Date.now();
-    const key = state;
-    const id = setInterval(() => {
-      const elapsedMs = Date.now() - startedAt;
-      setTick({ key, elapsedMs });
-      if (
-        state.next_action_in_ms !== null &&
-        state.next_action_in_ms !== undefined &&
-        elapsedMs >= state.next_action_in_ms
-      ) {
-        clearInterval(id);
-      }
-    }, 100);
-    return () => clearInterval(id);
-  }, [hasCountdown, state]);
-
-  const countdownMs =
-    hasCountdown && state !== null && typeof state.next_action_in_ms === "number"
-      ? Math.max(
-          0,
-          state.next_action_in_ms -
-            (tick !== null && tick.key === state ? tick.elapsedMs : 0),
-        )
-      : null;
-
   if (state === null && endInfo === null) {
     return null;
   }
