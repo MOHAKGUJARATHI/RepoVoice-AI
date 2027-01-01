@@ -47,6 +47,7 @@ class TurnTimer:
     first_audio_sent: float | None = None
     question_audio_started: float | None = None
     grace_ms: float | None = None
+    base_ms: int | None = None
 
     def mark_end_of_speech(self, ts: float | None = None) -> None:
         """Record monotonic timestamp when end_of_speech is received."""
@@ -150,6 +151,7 @@ class TurnTimer:
             "first_question_audio_ms": self.first_question_audio_ms,
             "total_ms": self.total_ms,
             "grace_ms": self.grace_ms,
+            "base_ms": self.base_ms,
             "turn_gap_ms": self.turn_gap_ms,
         }
 

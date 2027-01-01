@@ -262,7 +262,7 @@ _ANSWER_CLOSED_PHRASE = (
     r"|that'?s\s+it|that\s+is\s+it"
     r"|that'?s\s+all(?:\s+for\s+(?:now|this))?|that\s+is\s+all"
     r"|nothing\s+more(?:\s+to\s+add)?|nothing\s+else(?:\s+to\s+add)?"
-    r"|i\s+am\s+done|i'?m\s+done|done"
+    r"|i\s+am\s+done|i'?m\s+done|(?<!wasn't\s)(?<!not\s)(?<!was\snot\s)done"
     r")"
 )
 
@@ -362,6 +362,11 @@ def _informative_tokens(text: str) -> list[str]:
 
 def _is_technical(text: str, informative_outside: list[str]) -> bool:
     return _has_tech_marker(text) or len(informative_outside) >= 3
+
+
+def has_technical_marker(text: str) -> bool:
+    """True when text contains a dotted name, filename, camelCase, snake_case, or tech term."""
+    return _has_tech_marker(text)
 
 
 def count_informative_tokens(text: str) -> int:

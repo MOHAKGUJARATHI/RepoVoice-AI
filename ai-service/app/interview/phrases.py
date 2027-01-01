@@ -62,13 +62,14 @@ MOVE_ON_POOL: tuple[str, ...] = (
     "Okay, no problem. Let's move forward.",
 )
 APOLOGY_POOL: tuple[str, ...] = (
+    "Sorry for interrupting, please continue.",
     "Sorry, please go ahead.",
-    "Sorry to interrupt, please continue.",
     "Oh, sorry about that. Please continue.",
+    "Sorry to cut in, go ahead.",
 )
 INTERRUPT_PREFIX_POOL: tuple[str, ...] = (
-    "Sorry for cutting in earlier.",
-    "Thanks, sorry for the interruption.",
+    "Thanks, sorry for cutting in earlier.",
+    "Sorry for cutting in earlier, thanks.",
 )
 SILENCE_REPEAT_PREFIX_POOL: tuple[str, ...] = (
     "Let me repeat the question.",
