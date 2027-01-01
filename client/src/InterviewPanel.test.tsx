@@ -36,7 +36,8 @@ describe("InterviewPanel", () => {
           reason: "strong_deepen",
           waiting_for: "continuation",
           hold_ms: 1500,
-          completeness: "medium",
+          completeness: "settled",
+          patience_stage: "nudge1",
         }}
         endInfo={null}
         summaryRows={[]}
@@ -47,11 +48,14 @@ describe("InterviewPanel", () => {
     );
 
     expect(screen.getByTestId("interview-waiting-indicator").textContent).toBe(
-      "waiting for you to continue",
+      "Listening... take your time",
     );
     expect(screen.getByTestId("interview-hold-ms").textContent).toBe("1500 ms");
     expect(screen.getByTestId("interview-completeness").textContent).toBe(
-      "medium",
+      "settled",
+    );
+    expect(screen.getByTestId("interview-patience-stage").textContent).toBe(
+      "nudge1",
     );
     expect(screen.getByTestId("interview-turn-gap-ms").textContent).toBe(
       "940 ms",

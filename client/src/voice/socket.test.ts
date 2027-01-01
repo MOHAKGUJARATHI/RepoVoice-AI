@@ -84,6 +84,7 @@ describe("parseServerMessage", () => {
       type: "latency",
       stt_ms: 300,
       decision_ms: null,
+      processing_ms: null,
       llm_ms: 500,
       llm_first_chunk_ms: 550,
       tts_ms: 320,
@@ -224,6 +225,7 @@ describe("parseServerMessage", () => {
       type: "latency",
       stt_ms: 300,
       decision_ms: 1.5,
+      processing_ms: null,
       llm_ms: null,
       llm_first_chunk_ms: null,
       tts_ms: 320,
@@ -253,6 +255,7 @@ describe("parseServerMessage", () => {
           waiting_for: "continuation",
           hold_ms: 1450,
           completeness: "incomplete",
+          patience_stage: "nudge1",
         }),
       ),
     ).toEqual({
@@ -272,6 +275,7 @@ describe("parseServerMessage", () => {
       waiting_for: "continuation",
       hold_ms: 1450,
       completeness: "incomplete",
+      patience_stage: "nudge1",
     });
 
     expect(

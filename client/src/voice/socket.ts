@@ -4,6 +4,7 @@ export interface LatencyPayload {
   type: "latency";
   stt_ms: number | null;
   decision_ms?: number | null;
+  processing_ms?: number | null;
   llm_ms: number | null;
   llm_first_chunk_ms: number | null;
   tts_ms: number | null;
@@ -31,6 +32,7 @@ export interface InterviewStateMessage {
   waiting_for?: "continuation" | "answer" | null;
   hold_ms?: number | null;
   completeness?: string | null;
+  patience_stage?: string | null;
 }
 
 export interface InterviewEndMessage {
@@ -162,6 +164,7 @@ export function parseServerMessage(raw: string): ServerMessage | null {
         type: "latency",
         stt_ms: asNullableNumber(parsed["stt_ms"]),
         decision_ms: asNullableNumber(parsed["decision_ms"]),
+        processing_ms: asNullableNumber(parsed["processing_ms"]),
         llm_ms: asNullableNumber(parsed["llm_ms"]),
         llm_first_chunk_ms: asNullableNumber(parsed["llm_first_chunk_ms"]),
         tts_ms: asNullableNumber(parsed["tts_ms"]),
@@ -279,6 +282,10 @@ export function parseServerMessage(raw: string): ServerMessage | null {
             ? parsed["completeness"]
             : null;
         const tone = typeof parsed["tone"] === "string" ? parsed["tone"] : null;
+        const patienceStage =
+          typeof parsed["patience_stage"] === "string"
+            ? parsed["patience_stage"]
+            : null;
         return {
           type: "interview_state",
           node_index: nodeIndex,
@@ -296,6 +303,7 @@ export function parseServerMessage(raw: string): ServerMessage | null {
           waiting_for: waitingFor,
           hold_ms: asNullableNumber(parsed["hold_ms"]),
           completeness,
+          patience_stage: patienceStage,
         };
       }
       return null;

@@ -76,7 +76,7 @@ export function InterviewPanel({
               data-testid="interview-waiting-indicator"
               className="rounded-lg border border-amber-700 bg-amber-950/60 px-3 py-1.5 text-xs font-medium text-amber-200"
             >
-              waiting for you to continue
+              Listening... take your time
             </div>
           )}
 
@@ -123,7 +123,7 @@ export function InterviewPanel({
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-3 text-xs text-slate-300">
+          <div className="grid grid-cols-2 gap-3 text-xs text-slate-300 sm:grid-cols-4">
             <div>
               <span className="block text-[10px] uppercase text-slate-500">
                 Hold
@@ -134,10 +134,21 @@ export function InterviewPanel({
             </div>
             <div>
               <span className="block text-[10px] uppercase text-slate-500">
-                Completeness
+                Assessment
               </span>
               <span data-testid="interview-completeness" className="font-mono">
                 {state.completeness ?? "—"}
+              </span>
+            </div>
+            <div>
+              <span className="block text-[10px] uppercase text-slate-500">
+                Patience
+              </span>
+              <span
+                data-testid="interview-patience-stage"
+                className="font-mono"
+              >
+                {state.patience_stage ?? "none"}
               </span>
             </div>
             <div>
