@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from app.interview.turn_taking import assess_completeness, strip_leading_thinking
+from app.interview.turn_taking import is_thinking_only, strip_leading_thinking
 from app.voice.stt_vocab import BASE_TECH_TERMS
 
 TurnIntent = Literal[
@@ -182,8 +182,34 @@ _FINISH_RE = re.compile(
 
 _REPEAT_RE = re.compile(
     r"^\s*(?:sorry\??|pardon(?:\s+me)?\??|excuse\s+me\??|come\s+again\??)\s*$"
-    r"|\b(?:can\s+you\s+repeat|could\s+you\s+repeat|please\s+repeat|repeat\s+that"
-    r"|repeat\s+the\s+question|say\s+that\s+again|ask\s+that\s+again)\b",
+    r"|\b(?:"
+    r"sorry,?\s+i\s+didn'?t\s+hear\s+you(?:\s+well|\s+properly|\s+clearly)?"
+    r"|i\s+didn'?t\s+hear\s+you(?:\s+well|\s+properly|\s+clearly)?"
+    r"|i\s+couldn'?t\s+hear\s+you(?:\s+well|\s+properly|\s+clearly)?"
+    r"|i\s+can'?t\s+hear\s+you(?:\s+well|\s+properly|\s+clearly)?"
+    r"|i\s+didn'?t\s+catch\s+that"
+    r"|i\s+didn'?t\s+get\s+that"
+    r"|could\s+you\s+(?:please\s+)?repeat(?:\s+that|\s+the\s+question)?"
+    r"|can\s+you\s+(?:please\s+)?repeat(?:\s+that|\s+the\s+question)?"
+    r"|please\s+repeat(?:\s+that|\s+the\s+question)?"
+    r"|repeat\s+(?:that|the\s+question)"
+    r"|say\s+that\s+again"
+    r"|ask\s+that\s+again"
+    r"|what\s+was\s+the\s+question"
+    r"|what\s+did\s+you\s+say"
+    r"|your\s+voice\s+is\s+breaking(?:\s+up)?"
+    r"|you\s+(?:are|'re)\s+cutting\s+out"
+    r"|audio\s+is\s+not\s+clear"
+    r"|can\s+you\s+speak\s+(?:a\s+bit\s+)?louder"
+    r"|could\s+you\s+speak\s+(?:a\s+bit\s+)?louder"
+    r"|can\s+you\s+speak\s+(?:a\s+bit\s+)?slowly"
+    r"|could\s+you\s+speak\s+(?:a\s+bit\s+)?slowly"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_BARE_REPEAT_RE = re.compile(
+    r"^\s*(?:um+|uh+|hmm+)?[\s,.!?]*(?:sorry|what|huh|pardon)[\s,.!?]*$",
     re.IGNORECASE,
 )
 
@@ -227,8 +253,10 @@ _DONT_KNOW_RE = re.compile(
 
 _ANSWER_CLOSED_PHRASE = (
     r"(?:"
-    r"that\s+is\s+all\s+i\s+(?:have|know)"
-    r"|that'?s\s+all\s+i\s+(?:have|know)"
+    r"so\s+yeah\s+that'?s\s+it"
+    r"|that\s+is\s+all\s+i\s+(?:have|know)(?:\s+for\s+(?:now|today|this))?"
+    r"|that'?s\s+all\s+i\s+(?:have|know)(?:\s+for\s+(?:now|today|this))?"
+    r"|that'?s\s+how\s+it\s+works"
     r"|i\s+think\s+that'?s\s+about\s+it"
     r"|that'?s\s+about\s+it"
     r"|that'?s\s+it|that\s+is\s+it"
@@ -336,6 +364,19 @@ def _is_technical(text: str, informative_outside: list[str]) -> bool:
     return _has_tech_marker(text) or len(informative_outside) >= 3
 
 
+def count_informative_tokens(text: str) -> int:
+    """Count non-stopword informative tokens in text."""
+    return len(_informative_tokens(text))
+
+
+def is_bare_repeat(text: str) -> bool:
+    """True for bare 'sorry', 'what', 'huh' (<= 3 words) used right after a question."""
+    stripped = text.strip()
+    if not stripped or len(stripped.split()) > 3:
+        return False
+    return _BARE_REPEAT_RE.match(stripped) is not None
+
+
 def is_yes_like(text: str) -> bool:
     """True when text is a short confirmation yes (for confirm_end)."""
     return _YES_CONFIRM_RE.match(text.strip()) is not None
@@ -360,7 +401,7 @@ def classify_turn(text: str) -> TurnClassification:
         return TurnClassification(intent="finish_request", hedged=hedged)
 
     # Standalone thinking cue (must check before ack_only for "hmm"/"uh"/"um").
-    if assess_completeness(raw).kind == "thinking":
+    if is_thinking_only(raw):
         return TurnClassification(intent="thinking", hedged=hedged)
 
     if _REPEAT_RE.search(effective):

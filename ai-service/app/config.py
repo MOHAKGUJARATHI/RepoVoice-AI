@@ -1,9 +1,68 @@
+from dataclasses import dataclass
 from decimal import Decimal
 from functools import lru_cache
 from typing import Literal, Self
 
 from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+PatiencePresetName = Literal["relaxed", "balanced", "quick"]
+
+
+@dataclass(frozen=True)
+class PatienceConfig:
+    """Resolved turn-taking grace windows and patience-ladder timings."""
+
+    name: PatiencePresetName
+    grace_closed_ms: int
+    grace_base_ms: int
+    grace_short_ms: int
+    grace_open_ms: int | None
+    nudge1_s: float
+    nudge1_no_speech_s: float
+    nudge2_s: float
+    move_on_s: float
+    continuation_window_s: float
+
+
+PATIENCE_PRESETS: dict[PatiencePresetName, PatienceConfig] = {
+    "relaxed": PatienceConfig(
+        name="relaxed",
+        grace_closed_ms=900,
+        grace_base_ms=2500,
+        grace_short_ms=3000,
+        grace_open_ms=None,
+        nudge1_s=6.0,
+        nudge1_no_speech_s=8.0,
+        nudge2_s=12.0,
+        move_on_s=18.0,
+        continuation_window_s=3.0,
+    ),
+    "balanced": PatienceConfig(
+        name="balanced",
+        grace_closed_ms=700,
+        grace_base_ms=1800,
+        grace_short_ms=2200,
+        grace_open_ms=None,
+        nudge1_s=5.0,
+        nudge1_no_speech_s=7.0,
+        nudge2_s=10.0,
+        move_on_s=15.0,
+        continuation_window_s=2.5,
+    ),
+    "quick": PatienceConfig(
+        name="quick",
+        grace_closed_ms=700,
+        grace_base_ms=700,
+        grace_short_ms=1500,
+        grace_open_ms=3000,
+        nudge1_s=12.0,
+        nudge1_no_speech_s=12.0,
+        nudge2_s=24.0,
+        move_on_s=39.0,
+        continuation_window_s=1.5,
+    ),
+}
 
 ALLOWED_TTS_SAMPLE_RATES: frozenset[int] = frozenset({8000, 16000, 24000, 32000, 48000})
 AURA2_MIN_SPEED = Decimal("0.7")
@@ -77,6 +136,62 @@ class Settings(BaseSettings):
     interview_grace_command_ms: int = 800
     interview_grace_thinking_ms: int = 20000
     interview_no_response_s: int = 12
+    interview_patience: PatiencePresetName = "relaxed"
+    interview_grace_closed_ms: int | None = None
+    interview_grace_base_ms: int | None = None
+    interview_grace_short_ms: int | None = None
+    interview_grace_open_ms: int | None = None
+    interview_nudge1_s: float | None = None
+    interview_nudge1_no_speech_s: float | None = None
+    interview_nudge2_s: float | None = None
+    interview_move_on_s: float | None = None
+    interview_continuation_window_s: float | None = None
+
+    def resolve_patience(self) -> PatienceConfig:
+        """Return effective patience settings with individual overrides taking precedence."""
+        base = PATIENCE_PRESETS[self.interview_patience]
+        return PatienceConfig(
+            name=base.name,
+            grace_closed_ms=(
+                self.interview_grace_closed_ms
+                if self.interview_grace_closed_ms is not None
+                else base.grace_closed_ms
+            ),
+            grace_base_ms=(
+                self.interview_grace_base_ms
+                if self.interview_grace_base_ms is not None
+                else base.grace_base_ms
+            ),
+            grace_short_ms=(
+                self.interview_grace_short_ms
+                if self.interview_grace_short_ms is not None
+                else base.grace_short_ms
+            ),
+            grace_open_ms=(
+                self.interview_grace_open_ms
+                if self.interview_grace_open_ms is not None
+                else base.grace_open_ms
+            ),
+            nudge1_s=(
+                self.interview_nudge1_s if self.interview_nudge1_s is not None else base.nudge1_s
+            ),
+            nudge1_no_speech_s=(
+                self.interview_nudge1_no_speech_s
+                if self.interview_nudge1_no_speech_s is not None
+                else base.nudge1_no_speech_s
+            ),
+            nudge2_s=(
+                self.interview_nudge2_s if self.interview_nudge2_s is not None else base.nudge2_s
+            ),
+            move_on_s=(
+                self.interview_move_on_s if self.interview_move_on_s is not None else base.move_on_s
+            ),
+            continuation_window_s=(
+                self.interview_continuation_window_s
+                if self.interview_continuation_window_s is not None
+                else base.continuation_window_s
+            ),
+        )
 
     mongodb_uri: SecretStr | None = None
     jwt_secret: SecretStr | None = None
@@ -112,6 +227,15 @@ class Settings(BaseSettings):
         "graph_builder_fallback_model",
         "graph_thinking_level",
         "interview_graph_path",
+        "interview_grace_closed_ms",
+        "interview_grace_base_ms",
+        "interview_grace_short_ms",
+        "interview_grace_open_ms",
+        "interview_nudge1_s",
+        "interview_nudge1_no_speech_s",
+        "interview_nudge2_s",
+        "interview_move_on_s",
+        "interview_continuation_window_s",
         mode="before",
     )
     @classmethod

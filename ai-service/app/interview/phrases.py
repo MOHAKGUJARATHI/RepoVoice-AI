@@ -48,7 +48,27 @@ GENERIC_FOLLOWUP_POOL: tuple[str, ...] = (
 )
 NUDGE_POOL: tuple[str, ...] = (
     "Take your time.",
-    "No rush.",
+    "No hurry.",
+    "Take your time, there's no rush.",
+)
+NUDGE2_POOL: tuple[str, ...] = (
+    "Whenever you're ready.",
+    "Feel free to think out loud.",
+    "No pressure, take your time.",
+)
+MOVE_ON_POOL: tuple[str, ...] = (
+    "Okay, let's move forward.",
+    "Alright, let's move forward.",
+    "Okay, no problem. Let's move forward.",
+)
+APOLOGY_POOL: tuple[str, ...] = (
+    "Sorry, please go ahead.",
+    "Sorry to interrupt, please continue.",
+    "Oh, sorry about that. Please continue.",
+)
+INTERRUPT_PREFIX_POOL: tuple[str, ...] = (
+    "Sorry for cutting in earlier.",
+    "Thanks, sorry for the interruption.",
 )
 SILENCE_REPEAT_PREFIX_POOL: tuple[str, ...] = (
     "Let me repeat the question.",
@@ -118,6 +138,18 @@ class PhrasePicker:
 
     def nudge(self) -> str:
         return self._pick("nudge", NUDGE_POOL)
+
+    def nudge2(self) -> str:
+        return self._pick("nudge2", NUDGE2_POOL)
+
+    def move_on(self) -> str:
+        return self._pick("move_on", MOVE_ON_POOL)
+
+    def apology(self) -> str:
+        return self._pick("apology", APOLOGY_POOL)
+
+    def interrupt_prefix(self) -> str:
+        return self._pick("interrupt_prefix", INTERRUPT_PREFIX_POOL)
 
     def silence_repeat_prefix(self) -> str:
         return self._pick("silence_repeat_prefix", SILENCE_REPEAT_PREFIX_POOL)

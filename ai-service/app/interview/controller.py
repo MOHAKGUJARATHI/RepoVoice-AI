@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import random
 import time
 from collections.abc import Callable
@@ -17,6 +18,8 @@ from app.interview.intents import (
     TurnClassification,
     TurnIntent,
     classify_turn,
+    count_informative_tokens,
+    is_bare_repeat,
     is_no_like,
     is_yes_like,
 )
@@ -27,6 +30,7 @@ from app.voice.speakable import to_caption_text, to_speakable
 ProbeType = Literal["clarify", "edge_case", "trade_off", "scale"]
 Phase = Literal["greeting", "asking", "closing", "done"]
 SilenceStage = Literal["nudge", "repeat", "give_up"]
+PatienceLadderStage = Literal["nudge1", "nudge2", "move_on"]
 DecisionKind = Literal[
     "ask_seed",
     "ask_probe",
@@ -39,6 +43,7 @@ DecisionKind = Literal[
     "ack_thinking",
     "confirm_end",
     "generic_followup",
+    "apology",
 ]
 Tone = Literal["positive", "neutral"]
 
@@ -171,6 +176,26 @@ def load_interview_graph(path_str: str | None) -> tuple[QuestionGraph | None, st
     return graph, None
 
 
+@dataclass
+class ControllerSnapshot:
+    """Deep copy of mutable controller state (excludes PhrasePicker no-repeat state)."""
+
+    phase: Phase
+    node_idx: int
+    start_ts: float | None
+    last_question_ts: float | None
+    last_question_text: str
+    last_probe_type: ProbeType | None
+    consecutive_weak_or_non: int
+    shorten_next_node: bool
+    wrap_up_hint_used: bool
+    pending_confirm_end: bool
+    silence_stages_sent: set[SilenceStage]
+    states: dict[str, _NodeState]
+    turns_len: int
+    visited_nodes: set[str]
+
+
 class InterviewController:
     """Deterministic interview state machine over an ordered QuestionGraph."""
 
@@ -235,6 +260,193 @@ class InterviewController:
     @property
     def pending_confirm_end(self) -> bool:
         return self._pending_confirm_end
+
+    def snapshot(self) -> ControllerSnapshot:
+        """Capture mutable interview state for interruption rollback (excludes phrase picker)."""
+        return ControllerSnapshot(
+            phase=self._phase,
+            node_idx=self._node_idx,
+            start_ts=self._start_ts,
+            last_question_ts=self._last_question_ts,
+            last_question_text=self._last_question_text,
+            last_probe_type=self._last_probe_type,
+            consecutive_weak_or_non=self._consecutive_weak_or_non,
+            shorten_next_node=self._shorten_next_node,
+            wrap_up_hint_used=self._wrap_up_hint_used,
+            pending_confirm_end=self._pending_confirm_end,
+            silence_stages_sent=set(self._silence_stages_sent),
+            states=copy.deepcopy(self._states),
+            turns_len=len(self._turns),
+            visited_nodes=set(self._visited_nodes),
+        )
+
+    def restore(self, snap: ControllerSnapshot) -> None:
+        """Restore mutable interview state from snapshot, preserving PhrasePicker history."""
+        self._phase = snap.phase
+        self._node_idx = snap.node_idx
+        self._start_ts = snap.start_ts
+        self._last_question_ts = snap.last_question_ts
+        self._last_question_text = snap.last_question_text
+        self._last_probe_type = snap.last_probe_type
+        self._consecutive_weak_or_non = snap.consecutive_weak_or_non
+        self._shorten_next_node = snap.shorten_next_node
+        self._wrap_up_hint_used = snap.wrap_up_hint_used
+        self._pending_confirm_end = snap.pending_confirm_end
+        self._silence_stages_sent = set(snap.silence_stages_sent)
+        self._states = copy.deepcopy(snap.states)
+        del self._turns[snap.turns_len :]
+        self._visited_nodes = set(snap.visited_nodes)
+
+    def peek_coverage(self, text: str) -> float:
+        """Compute hypothetical cumulative coverage on the current node without mutating state."""
+        if not self._nodes or self._phase in ("closing", "done"):
+            return 0.0
+        node = self._current_node()
+        total = len(node.expected_signals)
+        if total == 0:
+            return 0.0
+        state = self._state(node)
+        sm = match_signals(text, node.expected_signals)
+        hits = state.hit_indexes | set(sm.hit_indexes)
+        return round(len(hits) / total, 4)
+
+    def apology_decision(self, now: float | None = None) -> Decision:
+        """Speak a neutral interruption apology without advancing interview state."""
+        ts = self._clock() if now is None else now
+        node = self._current_node() if self._nodes else None
+        return self._decision(
+            "apology",
+            [self._phrases.apology()],
+            node=node,
+            probe_type=self._last_probe_type,
+            reason="interrupt_apology",
+            now=ts,
+            tone="neutral",
+        )
+
+    def prefix_with_interrupt_apology(self, decision: Decision) -> Decision:
+        """Prepend a short apology line to a continuation decision's spoken/caption chunks."""
+        line = self._phrases.interrupt_prefix()
+        spk, cap = _format_chunks([line])
+        return decision.model_copy(
+            update={
+                "speak_chunks": [*spk, *decision.speak_chunks],
+                "caption_chunks": [*cap, *decision.caption_chunks],
+                "reason": f"continued_{decision.reason}",
+            }
+        )
+
+    def on_patience_event(
+        self,
+        stage: PatienceLadderStage,
+        merged_text: str = "",
+        now: float | None = None,
+    ) -> Decision | None:
+        """Handle patience ladder events: nudge1, nudge2, or move_on."""
+        ts = self._clock() if now is None else now
+        if self._phase in ("closing", "done") or not self._nodes:
+            return None
+        node = self._current_node()
+        if stage == "nudge1":
+            return self._decision(
+                "nudge",
+                [self._phrases.nudge()],
+                node=node,
+                probe_type=self._last_probe_type,
+                reason="patience_nudge1",
+                now=ts,
+                tone="neutral",
+            )
+        if stage == "nudge2":
+            return self._decision(
+                "nudge",
+                [self._phrases.nudge2()],
+                node=node,
+                probe_type=self._last_probe_type,
+                reason="patience_nudge2",
+                now=ts,
+                tone="neutral",
+            )
+        # move_on
+        lead = self._phrases.move_on()
+        info_count = count_informative_tokens(merged_text)
+        if info_count >= 8:
+            dec = self.on_answer(
+                merged_text,
+                now=ts,
+                force_answer_closed=True,
+                override_transition_prefix=lead,
+            )
+            if dec.kind in ("ask_probe", "support", "generic_followup"):
+                return dec.model_copy(
+                    update={
+                        "speak_chunks": [*_format_chunks([lead])[0], *dec.speak_chunks],
+                        "caption_chunks": [*_format_chunks([lead])[1], *dec.caption_chunks],
+                    }
+                )
+            return dec
+
+        # Thin/empty move_on: silence non-answer with move_on transition.
+        state = self._state(node)
+        state.turns += 1
+        state.dont_know_count += 1
+        self._consecutive_weak_or_non += 1
+        if self._consecutive_weak_or_non >= 2:
+            self._shorten_next_node = True
+        started_at = self._last_question_ts if self._last_question_ts is not None else ts
+        cov, _hit, _total = self._coverage_stats(node, state)
+        self._turns.append(
+            TurnRecord(
+                index=len(self._turns) + 1,
+                node_id=node.node_id,
+                intent="dont_know",
+                probe_type=self._last_probe_type,
+                coverage_after=cov,
+                hit_indexes=sorted(state.hit_indexes),
+                answer_word_count=len(merged_text.split()),
+                started_at=started_at,
+                ended_at=ts,
+                answer_text=merged_text,
+            )
+        )
+        if self._time_left_s(ts) <= 0:
+            return self._close_decision(
+                ts, reason="time_up", prefix=lead, tone="neutral", intent="dont_know"
+            )
+        max_probes, _cap_reason = self._effective_max_probes(node, ts)
+        if state.dont_know_count == 1 and state.probes_used < max_probes:
+            clarify_pick = self._next_unused_probe(node, state, "clarify")
+            if clarify_pick is not None:
+                p_idx, p_text = clarify_pick
+                sup = self._phrases.supportive() if not state.supportive_used else None
+                if sup is not None:
+                    state.supportive_used = True
+                state.used_probes.add(("clarify", p_idx))
+                state.probes_used += 1
+                state.probe_type_counts["clarify"] += 1
+                state.last_probe_type = "clarify"
+                self._last_probe_type = "clarify"
+                self._last_question_text = p_text
+                self._last_question_ts = ts
+                self._reset_silence()
+                chunks = [sup, lead, p_text] if sup else [lead, p_text]
+                return self._decision(
+                    "support" if sup else "ask_probe",
+                    chunks,
+                    node=node,
+                    probe_type="clarify",
+                    reason="patience_move_on_support",
+                    now=ts,
+                    tone="neutral",
+                    intent="dont_know",
+                )
+        return self._pivot_decision(
+            ts,
+            reason="patience_move_on_pivot",
+            prefix=lead,
+            positive=False,
+            intent="dont_know",
+        )
 
     def expected_signals_for(self, node_id: str | None) -> list[str]:
         """Return expected_signals text for a node_id (for local dev turn log only)."""
@@ -689,7 +901,15 @@ class InterviewController:
             flags=flags,
         )
 
-    def on_answer(self, text: str, now: float | None = None) -> Decision:
+    def on_answer(
+        self,
+        text: str,
+        now: float | None = None,
+        *,
+        force_answer_closed: bool = False,
+        override_transition_prefix: str | None = None,
+        allow_bare_repeat: bool = False,
+    ) -> Decision:
         """Classify candidate utterance, update coverage/state, and return next Decision."""
         ts = self._clock() if now is None else now
         if self._phase in ("closing", "done") or not self._nodes:
@@ -752,6 +972,10 @@ class InterviewController:
 
         state.turns += 1
         cls = classify_turn(text)
+        if allow_bare_repeat and is_bare_repeat(text):
+            cls = cls.model_copy(update={"intent": "repeat_request"})
+        if force_answer_closed:
+            cls = cls.model_copy(update={"intent": "answer", "answer_closed": True})
         intent = cls.intent
         flags = _flags_dict(cls)
 
@@ -976,7 +1200,8 @@ class InterviewController:
                 return self._pivot_decision(
                     ts,
                     reason="answer_closed_pivot",
-                    positive=strong_now,
+                    prefix=override_transition_prefix,
+                    positive=strong_now and override_transition_prefix is None,
                     intent=intent,
                     flags=flags,
                 )
@@ -996,6 +1221,7 @@ class InterviewController:
             return self._pivot_decision(
                 ts,
                 reason="answer_closed_pivot",
+                prefix=override_transition_prefix,
                 positive=False,
                 intent=intent,
                 flags=flags,

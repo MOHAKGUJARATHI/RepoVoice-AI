@@ -127,6 +127,11 @@ class TurnTimer:
         return _signed_diff_ms(self.end_of_speech, self.first_audio_sent)
 
     @property
+    def processing_ms(self) -> float | None:
+        """Return decision made to first audio frame sent duration in ms, or None."""
+        return _diff_ms(self.decision_done, self.first_audio_sent)
+
+    @property
     def turn_gap_ms(self) -> float | None:
         """Return last speech end to first audio sent duration in ms, or None."""
         return _signed_diff_ms(self.end_of_speech, self.first_audio_sent)
@@ -137,6 +142,7 @@ class TurnTimer:
             "type": "latency",
             "stt_ms": self.stt_ms,
             "decision_ms": self.decision_ms,
+            "processing_ms": self.processing_ms,
             "llm_ms": self.llm_ms,
             "llm_first_chunk_ms": self.llm_first_chunk_ms,
             "tts_ms": self.tts_ms,

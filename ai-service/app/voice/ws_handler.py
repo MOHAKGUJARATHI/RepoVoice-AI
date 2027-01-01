@@ -15,8 +15,19 @@ from pydantic import BaseModel, ValidationError
 
 from app.builder.schemas import QuestionGraph
 from app.config import Settings
-from app.interview.controller import Decision, InterviewController, load_interview_graph
-from app.interview.turn_taking import TurnAggregator, TurnPoll
+from app.interview.controller import (
+    ControllerSnapshot,
+    Decision,
+    InterviewController,
+    load_interview_graph,
+)
+from app.interview.intents import count_informative_tokens
+from app.interview.turn_taking import (
+    BARE_REPEAT_WINDOW_S,
+    PatienceStage,
+    TurnAggregator,
+    TurnPoll,
+)
 from app.providers import ChatMessage
 from app.voice.answer_kind import is_non_answer
 from app.voice.llm_client import LlmUnavailableError
@@ -293,6 +304,7 @@ async def _tts_consumer(
     dev_timing_debug: bool,
     tts_pipelining: bool,
     clock: Callable[[], float] | None = None,
+    on_first_audio: Callable[[float], None] | None = None,
 ) -> tuple[bool, bool]:
     """Send Speak+Flush (pipelined or sequential) and stream aligned PCM frames in FIFO order."""
     now_fn = clock if clock is not None else time.monotonic
@@ -470,7 +482,10 @@ async def _tts_consumer(
                                 send_lock,
                                 {"type": "status", "state": "speaking"},
                             )
-                            timer.mark_first_audio_sent(now_fn())
+                            first_ts = now_fn()
+                            timer.mark_first_audio_sent(first_ts)
+                            if on_first_audio is not None:
+                                on_first_audio(first_ts)
                             await _send_bytes_locked(websocket, send_lock, pcm_frame)
                             audio_frames_sent += 1
                             audio_bytes_sent += len(pcm_frame)
@@ -847,6 +862,7 @@ def _decision_state_payload(
     waiting_for: Literal["continuation", "answer"] | None = None,
     hold_ms: float | None = None,
     completeness: str | None = None,
+    patience_stage: PatienceStage = "none",
 ) -> dict[str, object]:
     return {
         "type": "interview_state",
@@ -865,16 +881,15 @@ def _decision_state_payload(
         "waiting_for": waiting_for,
         "hold_ms": hold_ms,
         "completeness": completeness,
+        "patience_stage": patience_stage,
     }
 
 
-SILENCE_REPEAT_DELAY_S = 12.0
-SILENCE_GIVE_UP_DELAY_S = 15.0
 PLAYBACK_END_FALLBACK_GRACE_S = 2.0
 
 
 class _EngineTurnCoordinator:
-    """Coordinates TurnAggregator deadlines, thinking acks, and silence escalation timers."""
+    """Coordinates TurnAggregator grace windows, patience ladder, and interruption rollback."""
 
     def __init__(
         self,
@@ -901,22 +916,24 @@ class _EngineTurnCoordinator:
             settings,
             clock=clock,
             pending_confirm_end_fn=lambda: controller.pending_confirm_end,
+            peek_coverage_fn=controller.peek_coverage,
         )
         self.agg_task: asyncio.Task[None] | None = None
-        self.silence_task: asyncio.Task[None] | None = None
         self.fallback_task: asyncio.Task[None] | None = None
         self.last_eos_ts: float | None = None
         self.last_decision: Decision | None = None
-        self.silence_armed = False
+        self.prev_snapshot: ControllerSnapshot | None = None
+        self.prev_merged_text: str = ""
+        self.prev_first_audio_ts: float | None = None
+        self.prev_interrupted_once: bool = False
+        self.apology_pending: bool = False
         self.closed = False
 
     def cancel_silence_timers(self) -> None:
-        self.silence_armed = False
-        for attr in ("silence_task", "fallback_task"):
-            task = getattr(self, attr)
-            setattr(self, attr, None)
-            if task is not None and not task.done():
-                task.cancel()
+        task = self.fallback_task
+        self.fallback_task = None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
 
     def cancel_agg_timer(self) -> None:
         task = self.agg_task
@@ -955,7 +972,7 @@ class _EngineTurnCoordinator:
         self.agg_task = asyncio.create_task(_wait_and_poll())
 
     def arm_playback_fallback(self, audio_bytes: int, sample_rate: int) -> None:
-        """Start silence timer within 2 s of estimated audio end if playback_ended never arrives."""
+        """Start patience ladder within 2 s of estimated audio end if playback_ended is missing."""
         self.cancel_silence_timers()
         if self.closed or self.controller.phase == "done":
             return
@@ -963,16 +980,15 @@ class _EngineTurnCoordinator:
             self.start_silence_escalation()
             return
         bytes_per_s = max(1, sample_rate * 2)
-        # By the time _run_engine_turn completes, audio frames have already been sent.
-        # Wait up to estimated PCM duration (16 kHz mono s16) + 2 s grace.
         est_s = float(audio_bytes) / bytes_per_s
         fallback_delay_s = min(PLAYBACK_END_FALLBACK_GRACE_S, est_s) + PLAYBACK_END_FALLBACK_GRACE_S
 
         async def _fallback() -> None:
             try:
                 await self.scheduler.sleep(fallback_delay_s)
-                if self.closed or self.silence_armed or self.aggregator.is_holding:
+                if self.closed or self.aggregator.is_holding:
                     return
+                self.fallback_task = None
                 self.start_silence_escalation()
             except asyncio.CancelledError:
                 return
@@ -980,56 +996,15 @@ class _EngineTurnCoordinator:
         self.fallback_task = asyncio.create_task(_fallback())
 
     def start_silence_escalation(self) -> None:
-        """Run nudge -> repeat -> give_up timers sequentially until candidate speaks."""
+        """Mark interviewer finished and schedule patience ladder (nudge1 -> nudge2 -> move_on)."""
         self.cancel_silence_timers()
-        if self.closed or self.controller.phase == "done":
+        if self.closed or self.controller.phase == "done" or self.aggregator.is_holding:
             return
-        self.silence_armed = True
-        nudge_delay = float(max(0, self.settings.interview_no_response_s))
-
-        async def _ladder() -> None:
-            try:
-                await self.scheduler.sleep(nudge_delay)
-                if self.closed or self.aggregator.is_holding:
-                    return
-                nudge_dec = self.controller.on_silence("nudge", now=self.clock())
-                if nudge_dec is not None:
-                    await self.launch_decision(
-                        nudge_dec,
-                        timer=TurnTimer(),
-                        rearm_silence=False,
-                        waiting_for="answer",
-                    )
-
-                await self.scheduler.sleep(SILENCE_REPEAT_DELAY_S)
-                if self.closed or self.aggregator.is_holding:
-                    return
-                rep_dec = self.controller.on_silence("repeat", now=self.clock())
-                if rep_dec is not None:
-                    await self.launch_decision(
-                        rep_dec,
-                        timer=TurnTimer(),
-                        rearm_silence=False,
-                        waiting_for="answer",
-                    )
-
-                await self.scheduler.sleep(SILENCE_GIVE_UP_DELAY_S)
-                if self.closed or self.aggregator.is_holding:
-                    return
-                give_dec = self.controller.on_silence("give_up", now=self.clock())
-                if give_dec is not None:
-                    await self.launch_decision(
-                        give_dec,
-                        timer=TurnTimer(),
-                        rearm_silence=True,
-                        waiting_for="answer",
-                        log_turn=True,
-                        fragments_count=0,
-                    )
-            except asyncio.CancelledError:
-                return
-
-        self.silence_task = asyncio.create_task(_ladder())
+        now = self.clock()
+        self.aggregator.note_interviewer_finished(now=now)
+        poll = self.aggregator.poll(now=now)
+        if poll.deadline is not None:
+            self._schedule_agg_poll(poll.deadline)
 
     def _record_dev_log(
         self,
@@ -1066,10 +1041,12 @@ class _EngineTurnCoordinator:
         waiting_for: Literal["continuation", "answer"] | None,
         hold_ms: float | None = None,
         completeness: str | None = None,
+        patience_stage: PatienceStage = "none",
         log_turn: bool = False,
         fragments_count: int = 1,
+        track_first_audio: bool = False,
     ) -> None:
-        if decision.kind not in ("ack_thinking", "nudge"):
+        if decision.kind not in ("ack_thinking", "nudge", "apology"):
             self.last_decision = decision
         await _cancel_active_turn(self.active_turn)
         self.active_turn.reset_for_new_turn()
@@ -1087,6 +1064,15 @@ class _EngineTurnCoordinator:
                 )
 
             log_cb = _write_log
+
+        first_audio_cb: Callable[[float], None] | None = None
+        if track_first_audio:
+
+            def _on_first_audio(ts: float) -> None:
+                self.prev_first_audio_ts = ts
+
+            first_audio_cb = _on_first_audio
+
         task = asyncio.create_task(
             _run_engine_turn(
                 websocket=self.websocket,
@@ -1101,30 +1087,70 @@ class _EngineTurnCoordinator:
                 waiting_for=waiting_for,
                 hold_ms=hold_ms,
                 completeness=completeness,
+                patience_stage=patience_stage,
                 coordinator=coordinator,
                 clock=self.clock,
                 on_turn_logged=log_cb,
+                on_first_audio=first_audio_cb,
             )
         )
         self.active_turn.task = task
 
-    async def _emit_waiting_state(self, poll: TurnPoll) -> None:
+    async def _emit_waiting_state(
+        self,
+        poll: TurnPoll,
+        *,
+        reason_override: str | None = None,
+    ) -> None:
         if self.last_decision is None:
             return
-        comp_kind = poll.completeness.kind if poll.completeness is not None else None
+        dec = (
+            self.last_decision.model_copy(update={"reason": reason_override})
+            if reason_override is not None
+            else self.last_decision
+        )
+        comp_kind = poll.assessment.kind if poll.assessment is not None else None
         await _send_json_locked(
             self.websocket,
             self.active_turn.send_lock,
             _decision_state_payload(
-                self.last_decision,
+                dec,
                 waiting_for="continuation",
                 hold_ms=poll.held_ms,
                 completeness=comp_kind,
+                patience_stage=poll.patience_stage,
             ),
         )
 
+    async def handle_barge_in(self) -> bool:
+        """Handle barge_in; returns True when the interrupted decision was rolled back."""
+        self.cancel_silence_timers()
+        self.cancel_agg_timer()
+        now = self.clock()
+        patience = self.settings.resolve_patience()
+        can_rollback = (
+            self.prev_snapshot is not None
+            and not self.prev_interrupted_once
+            and self.prev_first_audio_ts is not None
+            and (now - self.prev_first_audio_ts) <= patience.continuation_window_s + 1e-9
+        )
+        if can_rollback and self.prev_snapshot is not None:
+            self.controller.restore(self.prev_snapshot)
+            self.prev_interrupted_once = True
+            self.apology_pending = True
+            self.aggregator.reopen(self.prev_merged_text, now=now)
+            logger.info("ws_rollback_continuation session_id=%s", self.session_id)
+            poll = self.aggregator.poll(now=now)
+            await self._emit_waiting_state(poll, reason_override="rollback_continuation")
+            return True
+
+        self.apology_pending = False
+        self.aggregator.reset()
+        return False
+
     async def on_speech_start(self) -> None:
         self.cancel_silence_timers()
+        self.cancel_agg_timer()
         now = self.clock()
         self.aggregator.on_speech_start(now=now)
         if self.aggregator.is_holding:
@@ -1137,6 +1163,7 @@ class _EngineTurnCoordinator:
 
     async def on_interim(self) -> None:
         self.cancel_silence_timers()
+        self.cancel_agg_timer()
         now = self.clock()
         self.aggregator.on_interim(now=now)
         if self.aggregator.is_holding:
@@ -1151,6 +1178,27 @@ class _EngineTurnCoordinator:
         now = self.clock()
         self.last_eos_ts = eos_ts if eos_ts is not None else now
         self.aggregator.add_fragment(normalized_text, now=now)
+
+        # Short interruption after rollback ("wait I wasn't done") -> apologize & stay open.
+        if self.apology_pending and self.aggregator.is_reopened:
+            new_part = self.aggregator.new_text
+            if new_part and count_informative_tokens(new_part) <= 4:
+                self.apology_pending = False
+                apology_dec = self.controller.apology_decision(now=now)
+                self.aggregator.keep_open_after_apology(now=now)
+                await self.launch_decision(
+                    apology_dec,
+                    timer=TurnTimer(),
+                    rearm_silence=False,
+                    waiting_for="continuation",
+                    completeness="open",
+                    patience_stage="none",
+                )
+                poll_open = self.aggregator.poll(now=now)
+                if poll_open.deadline is not None:
+                    self._schedule_agg_poll(poll_open.deadline)
+                return
+
         await self.poll_and_dispatch()
 
     async def poll_and_dispatch(self) -> None:
@@ -1168,7 +1216,27 @@ class _EngineTurnCoordinator:
                 waiting_for="continuation",
                 hold_ms=poll.held_ms,
                 completeness="thinking",
+                patience_stage=poll.patience_stage,
             )
+
+        if poll.next_event in ("nudge1", "nudge2") and poll.state == "holding":
+            nudge_dec = self.controller.on_patience_event(
+                poll.next_event, poll.merged_text, now=now
+            )
+            if nudge_dec is not None:
+                await self.launch_decision(
+                    nudge_dec,
+                    timer=TurnTimer(),
+                    rearm_silence=False,
+                    waiting_for="continuation",
+                    hold_ms=poll.held_ms,
+                    completeness=(
+                        poll.assessment.kind if poll.assessment is not None else "open"
+                    ),
+                    patience_stage=poll.patience_stage,
+                )
+            self._schedule_agg_poll(poll.deadline)
+            return
 
         if poll.state == "holding":
             if not poll.ack_thinking:
@@ -1193,16 +1261,56 @@ class _EngineTurnCoordinator:
             {"type": "status", "state": "thinking"},
         )
 
-        if poll.timed_out_thinking:
-            decision = self.controller.on_silence("give_up", now=now)
+        if poll.next_event == "move_on":
+            self.apology_pending = False
+            decision = self.controller.on_patience_event("move_on", poll.merged_text, now=now)
             if decision is None:
                 return
-        else:
-            decision = self.controller.on_answer(poll.merged_text, now=now)
-        timer.mark_decision_done(self.clock())
+            timer.mark_decision_done(self.clock())
+            rearm = decision.kind not in ("close", "ack_thinking")
+            await self.launch_decision(
+                decision,
+                timer=timer,
+                rearm_silence=rearm,
+                waiting_for="answer" if rearm else None,
+                hold_ms=poll.held_ms,
+                completeness=(poll.assessment.kind if poll.assessment is not None else "open"),
+                patience_stage="move_on",
+                log_turn=True,
+                fragments_count=poll.fragments_count,
+            )
+            return
 
+        # Normal decision (or continuation after rollback with > 4 informative words).
+        was_apology_cont = self.apology_pending and poll.is_reopened
+        self.apology_pending = False
+        since_ended = self.aggregator.seconds_since_interviewer_ended(now)
+        allow_bare_rep = since_ended is not None and since_ended <= BARE_REPEAT_WINDOW_S
+
+        snap = self.controller.snapshot()
+        decision = self.controller.on_answer(
+            poll.merged_text,
+            now=now,
+            allow_bare_repeat=allow_bare_rep,
+        )
+        if was_apology_cont:
+            decision = self.controller.prefix_with_interrupt_apology(decision)
+        elif decision.kind not in ("repeat", "nudge", "ack_thinking", "apology"):
+            self.prev_snapshot = snap
+            self.prev_merged_text = poll.merged_text
+            self.prev_first_audio_ts = None
+            self.prev_interrupted_once = False
+
+        timer.mark_decision_done(self.clock())
         rearm = decision.kind not in ("close", "ack_thinking")
-        comp_kind = poll.completeness.kind if poll.completeness is not None else None
+        comp_kind = poll.assessment.kind if poll.assessment is not None else None
+        track_audio = (not was_apology_cont) and decision.kind not in (
+            "repeat",
+            "nudge",
+            "ack_thinking",
+            "apology",
+            "close",
+        )
         await self.launch_decision(
             decision,
             timer=timer,
@@ -1210,8 +1318,10 @@ class _EngineTurnCoordinator:
             waiting_for="answer" if rearm else None,
             hold_ms=poll.held_ms,
             completeness=comp_kind,
+            patience_stage="none",
             log_turn=True,
             fragments_count=poll.fragments_count,
+            track_first_audio=track_audio,
         )
 
 
@@ -1275,9 +1385,11 @@ async def _run_engine_turn(
     waiting_for: Literal["continuation", "answer"] | None = None,
     hold_ms: float | None = None,
     completeness: str | None = None,
+    patience_stage: PatienceStage = "none",
     coordinator: _EngineTurnCoordinator | None = None,
     clock: Callable[[], float] | None = None,
     on_turn_logged: Callable[[float | None], None] | None = None,
+    on_first_audio: Callable[[float], None] | None = None,
 ) -> None:
     """Speak deterministic controller decision chunks through existing TTS pipelining."""
     send_lock = active_turn.send_lock
@@ -1300,6 +1412,7 @@ async def _run_engine_turn(
             waiting_for=waiting_for,
             hold_ms=hold_ms,
             completeness=completeness,
+            patience_stage=patience_stage,
         ),
     )
 
@@ -1318,6 +1431,7 @@ async def _run_engine_turn(
                 dev_timing_debug=dev_timing_debug,
                 tts_pipelining=tts_pipelining,
                 clock=now_fn,
+                on_first_audio=on_first_audio,
             )
         )
 
@@ -1394,7 +1508,7 @@ async def _run_engine_turn(
                 "nodes_covered": controller.nodes_covered,
             },
         )
-    elif coordinator is not None and decision.kind not in ("ack_thinking", "nudge"):
+    elif coordinator is not None and decision.kind not in ("ack_thinking", "nudge", "apology"):
         sample_rate = tts_state.session.sample_rate if tts_state.session is not None else 16000
         coordinator.arm_playback_fallback(active_turn.audio_bytes_sent, sample_rate)
     await _send_json_locked(websocket, send_lock, {"type": "status", "state": "listening"})
@@ -1942,8 +2056,9 @@ async def handle_interview_ws(
                     await websocket.send_json({"type": "status", "state": "listening"})
                 elif client_msg.type == "barge_in":
                     logger.info("ws_barge_in session_id=%s", session_id)
+                    rolled_back = False
                     if coordinator is not None:
-                        await coordinator.cancel_all()
+                        rolled_back = await coordinator.handle_barge_in()
                     await _cancel_active_turn(active_turn)
                     if tts_state.session is not None:
                         with suppress(Exception):
@@ -1953,11 +2068,18 @@ async def handle_interview_ws(
                         active_turn.send_lock,
                         {"type": "audio_end"},
                     )
-                    await _send_json_locked(
-                        websocket,
-                        active_turn.send_lock,
-                        {"type": "status", "state": "listening"},
-                    )
+                    if not rolled_back:
+                        await _send_json_locked(
+                            websocket,
+                            active_turn.send_lock,
+                            {"type": "status", "state": "listening"},
+                        )
+                    else:
+                        await _send_json_locked(
+                            websocket,
+                            active_turn.send_lock,
+                            {"type": "status", "state": "listening"},
+                        )
                 elif client_msg.type == "end":
                     logger.info("ws_end session_id=%s", session_id)
                     if coordinator is not None:
