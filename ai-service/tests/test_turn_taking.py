@@ -26,7 +26,7 @@ from app.interview.turn_taking import (
         ("hmm", "thinking"),
         ("uh", "thinking"),
         ("um, let me think.", "thinking"),
-        # incomplete
+        # incomplete (no terminal punctuation, comma, or ellipsis)
         ("", "incomplete"),
         ("hi", "incomplete"),
         ("authcontroller.js handles logic", "incomplete"),
@@ -37,7 +37,14 @@ from app.interview.turn_taking import (
         ("I mean it checks the token, you know", "incomplete"),
         ("Basically we validate the body actually", "incomplete"),
         ("It runs middleware and then sort of", "incomplete"),
-        ("It validates the signature and.", "incomplete"),
+        ("we verify the token and then", "incomplete"),
+        ("so basically that", "incomplete"),
+        # terminal punctuation overrides connector last-word rule
+        ("My teammate did that.", "medium"),
+        ("I haven't worked on that.", "medium"),
+        ("That's all I have for now.", "medium"),
+        ("I use it for that.", "medium"),
+        ("It validates the signature and.", "medium"),
         ("Middleware checks the token before saving.", "medium"),
         # medium
         ("It verifies JWT with secret.", "medium"),
@@ -67,12 +74,60 @@ def test_assess_completeness_table(text: str, expected_kind: str) -> None:
     assert res.reason
 
 
+@pytest.mark.parametrize(
+    ("text", "pending_confirm_end"),
+    [
+        ("End the interview", False),
+        ("No, continue", True),
+        ("Yes end it", True),
+        ("Can you repeat that", False),
+        ("Let's move on", False),
+        ("I don't know", False),
+    ],
+)
+def test_aggregator_command_grace_800ms_and_resume_merge(
+    text: str,
+    pending_confirm_end: bool,
+) -> None:
+    s = Settings(
+        interview_grace_complete_ms=700,
+        interview_grace_medium_ms=1500,
+        interview_grace_incomplete_ms=3000,
+        interview_grace_command_ms=800,
+        interview_grace_thinking_ms=20000,
+    )
+    agg = TurnAggregator(s, clock=lambda: 0.0)
+    agg.add_fragment(text, now=0.0, pending_confirm_end=pending_confirm_end)
+    p0 = agg.poll(now=0.0)
+    assert p0.state == "holding"
+    assert p0.grace_ms == pytest.approx(800.0)
+    assert p0.deadline == pytest.approx(0.8)
+
+    # Not ready before 800 ms, ready at 800 ms
+    assert agg.poll(now=0.79).state == "holding"
+    ready = agg.poll(now=0.8)
+    assert ready.state == "ready"
+    assert ready.fragments_count == 1
+
+    # Resumed speech within 800 ms still cancels and merges
+    agg2 = TurnAggregator(s, clock=lambda: 0.0)
+    agg2.add_fragment(text, now=0.0, pending_confirm_end=pending_confirm_end)
+    agg2.on_speech_start(now=0.4)
+    assert agg2.poll(now=0.9).state == "holding"
+    agg2.add_fragment("actually let me explain the JWT middleware flow properly.", now=1.0)
+    merged_poll = agg2.poll(now=1.0)
+    assert merged_poll.state == "holding"
+    assert merged_poll.fragments_count == 2
+    assert text in merged_poll.merged_text
+
+
 def test_aggregator_merge_within_grace_and_no_double_ready() -> None:
     now = [0.0]
     s = Settings(
         interview_grace_complete_ms=700,
         interview_grace_medium_ms=1500,
         interview_grace_incomplete_ms=3000,
+        interview_grace_command_ms=800,
         interview_grace_thinking_ms=20000,
     )
     agg = TurnAggregator(s, clock=lambda: now[0])
@@ -109,6 +164,8 @@ def test_aggregator_merge_within_grace_and_no_double_ready() -> None:
         == "Requests enter Express routes and middleware verifies the JWT token in MongoDB."
     )
     assert ready.held_ms == pytest.approx(3900.0)
+    assert ready.grace_ms == pytest.approx(700.0)
+    assert ready.fragments_count == 2
     assert ready.timed_out_thinking is False
 
     # Subsequent polls return idle (no double ready)
@@ -120,6 +177,7 @@ def test_aggregator_thinking_ack_once_and_resume_vs_timeout() -> None:
         interview_grace_complete_ms=700,
         interview_grace_medium_ms=1500,
         interview_grace_incomplete_ms=3000,
+        interview_grace_command_ms=800,
         interview_grace_thinking_ms=20000,
     )
     agg = TurnAggregator(s, clock=lambda: 0.0)
@@ -128,6 +186,7 @@ def test_aggregator_thinking_ack_once_and_resume_vs_timeout() -> None:
     p0 = agg.poll(now=0.0)
     assert p0.state == "holding"
     assert p0.ack_thinking is True
+    assert p0.grace_ms == pytest.approx(20000.0)
     assert p0.deadline == pytest.approx(20.0)
 
     # Second poll does not re-emit ack_thinking

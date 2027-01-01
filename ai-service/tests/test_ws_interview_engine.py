@@ -1,7 +1,8 @@
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Callable
+import threading
+from collections.abc import AsyncIterator
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, Protocol, Self, cast
@@ -13,7 +14,6 @@ from pytest import LogCaptureFixture
 from starlette.testclient import WebSocketTestSession
 
 from app.config import Settings
-from app.voice import ws_handler as ws_handler_mod
 from app.voice.stt_stream import SttEvent, UtteranceComplete
 from app.voice.tts_stream import FlushBudget
 from app.voice.ws_auth import mint_ws_token
@@ -31,6 +31,61 @@ class _WsTestClient(Protocol):
         *,
         headers: dict[str, str] | None = None,
     ) -> AbstractContextManager[WebSocketTestSession]: ...
+
+
+class _FakeClockScheduler:
+    """Thread-safe deterministic clock + asyncio delay scheduler for TestClient WS tests."""
+
+    def __init__(self, start: float = 0.0) -> None:
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._now = start
+        self._waiters: list[tuple[float, asyncio.AbstractEventLoop, asyncio.Event]] = []
+
+    def now(self) -> float:
+        with self._lock:
+            return self._now
+
+    async def sleep(self, delay: float) -> None:
+        if delay <= 0:
+            await asyncio.sleep(0)
+            return
+        loop = asyncio.get_running_loop()
+        ev = asyncio.Event()
+        with self._cond:
+            target = self._now + delay
+            entry = (target, loop, ev)
+            self._waiters.append(entry)
+            self._cond.notify_all()
+        try:
+            await ev.wait()
+        finally:
+            with self._cond:
+                if entry in self._waiters:
+                    self._waiters.remove(entry)
+                self._cond.notify_all()
+
+    def wait_for_pending(self, expected_delay: float, timeout: float = 2.0) -> None:
+        with self._cond:
+            ok = self._cond.wait_for(
+                lambda: any(abs((w[0] - self._now) - expected_delay) < 1e-6 for w in self._waiters),
+                timeout=timeout,
+            )
+            assert ok, (
+                f"Timed out waiting for timer delay={expected_delay}s; "
+                f"pending={[round(w[0] - self._now, 3) for w in self._waiters]}"
+            )
+
+    def advance(self, delta_s: float) -> None:
+        with self._cond:
+            self._now += delta_s
+            due = [w for w in self._waiters if w[0] <= self._now + 1e-9]
+            for entry in due:
+                self._waiters.remove(entry)
+            for _target, loop, ev in due:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(ev.set)
+            self._cond.notify_all()
 
 
 class _FakeStt:
@@ -127,14 +182,15 @@ def _collect_until(
     return events
 
 
-def _fast_settings(**overrides: Any) -> Settings:
+def _default_settings(**overrides: Any) -> Settings:
     defaults: dict[str, Any] = {
         "service_token": SecretStr(TEST_SECRET),
         "client_origin": VALID_ORIGIN,
         "interview_graph_path": str(FIXTURE_GRAPH),
-        "interview_grace_complete_ms": 20,
-        "interview_grace_medium_ms": 40,
-        "interview_grace_incomplete_ms": 80,
+        "interview_grace_complete_ms": 700,
+        "interview_grace_medium_ms": 1500,
+        "interview_grace_incomplete_ms": 3000,
+        "interview_grace_command_ms": 800,
         "interview_grace_thinking_ms": 20000,
         "interview_no_response_s": 12,
     }
@@ -146,8 +202,7 @@ def _make_app(
     settings: Settings,
     stt: _FakeStt,
     tts: _FakeTts,
-    *,
-    clock: Callable[[], float] | None = None,
+    sched: _FakeClockScheduler,
 ) -> FastAPI:
     app = FastAPI()
     registry = SessionRegistry()
@@ -162,7 +217,8 @@ def _make_app(
             stt_factory=lambda: stt,
             llm_chain=None,
             tts_factory=lambda: tts,
-            clock=clock,
+            clock=sched.now,
+            scheduler=sched,
         )
 
     return app
@@ -172,10 +228,11 @@ def test_ws_engine_greeting_probes_state_end_and_clean_logs(
     caplog: LogCaptureFixture,
 ) -> None:
     """Engine speaks greeting+seed, emits state/grace_ms/turn_gap_ms, logs no text."""
-    settings = _fast_settings()
+    settings = _default_settings()
+    sched = _FakeClockScheduler()
     stt = _FakeStt()
     tts = _FakeTts()
-    client = cast(_WsTestClient, cast(object, TestClient(_make_app(settings, stt, tts))))
+    client = cast(_WsTestClient, cast(object, TestClient(_make_app(settings, stt, tts, sched))))
     token = mint_ws_token("eng-1", TEST_SECRET, ttl_seconds=60)
     secret_answer = (
         "Requests enter express routes, middleware verifies JWT, and we store in MongoDB."
@@ -203,6 +260,8 @@ def test_ws_engine_greeting_probes_state_end_and_clean_logs(
         assert st_hold["waiting_for"] == "continuation"
         assert st_hold["completeness"] == "complete"
 
+        sched.wait_for_pending(0.7)
+        sched.advance(0.7)
         t1_events = _collect_until(ws, "status", stop_state="listening")
         st1 = next(e for e in t1_events if e.get("type") == "interview_state")
         assert st1["node_id"] == "overview"
@@ -211,30 +270,26 @@ def test_ws_engine_greeting_probes_state_end_and_clean_logs(
         assert st1["probe_state"] in ("trade_off", "scale", "edge_case")
         lat1 = next(e for e in t1_events if e.get("type") == "latency")
         assert lat1["decision_ms"] is not None
-        assert lat1["grace_ms"] is not None
-        assert lat1["turn_gap_ms"] is not None
+        assert lat1["grace_ms"] == 700.0
+        assert lat1["turn_gap_ms"] == 700.0
 
-        # Client sends early "end" -> closing line + interview_end
         ws.send_json({"type": "end"})
         end_events = _collect_until(ws, "interview_end")
         end_msg = next(e for e in end_events if e.get("type") == "interview_end")
         assert end_msg["turns"] == 1
         assert end_msg["nodes_covered"] == 1
 
-    # Logs must NEVER contain answer text or question text!
     assert secret_answer not in caplog.text
     assert "Sample Task API" not in caplog.text
 
 
 def test_ws_engine_pause_merges_two_fragments_into_one_answer() -> None:
-    """Two fragments within incomplete grace merge into ONE controller answer turn."""
-    settings = _fast_settings(
-        interview_grace_complete_ms=20,
-        interview_grace_incomplete_ms=250,
-    )
+    """Two fragments separated by 1.8 s pause merge into ONE answer via fake clock."""
+    settings = _default_settings()
+    sched = _FakeClockScheduler()
     stt = _FakeStt()
     tts = _FakeTts()
-    client = cast(_WsTestClient, cast(object, TestClient(_make_app(settings, stt, tts))))
+    client = cast(_WsTestClient, cast(object, TestClient(_make_app(settings, stt, tts, sched))))
     token = mint_ws_token("eng-merge", TEST_SECRET, ttl_seconds=60)
 
     with client.websocket_connect(
@@ -244,21 +299,33 @@ def test_ws_engine_pause_merges_two_fragments_into_one_answer() -> None:
         ws.send_json({"type": "start"})
         _collect_until(ws, "status", stop_state="listening")
 
-        # Fragment 1 (incomplete) -> holds
+        # Fragment 1 (incomplete -> 3.0 s grace)
         stt.emit(UtteranceComplete(text="Requests enter Express routes and", source="finalize"))
         ev1 = _collect_until(ws, "interview_state")
         st1 = next(e for e in ev1 if e.get("type") == "interview_state")
         assert st1["waiting_for"] == "continuation"
         assert st1["completeness"] == "incomplete"
 
-        # Candidate resumes with speech_start and Fragment 2 (completes the answer)
+        # Wait 1.8 s (still well inside 3.0 s incomplete grace), then resume
+        sched.wait_for_pending(3.0)
+        sched.advance(1.8)
         ws.send_json({"type": "speech_start"})
+        _collect_until(ws, "interview_state")
+
+        # Fragment 2 completes the sentence (-> 0.7 s complete grace)
         stt.emit(
             UtteranceComplete(
                 text="middleware verifies JWT before saving tasks in MongoDB.",
                 source="finalize",
             )
         )
+        ev2 = _collect_until(ws, "interview_state")
+        st2 = next(e for e in ev2 if e.get("type") == "interview_state")
+        assert st2["waiting_for"] == "continuation"
+        assert st2["completeness"] == "complete"
+
+        sched.wait_for_pending(0.7)
+        sched.advance(0.7)
         t_events = _collect_until(ws, "status", stop_state="listening")
         states = [e for e in t_events if e.get("type") == "interview_state"]
         answer_states = [s for s in states if s.get("waiting_for") == "answer"]
@@ -274,13 +341,11 @@ def test_ws_engine_pause_merges_two_fragments_into_one_answer() -> None:
 
 def test_ws_engine_thinking_ack_once_and_confirm_end_flow() -> None:
     """Thinking emits ack_thinking once and keeps holding; finish_request confirms."""
-    settings = _fast_settings(
-        interview_grace_complete_ms=20,
-        interview_grace_thinking_ms=5000,
-    )
+    settings = _default_settings()
+    sched = _FakeClockScheduler()
     stt = _FakeStt()
     tts = _FakeTts()
-    client = cast(_WsTestClient, cast(object, TestClient(_make_app(settings, stt, tts))))
+    client = cast(_WsTestClient, cast(object, TestClient(_make_app(settings, stt, tts, sched))))
     token = mint_ws_token("eng-think", TEST_SECRET, ttl_seconds=60)
 
     with client.websocket_connect(
@@ -290,7 +355,7 @@ def test_ws_engine_thinking_ack_once_and_confirm_end_flow() -> None:
         ws.send_json({"type": "start"})
         _collect_until(ws, "status", stop_state="listening")
 
-        # Thinking cue -> one ack_thinking, keeps holding
+        # Thinking cue -> one ack_thinking, keeps holding (20 s grace)
         stt.emit(UtteranceComplete(text="let me think", source="finalize"))
         ack_events = _collect_until(ws, "interview_state", stop_reason="ack_thinking")
         ack_st = next(e for e in ack_events if e.get("reason") == "ack_thinking")
@@ -302,25 +367,30 @@ def test_ws_engine_thinking_ack_once_and_confirm_end_flow() -> None:
         st2_events = _collect_until(ws, "interview_state")
         assert not any(e.get("reason") == "ack_thinking" for e in st2_events)
 
-        # Resume with explicit finish_request -> confirm_end
+        # Resume with explicit finish_request -> 800 ms command grace -> confirm_end
         stt.emit(UtteranceComplete(text="end the interview", source="finalize"))
+        _collect_until(ws, "interview_state")
+        sched.wait_for_pending(0.8)
+        sched.advance(0.8)
         ce_events = _collect_until(ws, "interview_state", stop_reason="confirm_end")
         assert any(e.get("reason") == "confirm_end" for e in ce_events)
 
-        # Confirm with yes -> interview_end
+        # Confirm with yes -> 800 ms command grace -> interview_end
         stt.emit(UtteranceComplete(text="yes end it", source="finalize"))
+        _collect_until(ws, "interview_state")
+        sched.wait_for_pending(0.8)
+        sched.advance(0.8)
         end_events = _collect_until(ws, "interview_end")
         assert any(e.get("type") == "interview_end" for e in end_events)
 
 
-def test_ws_engine_silence_escalation_stages(monkeypatch: Any) -> None:
-    """Silence escalation fires nudge -> repeat -> give_up after playback_ended."""
-    monkeypatch.setattr(ws_handler_mod, "SILENCE_REPEAT_DELAY_S", 0.02)
-    monkeypatch.setattr(ws_handler_mod, "SILENCE_GIVE_UP_DELAY_S", 0.02)
-    settings = _fast_settings(interview_no_response_s=0)
+def test_ws_engine_silence_escalation_stages() -> None:
+    """Silence escalation fires nudge (+12s) -> repeat (+12s) -> give_up (+15s)."""
+    settings = _default_settings(interview_no_response_s=12)
+    sched = _FakeClockScheduler()
     stt = _FakeStt()
     tts = _FakeTts()
-    client = cast(_WsTestClient, cast(object, TestClient(_make_app(settings, stt, tts))))
+    client = cast(_WsTestClient, cast(object, TestClient(_make_app(settings, stt, tts, sched))))
     token = mint_ws_token("eng-sil", TEST_SECRET, ttl_seconds=60)
 
     with client.websocket_connect(
@@ -331,10 +401,18 @@ def test_ws_engine_silence_escalation_stages(monkeypatch: Any) -> None:
         _collect_until(ws, "status", stop_state="listening")
 
         ws.send_json({"type": "playback_ended"})
+        sched.wait_for_pending(12.0)
+        sched.advance(12.0)
         nudge_ev = _collect_until(ws, "interview_state", stop_reason="silence_nudge")
         assert any(e.get("reason") == "silence_nudge" for e in nudge_ev)
+
+        sched.wait_for_pending(12.0)
+        sched.advance(12.0)
         rep_ev = _collect_until(ws, "interview_state", stop_reason="silence_repeat")
         assert any(e.get("reason") == "silence_repeat" for e in rep_ev)
+
+        sched.wait_for_pending(15.0)
+        sched.advance(15.0)
         give_ev = _collect_until(ws, "interview_state", stop_reason="silence_give_up_support")
         assert any(e.get("reason") == "silence_give_up_support" for e in give_ev)
 
@@ -346,9 +424,10 @@ def test_ws_engine_invalid_graph_falls_back_to_legacy(caplog: LogCaptureFixture)
         client_origin=VALID_ORIGIN,
         interview_graph_path="/nonexistent/graph.json",
     )
+    sched = _FakeClockScheduler()
     stt = _FakeStt()
     tts = _FakeTts()
-    client = cast(_WsTestClient, cast(object, TestClient(_make_app(settings, stt, tts))))
+    client = cast(_WsTestClient, cast(object, TestClient(_make_app(settings, stt, tts, sched))))
     token = mint_ws_token("eng-fb", TEST_SECRET, ttl_seconds=60)
 
     caplog.set_level(logging.WARNING)
@@ -366,11 +445,12 @@ def test_ws_engine_invalid_graph_falls_back_to_legacy(caplog: LogCaptureFixture)
 
 def test_ws_engine_barge_in_cancels_timers_and_keeps_question_asked() -> None:
     """Barge-in clears TTS, cancels pending timers, and keeps the interrupted probe counted."""
-    settings = _fast_settings(interview_grace_complete_ms=20)
+    settings = _default_settings()
+    sched = _FakeClockScheduler()
     stt = _FakeStt()
     hold = asyncio.Event()
     tts = _FakeTts(hold_event=hold)
-    client = cast(_WsTestClient, cast(object, TestClient(_make_app(settings, stt, tts))))
+    client = cast(_WsTestClient, cast(object, TestClient(_make_app(settings, stt, tts, sched))))
     token = mint_ws_token("eng-bi", TEST_SECRET, ttl_seconds=60)
 
     with client.websocket_connect(
@@ -393,6 +473,9 @@ def test_ws_engine_barge_in_cancels_timers_and_keeps_question_asked() -> None:
                 source="finalize",
             )
         )
+        _collect_until(ws, "interview_state")
+        sched.wait_for_pending(0.7)
+        sched.advance(0.7)
         t1_events = _collect_until(ws, "interview_state", stop_reason="strong_deepen")
         st1 = next(e for e in t1_events if e.get("reason") == "strong_deepen")
         assert st1["probes_used"] == 1
@@ -404,14 +487,18 @@ def test_ws_engine_turn_log_off_vs_on(
     monkeypatch: Any,
     caplog: LogCaptureFixture,
 ) -> None:
-    """Dev turn log writes JSONL only when INTERVIEW_TURN_LOG=true and never logs answer text."""
+    """Dev turn log writes enriched JSONL only when INTERVIEW_TURN_LOG=true."""
     monkeypatch.chdir(tmp_path)
     secret_ans = "Unique canary answer about Express routes verifying JWT and MongoDB tasks."
 
-    s_off = _fast_settings(interview_turn_log=False)
+    sched_off = _FakeClockScheduler()
+    s_off = _default_settings(interview_turn_log=False)
     stt_off = _FakeStt()
     tts_off = _FakeTts()
-    c_off = cast(_WsTestClient, cast(object, TestClient(_make_app(s_off, stt_off, tts_off))))
+    c_off = cast(
+        _WsTestClient,
+        cast(object, TestClient(_make_app(s_off, stt_off, tts_off, sched_off))),
+    )
     with c_off.websocket_connect(
         f"/ws/interview/log-off?token={mint_ws_token('log-off', TEST_SECRET, 60)}",
         headers={"Origin": VALID_ORIGIN},
@@ -419,15 +506,22 @@ def test_ws_engine_turn_log_off_vs_on(
         ws.send_json({"type": "start"})
         _collect_until(ws, "status", stop_state="listening")
         stt_off.emit(UtteranceComplete(text=secret_ans, source="finalize"))
+        _collect_until(ws, "interview_state")
+        sched_off.wait_for_pending(0.7)
+        sched_off.advance(0.7)
         _collect_until(ws, "status", stop_state="listening")
     assert not (tmp_path / "probe_results").exists()
 
     caplog.clear()
     caplog.set_level(logging.INFO)
-    s_on = _fast_settings(interview_turn_log=True)
+    sched_on = _FakeClockScheduler()
+    s_on = _default_settings(interview_turn_log=True)
     stt_on = _FakeStt()
     tts_on = _FakeTts()
-    c_on = cast(_WsTestClient, cast(object, TestClient(_make_app(s_on, stt_on, tts_on))))
+    c_on = cast(
+        _WsTestClient,
+        cast(object, TestClient(_make_app(s_on, stt_on, tts_on, sched_on))),
+    )
     with c_on.websocket_connect(
         f"/ws/interview/log-on?token={mint_ws_token('log-on', TEST_SECRET, 60)}",
         headers={"Origin": VALID_ORIGIN},
@@ -435,6 +529,9 @@ def test_ws_engine_turn_log_off_vs_on(
         ws.send_json({"type": "start"})
         _collect_until(ws, "status", stop_state="listening")
         stt_on.emit(UtteranceComplete(text=secret_ans, source="finalize"))
+        _collect_until(ws, "interview_state")
+        sched_on.wait_for_pending(0.7)
+        sched_on.advance(0.7)
         _collect_until(ws, "status", stop_state="listening")
 
     logs = list((tmp_path / "probe_results").glob("interview_log_*.jsonl"))
@@ -446,5 +543,11 @@ def test_ws_engine_turn_log_off_vs_on(
     assert rec["node_id"] == "overview"
     assert rec["answer_text"] == secret_ans
     assert rec["tone"] == "positive"
+    assert rec["completeness"] == "complete"
+    assert rec["grace_ms"] == 700.0
+    assert rec["fragments_count"] == 1
+    assert rec["turn_gap_ms"] == 700.0
+    assert rec["answered_cov"] == 1.0
+    assert isinstance(rec["flags"], dict)
     assert len(rec["expected_signals"]) == 3
     assert secret_ans not in caplog.text

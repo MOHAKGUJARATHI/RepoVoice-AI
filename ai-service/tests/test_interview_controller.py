@@ -202,10 +202,16 @@ def test_dont_know_ladder_and_wrap_up_hint_once() -> None:
     d3 = ctrl.on_answer("no clue")
     assert d3.kind == "support"
 
-    # 4th consecutive dont_know -> pivot includes one-time wrap_up_hint
+    # 4th consecutive dont_know -> wrap_up_hint REPLACES transition phrase (no stacking)
     d4 = ctrl.on_answer("my teammate did that")
     assert d4.kind == "pivot"
-    assert any(hint in d4.caption_chunks for hint in WRAP_UP_HINT_POOL)
+    assert d4.caption_chunks[0] in WRAP_UP_HINT_POOL
+    assert len(d4.caption_chunks) == 2
+    for trans in NEUTRAL_TRANSITION_POOL:
+        assert trans not in d4.caption_chunks[0]
+    assert d4.answered_cov == 0.0
+    assert d4.answered_hits == 0
+    assert d4.answered_total == 3
     assert d4.node_id == "code-rate-limit"
 
 
@@ -241,6 +247,10 @@ def test_thin_answer_generic_followup_and_hedged_and_answer_closed() -> None:
     assert dc.kind == "pivot"
     assert dc.reason == "answer_closed_pivot"
     assert dc.tone == "positive"
+    assert dc.answered_cov == 1.0
+    assert dc.answered_hits == 3
+    assert dc.answered_total == 3
+    assert dc.coverage == 0.0
 
     # answer_closed with weak coverage -> at most unused clarify
     ctrl_cw = InterviewController(g, s, clock=lambda: 0.0, rng=random.Random(4))
