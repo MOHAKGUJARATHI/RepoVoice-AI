@@ -1,6 +1,6 @@
 import pytest
 
-from app.interview.intents import TurnIntent, classify_turn, is_no_like, is_yes_like
+from app.interview.intents import TurnIntent, classify_turn, is_bare_repeat, is_no_like, is_yes_like
 
 
 @pytest.mark.parametrize(
@@ -13,6 +13,22 @@ from app.interview.intents import TurnIntent, classify_turn, is_no_like, is_yes_
         ("Sorry?", "repeat_request"),
         ("Pardon", "repeat_request"),
         ("Pardon me?", "repeat_request"),
+        ("sorry i didn't hear you", "repeat_request"),
+        ("i didn't hear you well", "repeat_request"),
+        ("i couldn't hear you", "repeat_request"),
+        ("i can't hear you", "repeat_request"),
+        ("i didn't catch that", "repeat_request"),
+        ("i didn't get that", "repeat_request"),
+        ("could you please repeat", "repeat_request"),
+        ("can you please repeat that", "repeat_request"),
+        ("can you repeat the question", "repeat_request"),
+        ("what was the question", "repeat_request"),
+        ("what did you say", "repeat_request"),
+        ("your voice is breaking", "repeat_request"),
+        ("you are cutting out", "repeat_request"),
+        ("audio is not clear", "repeat_request"),
+        ("can you speak louder", "repeat_request"),
+        ("can you speak slowly", "repeat_request"),
         # clarify_request
         ("What do you mean by that?", "clarify_request"),
         ("Can you rephrase that question?", "clarify_request"),
@@ -104,6 +120,9 @@ from app.interview.intents import TurnIntent, classify_turn, is_no_like, is_yes_
         ("We skip invalid requests in the handler before writing to MongoDB.", "answer"),
         ("That's all the metadata we store inside the user document in MongoDB.", "answer"),
         ("We stop the server cleanly after finishing all pending requests.", "answer"),
+        ("i didn't get the token from the cookie", "answer"),
+        ("we repeat the request on failure", "answer"),
+        ("sorry for the delay in the response", "answer"),
     ],
 )
 def test_classify_turn_positives_and_negatives(text: str, expected: TurnIntent) -> None:
@@ -142,3 +161,8 @@ def test_classify_turn_flags() -> None:
     assert is_no_like("not yet") is True
     assert is_no_like("keep going") is True
     assert is_no_like("yes") is False
+
+    assert is_bare_repeat("sorry") is True
+    assert is_bare_repeat("what?") is True
+    assert is_bare_repeat("huh") is True
+    assert is_bare_repeat("sorry for the delay in response") is False

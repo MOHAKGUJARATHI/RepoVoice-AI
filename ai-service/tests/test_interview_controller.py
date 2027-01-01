@@ -7,9 +7,13 @@ from app.config import Settings
 from app.interview.controller import InterviewController, load_interview_graph
 from app.interview.phrases import (
     ACK_THINKING_POOL,
+    APOLOGY_POOL,
     CONFIRM_END_POOL,
     GENERIC_FOLLOWUP_POOL,
+    INTERRUPT_PREFIX_POOL,
+    MOVE_ON_POOL,
     NEUTRAL_TRANSITION_POOL,
+    NUDGE2_POOL,
     NUDGE_POOL,
     PRAISE_WORDS,
     SILENCE_REPEAT_PREFIX_POOL,
@@ -47,6 +51,10 @@ def test_phrases_no_immediate_repeat_tone_and_greeting() -> None:
         picker.wrap_up_hint,
         picker.generic_followup,
         picker.nudge,
+        picker.nudge2,
+        picker.move_on,
+        picker.apology,
+        picker.interrupt_prefix,
         picker.silence_repeat_prefix,
     ):
         prev = fn()
@@ -63,6 +71,10 @@ def test_phrases_no_immediate_repeat_tone_and_greeting() -> None:
         WRAP_UP_HINT_POOL,
         GENERIC_FOLLOWUP_POOL,
         NUDGE_POOL,
+        NUDGE2_POOL,
+        MOVE_ON_POOL,
+        APOLOGY_POOL,
+        INTERRUPT_PREFIX_POOL,
         SILENCE_REPEAT_PREFIX_POOL,
     ):
         for line in pool:
@@ -322,3 +334,38 @@ def test_load_interview_graph_errors(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert load_interview_graph(str(empty)) == (None, "graph_empty")
+
+
+def test_snapshot_restore_preserves_phrase_picker_and_rolls_back_turn() -> None:
+    g = _load_sample()
+    s = Settings(interview_max_minutes=10, interview_max_probes_per_node=3)
+    ctrl = InterviewController(g, s, clock=lambda: 0.0, rng=random.Random(11))
+    ctrl.on_start(now=0.0)
+
+    ap1 = ctrl.apology_decision(now=1.0).caption_chunks[0]
+    snap = ctrl.snapshot()
+    d1 = ctrl.on_answer(
+        "Requests enter Express routes, verify JWT tokens, and save tasks in MongoDB.",
+        now=5.0,
+    )
+    assert d1.probes_used == 1
+    assert len(ctrl.turns) == 1
+
+    # Roll back: turns, probes, and coverage revert; PhrasePicker does NOT revert.
+    ctrl.restore(snap)
+    assert len(ctrl.turns) == 0
+    assert ctrl.peek_coverage("") == 0.0
+    ap2 = ctrl.apology_decision(now=6.0).caption_chunks[0]
+    assert ap2 != ap1
+
+    # Patience move_on with 8+ informative tokens treats as answer_closed answer.
+    mo = ctrl.on_patience_event(
+        "move_on",
+        "Express routes handle requests, auth middleware verifies JWT tokens, "
+        "and tasks persist inside MongoDB.",
+        now=20.0,
+    )
+    assert mo is not None
+    assert mo.kind == "pivot"
+    assert mo.answered_cov == 1.0
+    assert mo.caption_chunks[0] in MOVE_ON_POOL

@@ -1,0 +1,22 @@
+[
+  { "say": "sorry i didn't hear you", "gap_s": 1.0 },
+  { "say": "i didn't hear you well", "gap_s": 1.0 },
+  { "say": "i couldn't hear you", "gap_s": 1.0 },
+  { "say": "i can't hear you", "gap_s": 1.0 },
+  { "say": "i didn't catch that", "gap_s": 1.0 },
+  { "say": "i didn't get that", "gap_s": 1.0 },
+  { "say": "could you please repeat", "gap_s": 1.0 },
+  { "say": "can you please repeat that", "gap_s": 1.0 },
+  { "say": "can you repeat the question", "gap_s": 1.0 },
+  { "say": "say that again", "gap_s": 1.0 },
+  { "say": "come again", "gap_s": 1.0 },
+  { "say": "pardon", "gap_s": 1.0 },
+  { "say": "sorry?", "gap_s": 1.0 },
+  { "say": "what was the question", "gap_s": 1.0 },
+  { "say": "what did you say", "gap_s": 1.0 },
+  { "say": "your voice is breaking", "gap_s": 1.0 },
+  { "say": "you are cutting out", "gap_s": 1.0 },
+  { "say": "audio is not clear", "gap_s": 1.0 },
+  { "say": "can you speak louder", "gap_s": 1.0 },
+  { "say": "can you speak slowly", "gap_s": 1.0 }
+]

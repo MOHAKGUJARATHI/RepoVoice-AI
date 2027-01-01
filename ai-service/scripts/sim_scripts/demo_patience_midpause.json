@@ -1,0 +1,8 @@
+[
+  {
+    "fragments": [
+      { "say": "Requests enter Express routes and", "pause_s": 2.4 },
+      { "say": "middleware verifies JWT before storing tasks in MongoDB.", "pause_s": 0.0 }
+    ]
+  }
+]

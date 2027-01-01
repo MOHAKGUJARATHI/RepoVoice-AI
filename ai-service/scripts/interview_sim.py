@@ -1,4 +1,4 @@
-"""Text-only deterministic interview simulator with fake clock and turn-taking."""
+"""Text-only deterministic interview simulator with patience ladder and interruption recovery."""
 
 from __future__ import annotations
 
@@ -15,16 +15,13 @@ if str(_AI_SERVICE_ROOT) not in sys.path:
 
 from app.config import Settings, get_settings  # noqa: E402
 from app.interview.controller import (  # noqa: E402
+    ControllerSnapshot,
     Decision,
     InterviewController,
-    SilenceStage,
     load_interview_graph,
 )
-from app.interview.intents import classify_turn  # noqa: E402
-from app.interview.turn_taking import TurnAggregator  # noqa: E402
-
-SILENCE_REPEAT_DELAY_S = 12.0
-SILENCE_GIVE_UP_DELAY_S = 15.0
+from app.interview.intents import classify_turn, count_informative_tokens  # noqa: E402
+from app.interview.turn_taking import BARE_REPEAT_WINDOW_S, TurnAggregator  # noqa: E402
 
 
 def _format_flags(flags: dict[str, bool]) -> str:
@@ -36,14 +33,17 @@ def _print_decision(
     label: str,
     dec: Decision,
     *,
-    completeness: str | None = None,
+    kind_label: str | None = None,
+    stage: str | None = None,
     hold_ms: float | None = None,
     intent: str | None = None,
     flags: dict[str, bool] | None = None,
 ) -> None:
     extras: list[str] = []
-    if completeness is not None:
-        extras.append(f"comp={completeness}")
+    if kind_label is not None:
+        extras.append(f"assess={kind_label}")
+    if stage is not None:
+        extras.append(f"stage={stage}")
     if hold_ms is not None:
         extras.append(f"hold={hold_ms:.0f}ms")
     if intent is not None:
@@ -70,92 +70,160 @@ def _print_decision(
     print(f"  AI: {' '.join(dec.caption_chunks)}")
 
 
-def _drain_turn(
-    ctrl: InterviewController,
-    agg: TurnAggregator,
-    now_box: list[float],
-    turn_idx: int,
-    step_end_ts: float,
-    *,
-    last_fragment_label: str,
-) -> None:
-    _ = last_fragment_label
-    while agg.is_holding:
-        poll = agg.poll(now=now_box[0])
-        if poll.ack_thinking:
-            ack = ctrl.ack_thinking(now=now_box[0])
-            _print_decision(
-                f"turn {turn_idx}:ack",
-                ack,
-                completeness="thinking",
-                hold_ms=poll.held_ms,
-                intent="thinking",
-            )
-        if poll.state == "ready":
-            comp_str = poll.completeness.kind if poll.completeness is not None else "-"
-            if poll.timed_out_thinking:
-                dec = ctrl.on_silence("give_up", now=now_box[0])
-                if dec is not None:
-                    _print_decision(
-                        f"turn {turn_idx}",
-                        dec,
-                        completeness=comp_str,
-                        hold_ms=poll.held_ms,
-                        intent=dec.intent,
-                        flags=dec.flags,
-                    )
-            else:
-                cls = classify_turn(poll.merged_text)
-                print(f"  Merged: {poll.merged_text}")
-                dec = ctrl.on_answer(poll.merged_text, now=now_box[0])
+class _SimRunner:
+    def __init__(self, ctrl: InterviewController, settings: Settings) -> None:
+        self.ctrl = ctrl
+        self.settings = settings
+        self.now = 0.0
+        self.agg = TurnAggregator(
+            settings,
+            clock=lambda: self.now,
+            pending_confirm_end_fn=lambda: ctrl.pending_confirm_end,
+            peek_coverage_fn=ctrl.peek_coverage,
+        )
+        self.prev_snap: ControllerSnapshot | None = None
+        self.prev_merged: str = ""
+        self.prev_started_at: float | None = None
+        self.prev_interrupted_once = False
+        self.apology_pending = False
+        self.turn_idx = 0
+
+    def advance_until(self, limit_ts: float) -> None:
+        while self.ctrl.phase != "done":
+            poll = self.agg.poll(now=self.now)
+            if poll.state == "idle":
+                break
+            if poll.ack_thinking:
+                ack = self.ctrl.ack_thinking(now=self.now)
                 _print_decision(
-                    f"turn {turn_idx}",
-                    dec,
-                    completeness=comp_str,
+                    f"turn {self.turn_idx}:ack",
+                    ack,
+                    kind_label="thinking",
+                    stage=poll.patience_stage,
                     hold_ms=poll.held_ms,
-                    intent=cls.intent,
-                    flags={
-                        "hedged": cls.hedged,
-                        "answer_closed": cls.answer_closed,
-                        "thin": cls.thin,
-                        "technical": cls.technical,
-                    },
+                    intent="thinking",
                 )
-            break
-        if poll.deadline is None or poll.deadline > step_end_ts:
-            break
-        now_box[0] = poll.deadline
+            if poll.next_event in ("nudge1", "nudge2") and poll.state == "holding":
+                ev = poll.next_event
+                dec = self.ctrl.on_patience_event(ev, poll.merged_text, now=self.now)
+                if dec is not None:
+                    print(f"  [t={self.now:.1f}s ladder -> {ev}]")
+                    _print_decision(
+                        f"turn {self.turn_idx}:{ev}",
+                        dec,
+                        kind_label=(poll.assessment.kind if poll.assessment else "open"),
+                        stage=ev,
+                        hold_ms=poll.held_ms,
+                    )
+            elif poll.state == "ready":
+                self._dispatch(poll)
+                break
+            if poll.deadline is None or poll.deadline > limit_ts + 1e-9:
+                break
+            self.now = poll.deadline
 
+    def _dispatch(self, poll_obj: object) -> None:
+        from app.interview.turn_taking import TurnPoll
 
-def _run_silence(
-    ctrl: InterviewController,
-    settings: Settings,
-    now_box: list[float],
-    silence_s: float,
-    turn_idx: int,
-) -> None:
-    start_ts = now_box[0]
-    t_nudge = float(max(0, settings.interview_no_response_s))
-    t_repeat = t_nudge + SILENCE_REPEAT_DELAY_S
-    t_give_up = t_repeat + SILENCE_GIVE_UP_DELAY_S
-    stages: tuple[tuple[float, SilenceStage], ...] = (
-        (t_nudge, "nudge"),
-        (t_repeat, "repeat"),
-        (t_give_up, "give_up"),
-    )
-    for offset, stage in stages:
-        if silence_s >= offset:
-            now_box[0] = start_ts + offset
-            dec = ctrl.on_silence(stage, now=now_box[0])
+        poll = cast(TurnPoll, poll_obj)
+        kind_label = poll.assessment.kind if poll.assessment else "-"
+        if poll.next_event == "move_on":
+            self.apology_pending = False
+            dec = self.ctrl.on_patience_event("move_on", poll.merged_text, now=self.now)
             if dec is not None:
-                print(f"\n  [silence +{offset:.0f}s -> {stage}]")
+                print(f"  [t={self.now:.1f}s ladder -> move_on]")
+                if poll.merged_text:
+                    print(f"  Merged: {poll.merged_text}")
                 _print_decision(
-                    f"turn {turn_idx}:{stage}",
+                    f"turn {self.turn_idx}:move_on",
                     dec,
+                    kind_label=kind_label,
+                    stage="move_on",
+                    hold_ms=poll.held_ms,
                     intent=dec.intent,
                     flags=dec.flags,
                 )
-    now_box[0] = max(now_box[0], start_ts + silence_s)
+                if dec.kind != "close":
+                    self.agg.note_interviewer_finished(now=self.now)
+            return
+
+        was_cont = self.apology_pending and poll.is_reopened
+        self.apology_pending = False
+        since = self.agg.seconds_since_interviewer_ended(self.now)
+        allow_bare = since is not None and since <= BARE_REPEAT_WINDOW_S
+        snap = self.ctrl.snapshot()
+        cls = classify_turn(poll.merged_text)
+        print(f"  Merged: {poll.merged_text}")
+        dec = self.ctrl.on_answer(
+            poll.merged_text,
+            now=self.now,
+            allow_bare_repeat=allow_bare,
+        )
+        if was_cont:
+            dec = self.ctrl.prefix_with_interrupt_apology(dec)
+        elif dec.kind not in ("repeat", "nudge", "ack_thinking", "apology"):
+            self.prev_snap = snap
+            self.prev_merged = poll.merged_text
+            self.prev_started_at = self.now
+            self.prev_interrupted_once = False
+        _print_decision(
+            f"turn {self.turn_idx}",
+            dec,
+            kind_label=kind_label,
+            stage=poll.patience_stage,
+            hold_ms=poll.held_ms,
+            intent=("repeat_request" if allow_bare and dec.kind == "repeat" else cls.intent),
+            flags=dec.flags,
+        )
+        if dec.kind != "close":
+            self.agg.note_interviewer_finished(now=self.now)
+
+    def handle_barge_in(self, after_s: float) -> None:
+        self.now += max(0.0, after_s)
+        patience = self.settings.resolve_patience()
+        can_rb = (
+            self.prev_snap is not None
+            and not self.prev_interrupted_once
+            and self.prev_started_at is not None
+            and (self.now - self.prev_started_at) <= patience.continuation_window_s + 1e-9
+        )
+        if can_rb and self.prev_snap is not None:
+            print(
+                f"  [t={self.now:.1f}s barge_in -> ROLLBACK continuation "
+                f"(within {patience.continuation_window_s:.1f}s)]"
+            )
+            self.ctrl.restore(self.prev_snap)
+            self.prev_interrupted_once = True
+            self.apology_pending = True
+            self.agg.reopen(self.prev_merged, now=self.now)
+        else:
+            print(f"  [t={self.now:.1f}s barge_in -> NORMAL (no rollback)]")
+            self.apology_pending = False
+            self.agg.reset()
+
+    def handle_fragment(self, text: str, pause_s: float, *, final: bool) -> None:
+        print(f"  You: {text}")
+        self.agg.add_fragment(text, now=self.now)
+        if self.apology_pending and self.agg.is_reopened:
+            new_part = self.agg.new_text
+            if new_part and count_informative_tokens(new_part) <= 4:
+                self.apology_pending = False
+                ap = self.ctrl.apology_decision(now=self.now)
+                self.agg.keep_open_after_apology(now=self.now)
+                _print_decision(
+                    f"turn {self.turn_idx}:apology",
+                    ap,
+                    kind_label="open",
+                    stage="none",
+                )
+                target = self.now + (30.0 if final else pause_s)
+                self.advance_until(target)
+                self.now = max(self.now, target)
+                return
+        target = self.now + (30.0 if final else pause_s)
+        self.advance_until(target)
+        if not final:
+            self.now = max(self.now, target)
 
 
 def _run_script(ctrl: InterviewController, settings: Settings, script_path: Path) -> int:
@@ -164,16 +232,11 @@ def _run_script(ctrl: InterviewController, settings: Settings, script_path: Path
         print("error: script JSON must be a list of objects")
         return 1
 
-    now_box = [0.0]
-    agg = TurnAggregator(
-        settings,
-        clock=lambda: now_box[0],
-        pending_confirm_end_fn=lambda: ctrl.pending_confirm_end,
-    )
-    start_dec = ctrl.on_start(now=now_box[0])
+    runner = _SimRunner(ctrl, settings)
+    start_dec = ctrl.on_start(now=runner.now)
     _print_decision("start", start_dec)
+    runner.agg.note_interviewer_finished(now=runner.now)
 
-    turn_idx = 0
     for entry in cast(list[object], raw):
         if ctrl.phase == "done":
             break
@@ -181,62 +244,55 @@ def _run_script(ctrl: InterviewController, settings: Settings, script_path: Path
             continue
         item = cast(dict[str, object], entry)
 
+        if "barge_in_after_s" in item:
+            val = item["barge_in_after_s"]
+            after_s = float(val) if isinstance(val, (int, float)) else 0.0
+            runner.handle_barge_in(after_s)
+            if "say" in item:
+                say = str(item["say"])
+                final = bool(item.get("final", True))
+                pause_val = item.get("pause_s", 0.0)
+                pause_s = float(pause_val) if isinstance(pause_val, (int, float)) else 0.0
+                runner.handle_fragment(say, pause_s, final=final)
+            continue
+
         if "silence_s" in item:
-            turn_idx += 1
-            silence_val = item["silence_s"]
-            silence_s = float(silence_val) if isinstance(silence_val, (int, float)) else 0.0
-            _run_silence(ctrl, settings, now_box, silence_s, turn_idx)
+            runner.turn_idx += 1
+            val = item["silence_s"]
+            silence_s = float(val) if isinstance(val, (int, float)) else 0.0
+            print(f"\n  [silence {silence_s:.1f}s]")
+            if not runner.agg.is_holding and not runner.agg.is_ladder_active:
+                runner.agg.note_interviewer_finished(now=runner.now)
+            end_ts = runner.now + silence_s
+            runner.advance_until(end_ts)
+            runner.now = max(runner.now, end_ts)
             continue
 
         if "fragments" in item and isinstance(item["fragments"], list):
-            turn_idx += 1
+            runner.turn_idx += 1
             print("")
             frags = cast(list[dict[str, object]], item["fragments"])
             for f_idx, frag in enumerate(frags):
                 say = str(frag.get("say", ""))
                 pause_val = frag.get("pause_s", 0.0)
                 pause_s = float(pause_val) if isinstance(pause_val, (int, float)) else 0.0
-                print(f"  You (frag {f_idx + 1}): {say}")
-                agg.add_fragment(say, now=now_box[0])
-                poll_now = agg.poll(now=now_box[0])
-                if poll_now.ack_thinking:
-                    ack = ctrl.ack_thinking(now=now_box[0])
-                    _print_decision(
-                        f"turn {turn_idx}:ack",
-                        ack,
-                        completeness="thinking",
-                        hold_ms=poll_now.held_ms,
-                        intent="thinking",
-                    )
-                if f_idx + 1 < len(frags):
-                    target = now_box[0] + pause_s
-                    _drain_turn(ctrl, agg, now_box, turn_idx, target, last_fragment_label=say)
-                    now_box[0] = max(now_box[0], target)
-                else:
-                    # Finalize remaining hold after last fragment.
-                    _drain_turn(
-                        ctrl,
-                        agg,
-                        now_box,
-                        turn_idx,
-                        now_box[0] + 60.0,
-                        last_fragment_label=say,
-                    )
+                is_last = f_idx + 1 == len(frags)
+                hold_open = bool(frag.get("hold_open", False))
+                runner.handle_fragment(say, pause_s, final=is_last and not hold_open)
             continue
 
-        # Simple {"say": "...", "gap_s": N}
-        turn_idx += 1
+        runner.turn_idx += 1
         gap_val = item.get("gap_s", 0.0)
         gap_s = float(gap_val) if isinstance(gap_val, (int, float)) else 0.0
-        now_box[0] += max(0.0, gap_s)
+        runner.now += max(0.0, gap_s)
         say = str(item.get("say", ""))
-        print(f"\n  You: {say}")
-        agg.add_fragment(say, now=now_box[0])
-        _drain_turn(ctrl, agg, now_box, turn_idx, now_box[0] + 60.0, last_fragment_label=say)
+        print(f"\n  You (t={runner.now:.1f}s): {say}")
+        runner.agg.add_fragment(say, now=runner.now)
+        runner.advance_until(runner.now + 30.0)
 
     print(
         f"\nsummary: turns={len(ctrl.turns)} nodes_covered={ctrl.nodes_covered} "
-        f"elapsed_s={now_box[0]:.1f}"
+        f"elapsed_s={runner.now:.1f} patience={settings.resolve_patience().name}"
     )
     return 0
 
@@ -253,17 +309,7 @@ def _run_interactive(ctrl: InterviewController) -> int:
         idx += 1
         cls = classify_turn(say)
         dec = ctrl.on_answer(say)
-        _print_decision(
-            f"turn {idx}",
-            dec,
-            intent=cls.intent,
-            flags={
-                "hedged": cls.hedged,
-                "answer_closed": cls.answer_closed,
-                "thin": cls.thin,
-                "technical": cls.technical,
-            },
-        )
+        _print_decision(f"turn {idx}", dec, intent=cls.intent, flags=dec.flags)
     print(f"\nsummary: turns={len(ctrl.turns)} nodes_covered={ctrl.nodes_covered}")
     return 0
 
