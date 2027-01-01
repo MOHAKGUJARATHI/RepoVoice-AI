@@ -29,6 +29,8 @@ def test_turn_timer_computes_all_stages_in_ms() -> None:
         "opener_ms": 775.0,
         "first_question_audio_ms": None,
         "total_ms": 1125.0,
+        "grace_ms": None,
+        "turn_gap_ms": 1125.0,
     }
 
 
@@ -52,6 +54,8 @@ def test_turn_timer_missing_marks_return_none() -> None:
         "opener_ms": None,
         "first_question_audio_ms": None,
         "total_ms": None,
+        "grace_ms": None,
+        "turn_gap_ms": None,
     }
 
     loopback_timer = TurnTimer()

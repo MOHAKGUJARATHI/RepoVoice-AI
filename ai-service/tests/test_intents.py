@@ -1,6 +1,6 @@
 import pytest
 
-from app.interview.intents import TurnIntent, classify_turn
+from app.interview.intents import TurnIntent, classify_turn, is_no_like, is_yes_like
 
 
 @pytest.mark.parametrize(
@@ -23,17 +23,83 @@ from app.interview.intents import TurnIntent, classify_turn
         ("Next question please", "skip_request"),
         ("skip", "skip_request"),
         ("I'd rather not answer this question.", "skip_request"),
-        # finish_request
-        ("End the interview", "finish_request"),
-        ("I'd like to stop now.", "finish_request"),
-        ("That's all", "finish_request"),
-        # non_answer
-        ("", "non_answer"),
-        ("yes", "non_answer"),
-        ("I don't know much about that topic.", "non_answer"),
-        ("I'm not sure how that works in practice.", "non_answer"),
+        # finish_request (strict explicit interview ending only)
+        ("end the interview", "finish_request"),
+        ("stop the interview", "finish_request"),
+        ("finish the interview", "finish_request"),
+        ("i want to end", "finish_request"),
+        ("i want to stop", "finish_request"),
+        ("i'd like to stop", "finish_request"),
+        ("i would like to end", "finish_request"),
+        ("let's end here", "finish_request"),
+        ("let's end this", "finish_request"),
+        ("let's stop here", "finish_request"),
+        ("let's stop this", "finish_request"),
+        ("i quit", "finish_request"),
+        ("i want to leave", "finish_request"),
+        # dont_know (English + Indian-English phrasings)
+        ("I don't know.", "dont_know"),
+        ("I do not know", "dont_know"),
+        ("no idea", "dont_know"),
+        ("not sure", "dont_know"),
+        ("I'm not sure", "dont_know"),
+        ("I am not sure", "dont_know"),
+        ("no clue", "dont_know"),
+        ("I forgot", "dont_know"),
+        ("I don't remember", "dont_know"),
+        ("I can't recall", "dont_know"),
+        ("I don't recall", "dont_know"),
+        ("I haven't worked on that", "dont_know"),
+        ("I haven't worked on this", "dont_know"),
+        ("I have not worked on that", "dont_know"),
+        ("I didn't work on that", "dont_know"),
+        ("not aware", "dont_know"),
+        ("I'm not aware", "dont_know"),
+        ("I don't have idea", "dont_know"),
+        ("I don't have much idea", "dont_know"),
+        ("not very familiar", "dont_know"),
+        ("not familiar with that", "dont_know"),
+        ("I never used that", "dont_know"),
+        ("I never did that", "dont_know"),
+        ("I never implemented that", "dont_know"),
+        ("my teammate did that", "dont_know"),
+        ("someone else did that", "dont_know"),
+        ("I didn't implement that", "dont_know"),
+        ("I didn't implement this", "dont_know"),
+        ("can't say", "dont_know"),
+        # thinking
+        ("let me think", "thinking"),
+        ("give me a second", "thinking"),
+        ("hold on", "thinking"),
+        ("umm", "thinking"),
+        ("hmm", "thinking"),
+        ("uh", "thinking"),
+        # ack_only (including standalone answer_closed phrases)
+        ("", "ack_only"),
+        ("yes", "ack_only"),
+        ("no", "ack_only"),
+        ("yeah", "ack_only"),
+        ("okay", "ack_only"),
+        ("ok", "ack_only"),
+        ("right", "ack_only"),
+        ("sure", "ack_only"),
+        ("maybe", "ack_only"),
+        ("not really", "ack_only"),
+        ("i am done", "ack_only"),
+        ("i'm done", "ack_only"),
+        ("that's all", "ack_only"),
+        ("that's it", "ack_only"),
+        ("that's all i know", "ack_only"),
+        ("nothing more", "ack_only"),
+        ("done", "ack_only"),
+        # short substantive technical answers MUST be answer (not ack/dont_know)
+        ("authcontroller.js handles the logic", "answer"),
+        ("it uses JWT", "answer"),
+        # hedged answer with real content MUST be answer
+        ("i think it checks the token but i'm not sure about the rest", "answer"),
         # tricky negatives MUST classify as answer
         ("I use a repeat loop to retry failed requests with exponential backoff.", "answer"),
+        ("I repeat the loop until the queue is empty.", "answer"),
         ("I pass the token to the middleware so every protected route checks it.", "answer"),
         ("We skip invalid requests in the handler before writing to MongoDB.", "answer"),
         ("That's all the metadata we store inside the user document in MongoDB.", "answer"),
@@ -41,4 +107,38 @@ from app.interview.intents import TurnIntent, classify_turn
     ],
 )
 def test_classify_turn_positives_and_negatives(text: str, expected: TurnIntent) -> None:
-    assert classify_turn(text) == expected
+    assert classify_turn(text).intent == expected
+
+
+def test_classify_turn_flags() -> None:
+    thin_tech = classify_turn("authcontroller.js handles the logic")
+    assert thin_tech.intent == "answer"
+    assert thin_tech.thin is True
+    assert thin_tech.technical is True
+    assert thin_tech.answer_closed is False
+
+    hedged = classify_turn("i think it checks the token but i'm not sure about the rest")
+    assert hedged.intent == "answer"
+    assert hedged.hedged is True
+
+    closed_only = classify_turn("I am done")
+    assert closed_only.intent == "ack_only"
+    assert closed_only.answer_closed is True
+
+    closed_answer = classify_turn(
+        "Express routes call authMiddleware to verify JWT and save tasks. That's all I know."
+    )
+    assert closed_answer.intent == "answer"
+    assert closed_answer.answer_closed is True
+    assert closed_answer.technical is True
+
+    assert is_yes_like("yes end it") is True
+    assert is_yes_like("yeah") is True
+    assert is_yes_like("sure") is True
+    assert is_yes_like("go ahead") is True
+    assert is_yes_like("no continue") is False
+
+    assert is_no_like("no, continue") is True
+    assert is_no_like("not yet") is True
+    assert is_no_like("keep going") is True
+    assert is_no_like("yes") is False

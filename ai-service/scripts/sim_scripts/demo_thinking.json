@@ -1,0 +1,8 @@
+[
+  {
+    "fragments": [
+      { "say": "Let me think", "pause_s": 6.0 },
+      { "say": "Requests go through Express routes, verify JWT tokens, and save tasks in MongoDB.", "pause_s": 0.0 }
+    ]
+  }
+]

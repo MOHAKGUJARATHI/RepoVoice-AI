@@ -6,8 +6,14 @@ from app.builder.schemas import QuestionGraph
 from app.config import Settings
 from app.interview.controller import InterviewController, load_interview_graph
 from app.interview.phrases import (
+    ACK_THINKING_POOL,
+    CONFIRM_END_POOL,
+    GENERIC_FOLLOWUP_POOL,
     NEUTRAL_TRANSITION_POOL,
+    NUDGE_POOL,
     PRAISE_WORDS,
+    SILENCE_REPEAT_PREFIX_POOL,
+    WRAP_UP_HINT_POOL,
     PhrasePicker,
     closing,
     greeting,
@@ -36,6 +42,12 @@ def test_phrases_no_immediate_repeat_tone_and_greeting() -> None:
         lambda: picker.transition(positive=False),
         picker.repeat_prefix,
         picker.skip_ack,
+        picker.ack_thinking,
+        picker.confirm_end,
+        picker.wrap_up_hint,
+        picker.generic_followup,
+        picker.nudge,
+        picker.silence_repeat_prefix,
     ):
         prev = fn()
         for _ in range(15):
@@ -44,8 +56,18 @@ def test_phrases_no_immediate_repeat_tone_and_greeting() -> None:
             assert "..." not in cur
             prev = cur
 
-    for line in NEUTRAL_TRANSITION_POOL:
-        assert not _contains_praise(line)
+    for pool in (
+        NEUTRAL_TRANSITION_POOL,
+        ACK_THINKING_POOL,
+        CONFIRM_END_POOL,
+        WRAP_UP_HINT_POOL,
+        GENERIC_FOLLOWUP_POOL,
+        NUDGE_POOL,
+        SILENCE_REPEAT_PREFIX_POOL,
+    ):
+        for line in pool:
+            assert not _contains_praise(line)
+
     assert greeting("Sample Task API") == (
         "Hi, thanks for joining. Let's start with your Sample Task API."
     )
@@ -98,8 +120,11 @@ def test_weak_policy_never_escalates_and_two_weak_shorten_next_node() -> None:
     assert d1.probe_type == "clarify"
     assert d1.tone == "neutral"
 
-    # 2nd consecutive weak answer -> neutral pivot (NO praise!), supportive lead, shorten next node
-    d2 = ctrl.on_answer("We also updated navbar font sizes and mobile padding.")
+    # 2nd consecutive weak (non-thin) answer -> neutral pivot (NO praise!), shorten next node
+    d2 = ctrl.on_answer(
+        "We also updated navbar font sizes, mobile padding, header colors, "
+        "footer layout, sidebar icons, button shadows, and page margins."
+    )
     assert d2.kind == "pivot"
     assert d2.node_id == "code-auth-guard"
     assert d2.tone == "neutral"
@@ -118,61 +143,135 @@ def test_weak_policy_never_escalates_and_two_weak_shorten_next_node() -> None:
     assert not _contains_praise(d4.speak_chunks[0])
 
 
-def test_controller_non_answer_neutral_tone_repeat_skip_finish_and_signals_low() -> None:
+def test_confirm_end_flow_yes_no_and_answer_fallthrough() -> None:
+    g = _load_sample()
+    s = Settings(interview_max_minutes=10, interview_max_probes_per_node=3)
+    ctrl = InterviewController(g, s, clock=lambda: 0.0, rng=random.Random(3))
+    ctrl.on_start()
+
+    c1 = ctrl.on_answer("End the interview")
+    assert c1.kind == "confirm_end"
+    assert c1.tone == "neutral"
+    assert ctrl.pending_confirm_end is True
+
+    # Declining repeats current question
+    decl = ctrl.on_answer("no, continue")
+    assert decl.kind == "repeat"
+    assert decl.reason == "confirm_end_declined"
+    assert ctrl.pending_confirm_end is False
+
+    # Answering normally after confirm_end falls through as an answer
+    ctrl.on_answer("stop the interview")
+    ans = ctrl.on_answer(
+        "Requests enter Express routes, verify JWT tokens, and store tasks in MongoDB."
+    )
+    assert ans.kind == "ask_probe"
+    assert ans.tone == "positive"
+
+    # Confirming closes cleanly
+    c2 = ctrl.on_answer("end the interview")
+    assert c2.kind == "confirm_end"
+    fin = ctrl.on_answer("yes end it")
+    assert fin.kind == "close"
+    assert fin.reason == "user_finish_confirmed"
+    assert fin.tone == "neutral"
+
+
+def test_dont_know_ladder_and_wrap_up_hint_once() -> None:
     g = _load_sample()
     s = Settings(interview_max_minutes=10, interview_max_probes_per_node=3)
     ctrl = InterviewController(g, s, clock=lambda: 0.0, rng=random.Random(2))
     ctrl.on_start()
 
-    # repeat_request consumes NO probe
-    rep = ctrl.on_answer("Can you repeat that please?")
-    assert rep.kind == "repeat"
-    assert rep.probes_used == 0
-    assert rep.tone == "neutral"
-
-    # first non_answer -> supportive + clarify
-    sup = ctrl.on_answer("I don't know much about that overall flow.")
+    # 1st dont_know on node -> supportive + clarify
+    sup = ctrl.on_answer("I don't know.")
     assert sup.kind == "support"
     assert sup.probe_type == "clarify"
     assert sup.tone == "neutral"
     assert len(sup.speak_chunks) == 2
 
-    # second non_answer on same node -> neutral pivot with NO praise word
-    piv = ctrl.on_answer("I'm still not sure how that works.")
+    # 2nd dont_know on node -> neutral pivot (2 consecutive -> next node shortened)
+    piv = ctrl.on_answer("not aware")
     assert piv.kind == "pivot"
+    assert piv.reason == "dont_know_pivot"
     assert piv.node_id == "code-auth-guard"
     assert piv.tone == "neutral"
     assert not _contains_praise(piv.speak_chunks[0])
 
-    # clarify_request uses unused clarify probe and counts as probe
-    cl = ctrl.on_answer("What do you mean by that question?")
-    assert cl.kind == "ask_probe"
-    assert cl.probe_type == "clarify"
-    assert cl.probes_used == 1
+    # 3rd consecutive dont_know on node 2 -> supportive + clarify
+    d3 = ctrl.on_answer("no clue")
+    assert d3.kind == "support"
 
-    # skip_request -> neutral skip ack + pivot to code-rate-limit (signals_low=True)
-    sk = ctrl.on_answer("Let's move on to the next question.")
-    assert sk.kind == "skip"
-    assert sk.tone == "neutral"
-    assert not _contains_praise(sk.speak_chunks[0])
-    assert sk.node_id == "code-rate-limit"
+    # 4th consecutive dont_know -> pivot includes one-time wrap_up_hint
+    d4 = ctrl.on_answer("my teammate did that")
+    assert d4.kind == "pivot"
+    assert any(hint in d4.caption_chunks for hint in WRAP_UP_HINT_POOL)
+    assert d4.node_id == "code-rate-limit"
 
-    # code-rate-limit has signals_low=True -> max 1 probe, then closes on last node!
-    p1 = ctrl.on_answer("It checks saved request count against quota and returns 429 error.")
-    assert p1.kind == "ask_probe"
-    assert p1.probes_used == 1
-    end = ctrl.on_answer("We would move counters into Redis for multi-instance limits.")
-    assert end.kind == "close"
-    assert end.phase == "done"
-    assert "last_node" in end.reason
 
-    # finish_request closes immediately
-    ctrl2 = InterviewController(g, s, clock=lambda: 0.0, rng=random.Random(3))
-    ctrl2.on_start()
-    fin = ctrl2.on_answer("End the interview")
-    assert fin.kind == "close"
-    assert fin.reason == "user_finish"
-    assert fin.tone == "neutral"
+def test_thin_answer_generic_followup_and_hedged_and_answer_closed() -> None:
+    g = _load_sample()
+    s = Settings(interview_max_minutes=10, interview_max_probes_per_node=3)
+
+    # Overview has 1 clarify probe; 1st thin weak answer uses it, 2nd triggers generic_followup
+    ctrl = InterviewController(g, s, clock=lambda: 0.0, rng=random.Random(4))
+    ctrl.on_start()
+    d1 = ctrl.on_answer("authcontroller.js handles the logic")
+    assert d1.kind == "ask_probe"
+    assert d1.probe_type == "clarify"
+    d2 = ctrl.on_answer("router.js calls handler")
+    assert d2.kind == "generic_followup"
+    assert d2.reason == "thin_generic_followup"
+    assert d2.tone == "neutral"
+    assert d2.caption_chunks[0] in GENERIC_FOLLOWUP_POOL
+
+    # Hedged weak answer -> supportive + clarify
+    ctrl_h = InterviewController(g, s, clock=lambda: 0.0, rng=random.Random(4))
+    ctrl_h.on_start()
+    dh = ctrl_h.on_answer("I think maybe it does something on the frontend settings page.")
+    assert dh.kind == "support"
+    assert dh.reason == "hedged_weak_clarify"
+
+    # answer_closed with strong coverage -> positive pivot, NO deepening probe
+    ctrl_c = InterviewController(g, s, clock=lambda: 0.0, rng=random.Random(4))
+    ctrl_c.on_start()
+    dc = ctrl_c.on_answer(
+        "Requests enter Express routes, verify JWT tokens, and save tasks in MongoDB. I am done."
+    )
+    assert dc.kind == "pivot"
+    assert dc.reason == "answer_closed_pivot"
+    assert dc.tone == "positive"
+
+    # answer_closed with weak coverage -> at most unused clarify
+    ctrl_cw = InterviewController(g, s, clock=lambda: 0.0, rng=random.Random(4))
+    ctrl_cw.on_start()
+    dcw = ctrl_cw.on_answer("I adjusted navbar spacing. I am done.")
+    assert dcw.kind == "ask_probe"
+    assert dcw.reason == "answer_closed_clarify"
+    assert dcw.tone == "neutral"
+
+
+def test_on_silence_stages_once_per_question() -> None:
+    g = _load_sample()
+    s = Settings(interview_max_minutes=10, interview_max_probes_per_node=3)
+    ctrl = InterviewController(g, s, clock=lambda: 0.0, rng=random.Random(6))
+    ctrl.on_start()
+
+    nudge = ctrl.on_silence("nudge", now=12.0)
+    assert nudge is not None and nudge.kind == "nudge" and nudge.tone == "neutral"
+    assert nudge.caption_chunks[0] in NUDGE_POOL
+    assert ctrl.on_silence("nudge", now=13.0) is None
+
+    rep = ctrl.on_silence("repeat", now=24.0)
+    assert rep is not None and rep.kind == "repeat" and rep.reason == "silence_repeat"
+    assert rep.caption_chunks[0] in SILENCE_REPEAT_PREFIX_POOL
+    assert ctrl.on_silence("repeat", now=25.0) is None
+
+    give = ctrl.on_silence("give_up", now=39.0)
+    assert give is not None and give.kind == "support" and give.reason == "silence_give_up_support"
+    # New question resets silence stages so nudge can fire again
+    nudge2 = ctrl.on_silence("nudge", now=51.0)
+    assert nudge2 is not None and nudge2.kind == "nudge"
 
 
 def test_controller_time_compression_and_time_up() -> None:
