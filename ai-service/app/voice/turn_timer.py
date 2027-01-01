@@ -39,6 +39,7 @@ class TurnTimer:
 
     end_of_speech: float | None = None
     stt_final: float | None = None
+    decision_done: float | None = None
     llm_first_token: float | None = None
     llm_first_chunk: float | None = None
     tts_first_chunk_sent: float | None = None
@@ -53,6 +54,10 @@ class TurnTimer:
     def mark_stt_final(self, ts: float | None = None) -> None:
         """Record monotonic timestamp when STT final transcript arrives."""
         self.stt_final = time.monotonic() if ts is None else ts
+
+    def mark_decision_done(self, ts: float | None = None) -> None:
+        """Record monotonic timestamp when deterministic Probe Controller decides."""
+        self.decision_done = time.monotonic() if ts is None else ts
 
     def mark_llm_first_token(self, ts: float | None = None) -> None:
         """Record monotonic timestamp when first LLM token arrives."""
@@ -82,6 +87,11 @@ class TurnTimer:
     def stt_ms(self) -> float | None:
         """Return signed, unclamped (stt_final - end_of_speech) in ms, or None."""
         return _signed_diff_ms(self.end_of_speech, self.stt_final)
+
+    @property
+    def decision_ms(self) -> float | None:
+        """Return stt_final to deterministic controller decision duration in ms, or None."""
+        return _diff_ms(self.stt_final, self.decision_done)
 
     @property
     def llm_ms(self) -> float | None:
@@ -120,6 +130,7 @@ class TurnTimer:
         return {
             "type": "latency",
             "stt_ms": self.stt_ms,
+            "decision_ms": self.decision_ms,
             "llm_ms": self.llm_ms,
             "llm_first_chunk_ms": self.llm_first_chunk_ms,
             "tts_ms": self.tts_ms,

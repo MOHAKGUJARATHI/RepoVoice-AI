@@ -1,0 +1,26 @@
+[
+  {
+    "say": "Can you repeat that question please?",
+    "note": "repeat_request consumes no probe"
+  },
+  {
+    "say": "I don't know much about the overall request flow.",
+    "note": "non_answer -> supportive + clarify probe"
+  },
+  {
+    "say": "I'm still not sure how that layer works.",
+    "note": "second non_answer on same node -> pivot"
+  },
+  {
+    "say": "What do you mean by auth guard?",
+    "note": "clarify_request -> unused clarify probe"
+  },
+  {
+    "say": "Let's move on to the next question.",
+    "note": "skip_request -> skip_ack + pivot"
+  },
+  {
+    "say": "End the interview",
+    "note": "finish_request -> closing"
+  }
+]

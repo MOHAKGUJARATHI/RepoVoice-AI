@@ -1,0 +1,26 @@
+[
+  {
+    "say": "Requests enter Express routes, pass middleware that verifies the JWT token, and store tasks in MongoDB.",
+    "note": "Strong overview answer hitting all 3 signals"
+  },
+  {
+    "say": "We chose MongoDB because flexible task documents fit early iteration better than strict migrations.",
+    "note": "Follow-up answer to deep probe -> pivot"
+  },
+  {
+    "say": "I use jwt dot verify with the secret from the environment, attach the user to req, and return a 401 error on failure.",
+    "note": "Strong auth answer hitting all 3 signals"
+  },
+  {
+    "say": "Cookies stay httpOnly so frontend scripts cannot steal tokens, though CSRF needs care.",
+    "note": "Follow-up answer -> pivot"
+  },
+  {
+    "say": "It checks the saved request count against the user quota and returns a 429 error when exceeded.",
+    "note": "Strong limiter answer (signals_low caps probes at 1)"
+  },
+  {
+    "say": "We would move counters to Redis with atomic increments across instances.",
+    "note": "Final follow-up -> closing"
+  }
+]

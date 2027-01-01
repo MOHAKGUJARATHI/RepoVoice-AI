@@ -65,6 +65,13 @@ class Settings(BaseSettings):
     graph_thinking_level: str | None = None
     grader_model: str | None = None
 
+    interview_graph_path: str | None = None
+    interview_max_minutes: int = 10
+    interview_max_probes_per_node: int = 3
+    interview_strong_coverage: float = 0.7
+    interview_weak_coverage: float = 0.35
+    interview_turn_log: bool = False
+
     mongodb_uri: SecretStr | None = None
     jwt_secret: SecretStr | None = None
     service_token: SecretStr | None = None
@@ -98,6 +105,7 @@ class Settings(BaseSettings):
         "graph_builder_fallback_provider",
         "graph_builder_fallback_model",
         "graph_thinking_level",
+        "interview_graph_path",
         mode="before",
     )
     @classmethod

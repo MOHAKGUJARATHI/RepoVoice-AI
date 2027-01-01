@@ -1,0 +1,26 @@
+[
+  {
+    "say": "The app just handles requests normally and sends responses back to users.",
+    "note": "Vague overview answer -> clarify probe"
+  },
+  {
+    "say": "There is a middleware layer before the task route handler runs.",
+    "note": "Still weak -> edge_case probe"
+  },
+  {
+    "say": "If the database disconnects we return an error message to the caller.",
+    "note": "Partial answer -> trade_off probe"
+  },
+  {
+    "say": "We picked MongoDB because we already knew Mongoose well.",
+    "note": "Max probes reached -> pivot to auth guard"
+  },
+  {
+    "say": "It checks the user session somehow before allowing access.",
+    "note": "Vague auth answer -> clarify"
+  },
+  {
+    "say": "We read the secret from environment variables during verification.",
+    "note": "Follow-up answer -> next probe"
+  }
+]

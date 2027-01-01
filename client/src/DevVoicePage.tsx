@@ -36,8 +36,11 @@ import {
   type TurnDiagnostics,
   type WsCloseInfo,
 } from "./VoiceDiagnosticsPanel";
+import { InterviewPanel, type InterviewSummaryRow } from "./InterviewPanel";
 import {
   VoiceSocketClient,
+  type InterviewEndMessage,
+  type InterviewStateMessage,
   type LatencyPayload,
   type LatencyQuestionDebug,
   type ServerMessage,
@@ -57,6 +60,7 @@ export interface SocketLike {
   sendAudio(frame: Uint8Array): void;
   sendEndOfSpeech(): void;
   sendBargeIn(): void;
+  sendEnd?(): void;
   close(): void;
 }
 
@@ -175,8 +179,16 @@ export function DevVoicePage({
     [],
   );
   const [hasLastReplyAudio, setHasLastReplyAudio] = useState<boolean>(false);
+  const [interviewState, setInterviewState] =
+    useState<InterviewStateMessage | null>(null);
+  const [interviewEnd, setInterviewEnd] = useState<InterviewEndMessage | null>(
+    null,
+  );
+  const [summaryRows, setSummaryRows] = useState<InterviewSummaryRow[]>([]);
 
   const socketRef = useRef<SocketLike | null>(null);
+  const pendingAnswerWordsRef = useRef<number | null>(null);
+  const interviewTurnIdxRef = useRef<number>(0);
   const captureRef = useRef<CaptureLike | null>(null);
   const playerRef = useRef<PlayerLike | null>(null);
   const metricsRef = useRef<MetricsHistory>(new MetricsHistory(50));
@@ -302,6 +314,9 @@ export function DevVoicePage({
         setCaptionText("");
         currentFirstQuestionMsRef.current = null;
         currentGapMsRef.current = null;
+        pendingAnswerWordsRef.current = msg.text.trim()
+          ? msg.text.trim().split(/\s+/).length
+          : 0;
         playerRef.current?.resetTurn();
         break;
       case "reply_chunk":
@@ -328,6 +343,25 @@ export function DevVoicePage({
         currentFirstQuestionMsRef.current = msg.first_question_audio_ms;
         setLastQuestionMs(msg.first_question_audio_ms);
         setLastTimingDebug(msg.debug ?? null);
+        break;
+      case "interview_state":
+        setInterviewState(msg);
+        if (pendingAnswerWordsRef.current !== null) {
+          const words = pendingAnswerWordsRef.current;
+          pendingAnswerWordsRef.current = null;
+          interviewTurnIdxRef.current += 1;
+          const row: InterviewSummaryRow = {
+            turn: interviewTurnIdxRef.current,
+            nodeId: msg.node_id ?? "-",
+            probeType: msg.probe_state ?? "seed",
+            coverage: msg.coverage,
+            answerWords: words,
+          };
+          setSummaryRows((prev) => [...prev, row]);
+        }
+        break;
+      case "interview_end":
+        setInterviewEnd(msg);
         break;
       case "warning":
         setWarningMsg(`Warning: ${msg.code}`);
@@ -357,6 +391,11 @@ export function DevVoicePage({
     setLastTimingDebug(null);
     setWsClose(null);
     setDiagnosticEvents([]);
+    setInterviewState(null);
+    setInterviewEnd(null);
+    setSummaryRows([]);
+    pendingAnswerWordsRef.current = null;
+    interviewTurnIdxRef.current = 0;
     resetTurnAudioStats();
     snapshotDiagnostics();
     setStatus("connecting");
@@ -467,6 +506,15 @@ export function DevVoicePage({
   const handleStop = async () => {
     await cleanup();
     setStatus("disconnected");
+  };
+
+  const handleEndInterview = () => {
+    const socket = socketRef.current;
+    if (socket?.sendEnd) {
+      socket.sendEnd();
+    } else if (socket !== null) {
+      socket.close();
+    }
   };
 
   const handleRedemptionChange = (raw: string) => {
@@ -720,7 +768,8 @@ export function DevVoicePage({
         </div>
         {lastLatency && (
           <p className="mt-3 font-mono text-xs text-slate-400">
-            server latency: stt={formatMs(lastLatency.stt_ms)} llm=
+            server latency: stt={formatMs(lastLatency.stt_ms)} decision=
+            {formatMs(lastLatency.decision_ms)} llm=
             {formatMs(lastLatency.llm_ms)} chunk=
             {formatMs(lastLatency.llm_first_chunk_ms)} tts=
             {formatMs(lastLatency.tts_ms)} opener=
@@ -737,6 +786,14 @@ export function DevVoicePage({
           </pre>
         )}
       </div>
+
+      <InterviewPanel
+        state={interviewState}
+        endInfo={interviewEnd}
+        summaryRows={summaryRows}
+        canEnd={isActive}
+        onEndInterview={handleEndInterview}
+      />
 
       <VoiceDiagnosticsPanel
         diagnostics={diagnostics}

@@ -1,0 +1,82 @@
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+
+import { InterviewPanel } from "./InterviewPanel";
+
+describe("InterviewPanel", () => {
+  it("renders nothing when no interview state or end info is present", () => {
+    const { container } = render(
+      <InterviewPanel
+        state={null}
+        endInfo={null}
+        summaryRows={[]}
+        canEnd={false}
+        onEndInterview={vi.fn()}
+      />,
+    );
+    expect(container.firstChild).toBeNull();
+  });
+
+  it("renders state fields, coverage bar, End interview button, and summary table", () => {
+    const onEnd = vi.fn();
+    render(
+      <InterviewPanel
+        state={{
+          type: "interview_state",
+          node_index: 2,
+          node_total: 3,
+          node_id: "code-auth-guard",
+          phase: "asking",
+          probe_state: "trade_off",
+          probes_used: 1,
+          coverage: 0.67,
+          signals_hit: 2,
+          signals_total: 3,
+          time_left_s: 125,
+          reason: "strong_deepen",
+        }}
+        endInfo={null}
+        summaryRows={[]}
+        canEnd={true}
+        onEndInterview={onEnd}
+      />,
+    );
+
+    expect(screen.getByTestId("interview-node").textContent).toBe("2/3");
+    expect(screen.getByTestId("interview-phase").textContent).toBe("asking");
+    expect(screen.getByTestId("interview-probe").textContent).toBe("trade_off");
+    expect(screen.getByTestId("interview-time-left").textContent).toBe("2:05");
+    expect(screen.getByTestId("interview-reason").textContent).toBe(
+      "strong_deepen",
+    );
+    expect(screen.getByTestId("interview-signals").textContent).toBe(
+      "2/3 (67%)",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "End interview" }));
+    expect(onEnd).toHaveBeenCalledTimes(1);
+
+    render(
+      <InterviewPanel
+        state={null}
+        endInfo={{ type: "interview_end", turns: 3, nodes_covered: 2 }}
+        summaryRows={[
+          {
+            turn: 1,
+            nodeId: "overview",
+            probeType: "trade_off",
+            coverage: 1,
+            answerWords: 18,
+          },
+        ]}
+        canEnd={false}
+        onEndInterview={onEnd}
+      />,
+    );
+    expect(screen.getByTestId("interview-summary").textContent).toContain(
+      "3 turns across 2 nodes",
+    );
+    expect(screen.getByText("overview")).toBeTruthy();
+    expect(screen.getByText("18")).toBeTruthy();
+  });
+});
