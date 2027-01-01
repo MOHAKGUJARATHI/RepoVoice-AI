@@ -27,6 +27,33 @@ SKIP_ACK_POOL: tuple[str, ...] = (
     "Okay, no problem.",
     "Got it, let's move ahead.",
 )
+ACK_THINKING_POOL: tuple[str, ...] = (
+    "Sure, take your time.",
+    "Take a second, go ahead.",
+    "No rush, think it through.",
+)
+CONFIRM_END_POOL: tuple[str, ...] = (
+    "Do you want to end the interview here?",
+    "Would you like to wrap up the interview now?",
+)
+WRAP_UP_HINT_POOL: tuple[str, ...] = (
+    "Let me know if you'd rather wrap up.",
+    "We can wrap up anytime if you prefer.",
+)
+GENERIC_FOLLOWUP_POOL: tuple[str, ...] = (
+    "Can you say a bit more about that?",
+    "Can you take me through that step by step?",
+    "What happens next in that flow?",
+    "Can you give me a concrete example from your code?",
+)
+NUDGE_POOL: tuple[str, ...] = (
+    "Take your time.",
+    "No rush.",
+)
+SILENCE_REPEAT_PREFIX_POOL: tuple[str, ...] = (
+    "Let me repeat the question.",
+    "I'll repeat that question.",
+)
 PRAISE_WORDS: frozenset[str] = frozenset({"good", "nice", "great", "excellent", "perfect"})
 
 
@@ -76,3 +103,21 @@ class PhrasePicker:
 
     def skip_ack(self) -> str:
         return self._pick("skip_ack", SKIP_ACK_POOL)
+
+    def ack_thinking(self) -> str:
+        return self._pick("ack_thinking", ACK_THINKING_POOL)
+
+    def confirm_end(self) -> str:
+        return self._pick("confirm_end", CONFIRM_END_POOL)
+
+    def wrap_up_hint(self) -> str:
+        return self._pick("wrap_up_hint", WRAP_UP_HINT_POOL)
+
+    def generic_followup(self) -> str:
+        return self._pick("generic_followup", GENERIC_FOLLOWUP_POOL)
+
+    def nudge(self) -> str:
+        return self._pick("nudge", NUDGE_POOL)
+
+    def silence_repeat_prefix(self) -> str:
+        return self._pick("silence_repeat_prefix", SILENCE_REPEAT_PREFIX_POOL)

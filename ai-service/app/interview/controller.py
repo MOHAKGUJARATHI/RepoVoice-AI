@@ -9,24 +9,51 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.builder.schemas import QuestionGraph, QuestionNode
 from app.config import Settings
-from app.interview.intents import TurnIntent, classify_turn
+from app.interview.intents import (
+    TurnClassification,
+    TurnIntent,
+    classify_turn,
+    is_no_like,
+    is_yes_like,
+)
 from app.interview.phrases import PhrasePicker, closing, greeting
 from app.interview.signal_match import match_signals
 from app.voice.speakable import to_caption_text, to_speakable
 
 ProbeType = Literal["clarify", "edge_case", "trade_off", "scale"]
 Phase = Literal["greeting", "asking", "closing", "done"]
-DecisionKind = Literal["ask_seed", "ask_probe", "support", "pivot", "repeat", "skip", "close"]
+SilenceStage = Literal["nudge", "repeat", "give_up"]
+DecisionKind = Literal[
+    "ask_seed",
+    "ask_probe",
+    "support",
+    "pivot",
+    "repeat",
+    "skip",
+    "close",
+    "nudge",
+    "ack_thinking",
+    "confirm_end",
+    "generic_followup",
+]
 Tone = Literal["positive", "neutral"]
 
 TIME_COMPRESSION_SECONDS_PER_NODE = 90.0
 _STRONG_PROBE_ORDER: tuple[ProbeType, ...] = ("trade_off", "scale", "edge_case")
 _WEAK_PROBE_ORDER: tuple[ProbeType, ...] = ("clarify",)
 _PARTIAL_PROBE_ORDER: tuple[ProbeType, ...] = ("edge_case", "trade_off", "clarify", "scale")
+
+
+def _empty_bool_dict() -> dict[str, bool]:
+    return {}
+
+
+def _empty_int_list() -> list[int]:
+    return []
 
 
 class Decision(BaseModel):
@@ -41,10 +68,12 @@ class Decision(BaseModel):
     probe_type: ProbeType | None = None
     reason: str
     tone: Tone = "neutral"
+    intent: TurnIntent | None = None
+    flags: dict[str, bool] = Field(default_factory=_empty_bool_dict)
     coverage: float = 0.0
     signals_hit: int = 0
     signals_total: int = 0
-    hit_indexes: list[int] = []
+    hit_indexes: list[int] = Field(default_factory=_empty_int_list)
     time_left_s: float = 0.0
     node_index: int = 0
     node_total: int = 0
@@ -60,6 +89,10 @@ class TurnRecord(BaseModel):
     index: int
     node_id: str
     intent: TurnIntent
+    hedged: bool = False
+    answer_closed: bool = False
+    thin: bool = False
+    technical: bool = False
     probe_type: ProbeType | None = None
     coverage_after: float
     hit_indexes: list[int]
@@ -84,6 +117,8 @@ class _NodeState:
     probes_used: int = 0
     last_probe_type: ProbeType | None = None
     supportive_used: bool = False
+    dont_know_count: int = 0
+    generic_followup_used: bool = False
     shortened: bool = False
     turns: int = 0
     probe_type_counts: dict[ProbeType, int] = field(
@@ -102,6 +137,15 @@ def _format_chunks(raw_chunks: list[str]) -> tuple[list[str], list[str]]:
         caption.append(cap)
         speak.append(spk)
     return speak, caption
+
+
+def _flags_dict(cls: TurnClassification) -> dict[str, bool]:
+    return {
+        "hedged": cls.hedged,
+        "answer_closed": cls.answer_closed,
+        "thin": cls.thin,
+        "technical": cls.technical,
+    }
 
 
 def load_interview_graph(path_str: str | None) -> tuple[QuestionGraph | None, str | None]:
@@ -150,6 +194,9 @@ class InterviewController:
         self._last_probe_type: ProbeType | None = None
         self._consecutive_weak_or_non: int = 0
         self._shorten_next_node: bool = False
+        self._wrap_up_hint_used: bool = False
+        self._pending_confirm_end: bool = False
+        self._silence_stages_sent: set[SilenceStage] = set()
         self._states: dict[str, _NodeState] = {n.node_id: _NodeState() for n in self._nodes}
         self._turns: list[TurnRecord] = []
         self._visited_nodes: set[str] = set()
@@ -182,6 +229,10 @@ class InterviewController:
     def project_name(self) -> str | None:
         return self._graph.meta.project_name
 
+    @property
+    def pending_confirm_end(self) -> bool:
+        return self._pending_confirm_end
+
     def expected_signals_for(self, node_id: str | None) -> list[str]:
         """Return expected_signals text for a node_id (for local dev turn log only)."""
         if not node_id:
@@ -200,6 +251,9 @@ class InterviewController:
             st = _NodeState()
             self._states[node.node_id] = st
         return st
+
+    def _reset_silence(self) -> None:
+        self._silence_stages_sent.clear()
 
     def _time_left_s(self, now: float) -> float:
         budget_s = float(max(1, self._settings.interview_max_minutes)) * 60.0
@@ -289,6 +343,8 @@ class InterviewController:
         reason: str,
         now: float,
         tone: Tone = "neutral",
+        intent: TurnIntent | None = None,
+        flags: dict[str, bool] | None = None,
     ) -> Decision:
         speak, caption = _format_chunks(raw_chunks)
         if node is not None:
@@ -310,6 +366,8 @@ class InterviewController:
             probe_type=probe_type,
             reason=reason,
             tone=tone,
+            intent=intent,
+            flags=flags if flags is not None else {},
             coverage=cov,
             signals_hit=hit,
             signals_total=total,
@@ -328,8 +386,12 @@ class InterviewController:
         prefix: str | None = None,
         *,
         tone: Tone = "neutral",
+        intent: TurnIntent | None = None,
+        flags: dict[str, bool] | None = None,
     ) -> Decision:
         self._phase = "done"
+        self._pending_confirm_end = False
+        self._reset_silence()
         close_line = closing(self._graph.meta.project_name)
         chunks = [prefix, close_line] if prefix else [close_line]
         node = self._current_node() if self._nodes else None
@@ -341,7 +403,15 @@ class InterviewController:
             reason=reason,
             now=now,
             tone=tone,
+            intent=intent,
+            flags=flags,
         )
+
+    def _maybe_wrap_up_hint(self) -> str | None:
+        if self._consecutive_weak_or_non >= 3 and not self._wrap_up_hint_used:
+            self._wrap_up_hint_used = True
+            return self._phrases.wrap_up_hint()
+        return None
 
     def _pivot_decision(
         self,
@@ -351,6 +421,8 @@ class InterviewController:
         *,
         positive: bool = False,
         supportive_lead: str | None = None,
+        intent: TurnIntent | None = None,
+        flags: dict[str, bool] | None = None,
     ) -> Decision:
         tone: Tone = "positive" if positive else "neutral"
         if self._node_idx + 1 >= len(self._nodes):
@@ -360,6 +432,8 @@ class InterviewController:
                 reason=f"{reason}_last_node",
                 prefix=lead_close,
                 tone="neutral",
+                intent=intent,
+                flags=flags,
             )
         self._node_idx += 1
         next_node = self._current_node()
@@ -371,17 +445,26 @@ class InterviewController:
         self._last_question_text = next_node.seed_question
         self._last_question_ts = now
         self._last_probe_type = None
+        self._reset_silence()
+
         lead = prefix if prefix is not None else self._phrases.transition(positive=positive)
         if supportive_lead:
             lead = f"{supportive_lead} {lead}"
+        wrap_hint = self._maybe_wrap_up_hint() if not positive else None
+        chunks = [lead, wrap_hint, next_node.seed_question] if wrap_hint else [
+            lead,
+            next_node.seed_question,
+        ]
         return self._decision(
             "pivot",
-            [lead, next_node.seed_question],
+            chunks,
             node=next_node,
             probe_type=None,
             reason=reason,
             now=now,
             tone=tone,
+            intent=intent,
+            flags=flags,
         )
 
     def _is_strong_on_node(self, node: QuestionNode, state: _NodeState) -> bool:
@@ -397,6 +480,8 @@ class InterviewController:
         self._last_question_ts = ts
         self._phase = "asking"
         self._node_idx = 0
+        self._pending_confirm_end = False
+        self._reset_silence()
         first = self._nodes[0]
         self._visited_nodes.add(first.node_id)
         self._last_question_text = first.seed_question
@@ -417,6 +502,175 @@ class InterviewController:
         ts = self._clock() if now is None else now
         return self._close_decision(ts, reason="client_end", tone="neutral")
 
+    def ack_thinking(self, now: float | None = None) -> Decision:
+        """Return a one-time neutral thinking acknowledgement without advancing state."""
+        ts = self._clock() if now is None else now
+        node = self._current_node() if self._nodes else None
+        return self._decision(
+            "ack_thinking",
+            [self._phrases.ack_thinking()],
+            node=node,
+            probe_type=self._last_probe_type,
+            reason="ack_thinking",
+            now=ts,
+            tone="neutral",
+            intent="thinking",
+        )
+
+    def on_silence(self, stage: SilenceStage, now: float | None = None) -> Decision | None:
+        """Handle silence escalation stages (nudge, repeat, give_up), each once per question."""
+        ts = self._clock() if now is None else now
+        if self._phase in ("closing", "done") or not self._nodes:
+            return None
+        if stage in self._silence_stages_sent:
+            return None
+        self._silence_stages_sent.add(stage)
+
+        node = self._current_node()
+        state = self._state(node)
+
+        if stage == "nudge":
+            return self._decision(
+                "nudge",
+                [self._phrases.nudge()],
+                node=node,
+                probe_type=self._last_probe_type,
+                reason="silence_nudge",
+                now=ts,
+                tone="neutral",
+            )
+
+        if stage == "repeat":
+            question = self._last_question_text or node.seed_question
+            return self._decision(
+                "repeat",
+                [self._phrases.silence_repeat_prefix(), question],
+                node=node,
+                probe_type=self._last_probe_type,
+                reason="silence_repeat",
+                now=ts,
+                tone="neutral",
+            )
+
+        # give_up: counts as a silence non-answer per the dont_know ladder.
+        state.turns += 1
+        state.dont_know_count += 1
+        self._consecutive_weak_or_non += 1
+        if self._consecutive_weak_or_non >= 2:
+            self._shorten_next_node = True
+        started_at = self._last_question_ts if self._last_question_ts is not None else ts
+        cov, _hit, _total = self._coverage_stats(node, state)
+        self._turns.append(
+            TurnRecord(
+                index=len(self._turns) + 1,
+                node_id=node.node_id,
+                intent="dont_know",
+                probe_type=self._last_probe_type,
+                coverage_after=cov,
+                hit_indexes=sorted(state.hit_indexes),
+                answer_word_count=0,
+                started_at=started_at,
+                ended_at=ts,
+                answer_text="",
+            )
+        )
+
+        if self._time_left_s(ts) <= 0:
+            return self._close_decision(ts, reason="time_up", tone="neutral", intent="dont_know")
+
+        max_probes, _cap_reason = self._effective_max_probes(node, ts)
+        if state.dont_know_count == 1:
+            sup = self._phrases.supportive() if not state.supportive_used else None
+            if sup is not None:
+                state.supportive_used = True
+            if state.probes_used < max_probes:
+                clarify_pick = self._next_unused_probe(node, state, "clarify")
+                if clarify_pick is not None:
+                    p_idx, p_text = clarify_pick
+                    state.used_probes.add(("clarify", p_idx))
+                    state.probes_used += 1
+                    state.probe_type_counts["clarify"] += 1
+                    state.last_probe_type = "clarify"
+                    self._last_probe_type = "clarify"
+                    self._last_question_text = p_text
+                    self._last_question_ts = ts
+                    self._reset_silence()
+                    chunks = [sup, p_text] if sup else [p_text]
+                    return self._decision(
+                        "support",
+                        chunks,
+                        node=node,
+                        probe_type="clarify",
+                        reason="silence_give_up_support",
+                        now=ts,
+                        tone="neutral",
+                        intent="dont_know",
+                    )
+            return self._pivot_decision(
+                ts,
+                reason="silence_give_up_pivot",
+                positive=False,
+                supportive_lead=sup,
+                intent="dont_know",
+            )
+
+        return self._pivot_decision(
+            ts,
+            reason="silence_give_up_pivot",
+            positive=False,
+            intent="dont_know",
+        )
+
+    def _emit_support_or_clarify(
+        self,
+        node: QuestionNode,
+        state: _NodeState,
+        *,
+        ts: float,
+        cls: TurnClassification,
+        flags: dict[str, bool],
+        max_probes: int,
+        support_reason: str,
+        pivot_reason: str,
+        force_supportive_on_pivot: bool,
+    ) -> Decision:
+        sup: str | None = None
+        if not state.supportive_used:
+            state.supportive_used = True
+            sup = self._phrases.supportive()
+        if state.probes_used < max_probes:
+            clarify_pick = self._next_unused_probe(node, state, "clarify")
+            if clarify_pick is not None:
+                p_idx, p_text = clarify_pick
+                state.used_probes.add(("clarify", p_idx))
+                state.probes_used += 1
+                state.probe_type_counts["clarify"] += 1
+                state.last_probe_type = "clarify"
+                self._last_probe_type = "clarify"
+                self._last_question_text = p_text
+                self._last_question_ts = ts
+                self._reset_silence()
+                chunks = [sup, p_text] if sup else [p_text]
+                return self._decision(
+                    "support" if sup is not None else "ask_probe",
+                    chunks,
+                    node=node,
+                    probe_type="clarify",
+                    reason=support_reason,
+                    now=ts,
+                    tone="neutral",
+                    intent=cls.intent,
+                    flags=flags,
+                )
+        return self._pivot_decision(
+            ts,
+            reason=pivot_reason,
+            positive=False,
+            supportive_lead=sup if force_supportive_on_pivot else None,
+            intent=cls.intent,
+            flags=flags,
+        )
+
     def on_answer(self, text: str, now: float | None = None) -> Decision:
         """Classify candidate utterance, update coverage/state, and return next Decision."""
         ts = self._clock() if now is None else now
@@ -435,9 +689,53 @@ class InterviewController:
 
         node = self._current_node()
         state = self._state(node)
-        state.turns += 1
         started_at = self._last_question_ts if self._last_question_ts is not None else ts
-        intent = classify_turn(text)
+
+        # Handle confirm_end response turn before normal classification.
+        if self._pending_confirm_end:
+            self._pending_confirm_end = False
+            if is_yes_like(text):
+                state.turns += 1
+                cov, _hit, _total = self._coverage_stats(node, state)
+                self._turns.append(
+                    TurnRecord(
+                        index=len(self._turns) + 1,
+                        node_id=node.node_id,
+                        intent="finish_request",
+                        probe_type=self._last_probe_type,
+                        coverage_after=cov,
+                        hit_indexes=sorted(state.hit_indexes),
+                        answer_word_count=len(text.split()),
+                        started_at=started_at,
+                        ended_at=ts,
+                        answer_text=text,
+                    )
+                )
+                return self._close_decision(
+                    ts,
+                    reason="user_finish_confirmed",
+                    tone="neutral",
+                    intent="finish_request",
+                )
+            if is_no_like(text):
+                question = self._last_question_text or node.seed_question
+                self._last_question_ts = ts
+                self._reset_silence()
+                return self._decision(
+                    "repeat",
+                    [self._phrases.repeat_prefix(), question],
+                    node=node,
+                    probe_type=self._last_probe_type,
+                    reason="confirm_end_declined",
+                    now=ts,
+                    tone="neutral",
+                )
+            # Anything else falls through and is treated as an answer to the current question.
+
+        state.turns += 1
+        cls = classify_turn(text)
+        intent = cls.intent
+        flags = _flags_dict(cls)
 
         def _record(probe_asked: ProbeType | None) -> None:
             cov, _hit, _total = self._coverage_stats(node, state)
@@ -446,6 +744,10 @@ class InterviewController:
                     index=len(self._turns) + 1,
                     node_id=node.node_id,
                     intent=intent,
+                    hedged=cls.hedged,
+                    answer_closed=cls.answer_closed,
+                    thin=cls.thin,
+                    technical=cls.technical,
                     probe_type=probe_asked,
                     coverage_after=cov,
                     hit_indexes=sorted(state.hit_indexes),
@@ -458,13 +760,29 @@ class InterviewController:
 
         # Explicit user control intents first.
         if intent == "finish_request":
+            self._pending_confirm_end = True
+            self._reset_silence()
             _record(self._last_probe_type)
-            return self._close_decision(ts, reason="user_finish", tone="neutral")
+            return self._decision(
+                "confirm_end",
+                [self._phrases.confirm_end()],
+                node=node,
+                probe_type=self._last_probe_type,
+                reason="confirm_end",
+                now=ts,
+                tone="neutral",
+                intent=intent,
+                flags=flags,
+            )
+
+        if intent == "thinking":
+            return self.ack_thinking(now=ts)
 
         if intent == "repeat_request":
             _record(self._last_probe_type)
             question = self._last_question_text or node.seed_question
             self._last_question_ts = ts
+            self._reset_silence()
             return self._decision(
                 "repeat",
                 [self._phrases.repeat_prefix(), question],
@@ -473,16 +791,28 @@ class InterviewController:
                 reason="repeat_request",
                 now=ts,
                 tone="neutral",
+                intent=intent,
+                flags=flags,
             )
 
         if intent == "skip_request":
             _record(self._last_probe_type)
             if self._time_left_s(ts) <= 0:
                 return self._close_decision(
-                    ts, reason="time_up", prefix=self._phrases.skip_ack(), tone="neutral"
+                    ts,
+                    reason="time_up",
+                    prefix=self._phrases.skip_ack(),
+                    tone="neutral",
+                    intent=intent,
+                    flags=flags,
                 )
             dec = self._pivot_decision(
-                ts, reason="user_skip", prefix=self._phrases.skip_ack(), positive=False
+                ts,
+                reason="user_skip",
+                prefix=self._phrases.skip_ack(),
+                positive=False,
+                intent=intent,
+                flags=flags,
             )
             return dec.model_copy(update={"kind": "skip" if dec.kind == "pivot" else dec.kind})
 
@@ -497,6 +827,7 @@ class InterviewController:
                 self._last_probe_type = "clarify"
                 self._last_question_text = p_text
                 self._last_question_ts = ts
+                self._reset_silence()
                 _record("clarify")
                 return self._decision(
                     "ask_probe",
@@ -506,10 +837,13 @@ class InterviewController:
                     reason="user_clarify_probe",
                     now=ts,
                     tone="neutral",
+                    intent=intent,
+                    flags=flags,
                 )
             state.probes_used += 1
             question = self._last_question_text or node.seed_question
             self._last_question_ts = ts
+            self._reset_silence()
             _record(self._last_probe_type)
             return self._decision(
                 "repeat",
@@ -519,6 +853,8 @@ class InterviewController:
                 reason="user_clarify_repeat",
                 now=ts,
                 tone="neutral",
+                intent=intent,
+                flags=flags,
             )
 
         # Match signals on answers (and update cumulative hits).
@@ -527,9 +863,9 @@ class InterviewController:
             state.hit_indexes.update(sm.hit_indexes)
 
         coverage, _hit, _total = self._coverage_stats(node, state)
-        is_weak_or_non = (
-            intent == "non_answer"
-            or (intent == "answer" and coverage < self._settings.interview_weak_coverage)
+        weak_t = self._settings.interview_weak_coverage
+        is_weak_or_non = intent in ("dont_know", "ack_only") or (
+            intent == "answer" and coverage < weak_t
         )
         if is_weak_or_non:
             self._consecutive_weak_or_non += 1
@@ -540,59 +876,186 @@ class InterviewController:
 
         _record(self._last_probe_type)
 
-        # Stop immediately after recording this turn if time budget ran out.
         if self._time_left_s(ts) <= 0:
-            return self._close_decision(ts, reason="time_up", tone="neutral")
+            return self._close_decision(
+                ts, reason="time_up", tone="neutral", intent=intent, flags=flags
+            )
 
         max_probes, cap_reason = self._effective_max_probes(node, ts)
         strong_now = self._is_strong_on_node(node, state)
 
-        if intent == "non_answer":
-            if not state.supportive_used and state.probes_used < max_probes:
-                clarify_pick = self._next_unused_probe(node, state, "clarify")
-                if clarify_pick is not None:
-                    p_idx, p_text = clarify_pick
-                    state.supportive_used = True
-                    state.used_probes.add(("clarify", p_idx))
-                    state.probes_used += 1
-                    state.probe_type_counts["clarify"] += 1
-                    state.last_probe_type = "clarify"
-                    self._last_probe_type = "clarify"
-                    self._last_question_text = p_text
-                    self._last_question_ts = ts
-                    return self._decision(
-                        "support",
-                        [self._phrases.supportive(), p_text],
-                        node=node,
-                        probe_type="clarify",
-                        reason="non_answer_support",
-                        now=ts,
-                        tone="neutral",
-                    )
-            return self._pivot_decision(ts, reason="non_answer_pivot", positive=False)
+        # dont_know ladder: 1st -> supportive + clarify (or supportive + pivot); 2nd -> pivot.
+        if intent == "dont_know":
+            state.dont_know_count += 1
+            if state.dont_know_count == 1:
+                return self._emit_support_or_clarify(
+                    node,
+                    state,
+                    ts=ts,
+                    cls=cls,
+                    flags=flags,
+                    max_probes=max_probes,
+                    support_reason="dont_know_support",
+                    pivot_reason="dont_know_support_pivot",
+                    force_supportive_on_pivot=True,
+                )
+            return self._pivot_decision(
+                ts,
+                reason="dont_know_pivot",
+                positive=False,
+                intent=intent,
+                flags=flags,
+            )
+
+        # ack_only: answer_closed respects coverage; plain ack follows non-answer ladder.
+        if intent == "ack_only":
+            if cls.answer_closed:
+                if coverage < weak_t and state.probes_used < max_probes:
+                    clarify_pick = self._next_unused_probe(node, state, "clarify")
+                    if clarify_pick is not None:
+                        p_idx, p_text = clarify_pick
+                        return self._emit_probe(
+                            node,
+                            state,
+                            ("clarify", p_idx, p_text),
+                            reason="answer_closed_clarify",
+                            now=ts,
+                            tone="neutral",
+                            intent=intent,
+                            flags=flags,
+                        )
+                return self._pivot_decision(
+                    ts,
+                    reason="answer_closed_pivot",
+                    positive=strong_now,
+                    intent=intent,
+                    flags=flags,
+                )
+            return self._emit_support_or_clarify(
+                node,
+                state,
+                ts=ts,
+                cls=cls,
+                flags=flags,
+                max_probes=max_probes,
+                support_reason="ack_only_support",
+                pivot_reason="ack_only_pivot",
+                force_supportive_on_pivot=False,
+            )
 
         # Answer policy.
         if state.probes_used >= max_probes:
-            return self._pivot_decision(ts, reason=cap_reason, positive=strong_now)
+            return self._pivot_decision(
+                ts,
+                reason=cap_reason,
+                positive=strong_now,
+                intent=intent,
+                flags=flags,
+            )
+
+        if cls.answer_closed:
+            if coverage >= weak_t:
+                return self._pivot_decision(
+                    ts,
+                    reason="answer_closed_pivot",
+                    positive=strong_now,
+                    intent=intent,
+                    flags=flags,
+                )
+            clarify_pick = self._next_unused_probe(node, state, "clarify")
+            if clarify_pick is not None:
+                p_idx, p_text = clarify_pick
+                return self._emit_probe(
+                    node,
+                    state,
+                    ("clarify", p_idx, p_text),
+                    reason="answer_closed_clarify",
+                    now=ts,
+                    tone="neutral",
+                    intent=intent,
+                    flags=flags,
+                )
+            return self._pivot_decision(
+                ts,
+                reason="answer_closed_pivot",
+                positive=False,
+                intent=intent,
+                flags=flags,
+            )
 
         if strong_now:
             if state.probes_used == 0:
-                pick = self._pick_probe(
-                    node, state, _STRONG_PROBE_ORDER, least_used_first=True
-                )
+                pick = self._pick_probe(node, state, _STRONG_PROBE_ORDER, least_used_first=True)
                 if pick is not None:
                     return self._emit_probe(
-                        node, state, pick, reason="strong_deepen", now=ts, tone="positive"
+                        node,
+                        state,
+                        pick,
+                        reason="strong_deepen",
+                        now=ts,
+                        tone="positive",
+                        intent=intent,
+                        flags=flags,
                     )
-            return self._pivot_decision(ts, reason="strong_coverage_pivot", positive=True)
+            return self._pivot_decision(
+                ts,
+                reason="strong_coverage_pivot",
+                positive=True,
+                intent=intent,
+                flags=flags,
+            )
 
-        if coverage < self._settings.interview_weak_coverage:
-            # Weak answer: ONLY unused clarify probe, never escalate to edge_case/trade_off/scale.
+        if coverage < weak_t:
+            if cls.hedged:
+                return self._emit_support_or_clarify(
+                    node,
+                    state,
+                    ts=ts,
+                    cls=cls,
+                    flags=flags,
+                    max_probes=max_probes,
+                    support_reason="hedged_weak_clarify",
+                    pivot_reason="hedged_weak_pivot",
+                    force_supportive_on_pivot=True,
+                )
+
             pick = self._pick_probe(node, state, _WEAK_PROBE_ORDER)
             if pick is not None:
                 return self._emit_probe(
-                    node, state, pick, reason="weak_clarify", now=ts, tone="neutral"
+                    node,
+                    state,
+                    pick,
+                    reason="weak_clarify",
+                    now=ts,
+                    tone="neutral",
+                    intent=intent,
+                    flags=flags,
                 )
+
+            if (
+                cls.thin
+                and not state.generic_followup_used
+                and state.dont_know_count == 0
+                and state.probes_used < max_probes
+            ):
+                state.generic_followup_used = True
+                state.probes_used += 1
+                followup = self._phrases.generic_followup()
+                self._last_question_text = followup
+                self._last_question_ts = ts
+                self._reset_silence()
+                return self._decision(
+                    "generic_followup",
+                    [followup],
+                    node=node,
+                    probe_type=self._last_probe_type,
+                    reason="thin_generic_followup",
+                    now=ts,
+                    tone="neutral",
+                    intent=intent,
+                    flags=flags,
+                )
+
             sup_lead: str | None = None
             if not state.supportive_used:
                 state.supportive_used = True
@@ -602,14 +1065,29 @@ class InterviewController:
                 reason="weak_pivot",
                 positive=False,
                 supportive_lead=sup_lead,
+                intent=intent,
+                flags=flags,
             )
 
         pick = self._pick_probe(node, state, _PARTIAL_PROBE_ORDER)
         if pick is not None:
             return self._emit_probe(
-                node, state, pick, reason="partial_probe", now=ts, tone="neutral"
+                node,
+                state,
+                pick,
+                reason="partial_probe",
+                now=ts,
+                tone="neutral",
+                intent=intent,
+                flags=flags,
             )
-        return self._pivot_decision(ts, reason="no_unused_probes", positive=False)
+        return self._pivot_decision(
+            ts,
+            reason="no_unused_probes",
+            positive=False,
+            intent=intent,
+            flags=flags,
+        )
 
     def _emit_probe(
         self,
@@ -620,6 +1098,8 @@ class InterviewController:
         reason: str,
         now: float,
         tone: Tone = "neutral",
+        intent: TurnIntent | None = None,
+        flags: dict[str, bool] | None = None,
     ) -> Decision:
         pt, idx, text = pick
         state.used_probes.add((pt, idx))
@@ -629,6 +1109,7 @@ class InterviewController:
         self._last_probe_type = pt
         self._last_question_text = text
         self._last_question_ts = now
+        self._reset_silence()
         return self._decision(
             "ask_probe",
             [text],
@@ -637,4 +1118,6 @@ class InterviewController:
             reason=reason,
             now=now,
             tone=tone,
+            intent=intent,
+            flags=flags,
         )

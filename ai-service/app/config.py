@@ -71,6 +71,11 @@ class Settings(BaseSettings):
     interview_strong_coverage: float = 0.7
     interview_weak_coverage: float = 0.35
     interview_turn_log: bool = False
+    interview_grace_complete_ms: int = 700
+    interview_grace_medium_ms: int = 1500
+    interview_grace_incomplete_ms: int = 3000
+    interview_grace_thinking_ms: int = 20000
+    interview_no_response_s: int = 12
 
     mongodb_uri: SecretStr | None = None
     jwt_secret: SecretStr | None = None
