@@ -49,7 +49,7 @@
     {"id": "t047", "split": "tune", "text": "let me think", "intent": "thinking"},
     {"id": "t048", "split": "tune", "text": "give me a second", "intent": "thinking"},
     {"id": "t049", "split": "tune", "text": "hold on", "intent": "thinking"},
-    {"id": "t050", "split": "tune", "text": "umm", "intent": "thinking"},
+    {"id": "t050", "split": "tune", "text": "let me remember", "intent": "thinking"},
     {"id": "t051", "split": "tune", "text": "yes", "intent": "ack_only", "flags": {"answer_closed": false}},
     {"id": "t052", "split": "tune", "text": "okay", "intent": "ack_only", "flags": {"answer_closed": false}},
     {"id": "t053", "split": "tune", "text": "not really", "intent": "ack_only", "flags": {"answer_closed": false}},

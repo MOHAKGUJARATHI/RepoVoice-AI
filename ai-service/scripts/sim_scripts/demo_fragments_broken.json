@@ -1,0 +1,10 @@
+[
+  {
+    "fragments": [
+      { "say": "um", "pause_s": 6.0 },
+      { "say": "so...", "pause_s": 6.0 },
+      { "say": "the token", "pause_s": 6.0 },
+      { "say": "goes through express routes and middleware verifies JWT before MongoDB", "pause_s": 0.0 }
+    ]
+  }
+]

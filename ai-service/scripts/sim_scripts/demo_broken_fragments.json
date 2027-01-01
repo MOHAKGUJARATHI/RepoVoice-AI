@@ -1,9 +1,0 @@
-[
-  {
-    "fragments": [
-      { "say": "So first the request comes to Express", "pause_s": 5.0 },
-      { "say": "then the middleware checks the JWT token", "pause_s": 5.0 },
-      { "say": "and saves the task inside MongoDB", "pause_s": 20.0, "hold_open": true }
-    ]
-  }
-]

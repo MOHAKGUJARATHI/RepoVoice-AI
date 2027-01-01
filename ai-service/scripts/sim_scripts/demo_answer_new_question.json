@@ -1,4 +1,0 @@
-[
-  { "say": "Requests enter Express routes and middleware verifies JWT before saving tasks in MongoDB.", "gap_s": 0.0 },
-  { "barge_in_after_s": 4.5, "say": "We chose MongoDB because task documents evolve quickly across sprints.", "final": true }
-]

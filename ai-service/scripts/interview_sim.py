@@ -1,4 +1,4 @@
-"""Text-only deterministic interview simulator with patience ladder and interruption recovery."""
+"""Text-only deterministic interview simulator for two-regime adaptive turn-taking."""
 
 from __future__ import annotations
 
@@ -21,7 +21,12 @@ from app.interview.controller import (  # noqa: E402
     load_interview_graph,
 )
 from app.interview.intents import classify_turn, count_informative_tokens  # noqa: E402
-from app.interview.turn_taking import BARE_REPEAT_WINDOW_S, TurnAggregator  # noqa: E402
+from app.interview.turn_taking import (  # noqa: E402
+    APOLOGY_MAX_INFO_WORDS,
+    BARE_REPEAT_WINDOW_S,
+    TurnAggregator,
+    TurnPoll,
+)
 
 
 def _format_flags(flags: dict[str, bool]) -> str:
@@ -34,18 +39,27 @@ def _print_decision(
     dec: Decision,
     *,
     kind_label: str | None = None,
+    regime: str | None = None,
     stage: str | None = None,
-    hold_ms: float | None = None,
+    silence_ms: int | None = None,
+    base_ms: int | None = None,
+    rollbacks: int | None = None,
     intent: str | None = None,
     flags: dict[str, bool] | None = None,
 ) -> None:
     extras: list[str] = []
+    if regime is not None:
+        extras.append(f"regime={regime}")
     if kind_label is not None:
         extras.append(f"assess={kind_label}")
     if stage is not None:
         extras.append(f"stage={stage}")
-    if hold_ms is not None:
-        extras.append(f"hold={hold_ms:.0f}ms")
+    if silence_ms is not None:
+        extras.append(f"silence={silence_ms}ms")
+    if base_ms is not None:
+        extras.append(f"base={base_ms}ms")
+    if rollbacks is not None:
+        extras.append(f"rb={rollbacks}")
     if intent is not None:
         extras.append(f"intent={intent}")
     if flags is not None:
@@ -84,36 +98,63 @@ class _SimRunner:
         self.prev_snap: ControllerSnapshot | None = None
         self.prev_merged: str = ""
         self.prev_started_at: float | None = None
-        self.prev_interrupted_once = False
+        self.prev_node_key: str | None = None
+        self.rollbacks_on_question: int = 0
         self.apology_pending = False
         self.turn_idx = 0
+
+    def _can_rollback(self) -> bool:
+        return (
+            self.prev_snap is not None
+            and self.prev_started_at is not None
+            and self.rollbacks_on_question < self.settings.interview_max_rollbacks_per_question
+            and (self.now - self.prev_started_at)
+            <= self.settings.interview_continuation_window_s + 1e-9
+        )
 
     def advance_until(self, limit_ts: float) -> None:
         while self.ctrl.phase != "done":
             poll = self.agg.poll(now=self.now)
             if poll.state == "idle":
                 break
+            if poll.next_event == "apology":
+                self.apology_pending = False
+                ap = self.ctrl.apology_decision(now=self.now)
+                self.agg.keep_open_after_apology(now=self.now)
+                print(f"  [t={self.now:.2f}s apology after silence]")
+                _print_decision(
+                    f"turn {self.turn_idx}:apology",
+                    ap,
+                    kind_label="empty",
+                    regime="no_answer",
+                    stage="none",
+                    base_ms=self.agg.base_ms,
+                    rollbacks=self.rollbacks_on_question,
+                )
+                continue
             if poll.ack_thinking:
                 ack = self.ctrl.ack_thinking(now=self.now)
                 _print_decision(
                     f"turn {self.turn_idx}:ack",
                     ack,
                     kind_label="thinking",
+                    regime=poll.regime,
                     stage=poll.patience_stage,
-                    hold_ms=poll.held_ms,
+                    base_ms=self.agg.base_ms,
                     intent="thinking",
                 )
             if poll.next_event in ("nudge1", "nudge2") and poll.state == "holding":
                 ev = poll.next_event
                 dec = self.ctrl.on_patience_event(ev, poll.merged_text, now=self.now)
                 if dec is not None:
-                    print(f"  [t={self.now:.1f}s ladder -> {ev}]")
+                    print(f"  [t={self.now:.2f}s ladder -> {ev}]")
                     _print_decision(
                         f"turn {self.turn_idx}:{ev}",
                         dec,
-                        kind_label=(poll.assessment.kind if poll.assessment else "open"),
+                        kind_label=(poll.assessment.kind if poll.assessment else "empty"),
+                        regime="no_answer",
                         stage=ev,
-                        hold_ms=poll.held_ms,
+                        base_ms=self.agg.base_ms,
                     )
             elif poll.state == "ready":
                 self._dispatch(poll)
@@ -122,24 +163,22 @@ class _SimRunner:
                 break
             self.now = poll.deadline
 
-    def _dispatch(self, poll_obj: object) -> None:
-        from app.interview.turn_taking import TurnPoll
-
-        poll = cast(TurnPoll, poll_obj)
+    def _dispatch(self, poll: TurnPoll) -> None:
         kind_label = poll.assessment.kind if poll.assessment else "-"
         if poll.next_event == "move_on":
             self.apology_pending = False
             dec = self.ctrl.on_patience_event("move_on", poll.merged_text, now=self.now)
             if dec is not None:
-                print(f"  [t={self.now:.1f}s ladder -> move_on]")
-                if poll.merged_text:
-                    print(f"  Merged: {poll.merged_text}")
+                self.agg.record_clean_decision()
+                print(f"  [t={self.now:.2f}s ladder -> move_on]")
                 _print_decision(
                     f"turn {self.turn_idx}:move_on",
                     dec,
                     kind_label=kind_label,
+                    regime="no_answer",
                     stage="move_on",
-                    hold_ms=poll.held_ms,
+                    base_ms=self.agg.base_ms,
+                    rollbacks=self.rollbacks_on_question,
                     intent=dec.intent,
                     flags=dec.flags,
                 )
@@ -153,25 +192,35 @@ class _SimRunner:
         allow_bare = since is not None and since <= BARE_REPEAT_WINDOW_S
         snap = self.ctrl.snapshot()
         cls = classify_turn(poll.merged_text)
-        print(f"  Merged: {poll.merged_text}")
+        print(f"  Merged (t={self.now:.2f}s): {poll.merged_text}")
         dec = self.ctrl.on_answer(
             poll.merged_text,
             now=self.now,
+            force_answer_closed=poll.thinking_with_content,
             allow_bare_repeat=allow_bare,
         )
+        new_key = f"{dec.node_id}:{dec.probes_used}"
         if was_cont:
             dec = self.ctrl.prefix_with_interrupt_apology(dec)
+            self.prev_started_at = self.now
         elif dec.kind not in ("repeat", "nudge", "ack_thinking", "apology"):
+            if new_key != self.prev_node_key:
+                self.rollbacks_on_question = 0
+                self.prev_node_key = new_key
             self.prev_snap = snap
             self.prev_merged = poll.merged_text
             self.prev_started_at = self.now
-            self.prev_interrupted_once = False
+            self.agg.record_clean_decision()
+
         _print_decision(
             f"turn {self.turn_idx}",
             dec,
             kind_label=kind_label,
+            regime=poll.regime,
             stage=poll.patience_stage,
-            hold_ms=poll.held_ms,
+            silence_ms=poll.silence_ms,
+            base_ms=self.agg.base_ms,
+            rollbacks=self.rollbacks_on_question,
             intent=("repeat_request" if allow_bare and dec.kind == "repeat" else cls.intent),
             flags=dec.flags,
         )
@@ -180,45 +229,38 @@ class _SimRunner:
 
     def handle_barge_in(self, after_s: float) -> None:
         self.now += max(0.0, after_s)
-        patience = self.settings.resolve_patience()
-        can_rb = (
-            self.prev_snap is not None
-            and not self.prev_interrupted_once
-            and self.prev_started_at is not None
-            and (self.now - self.prev_started_at) <= patience.continuation_window_s + 1e-9
-        )
-        if can_rb and self.prev_snap is not None:
-            print(
-                f"  [t={self.now:.1f}s barge_in -> ROLLBACK continuation "
-                f"(within {patience.continuation_window_s:.1f}s)]"
-            )
+        if self._can_rollback() and self.prev_snap is not None:
             self.ctrl.restore(self.prev_snap)
-            self.prev_interrupted_once = True
+            self.rollbacks_on_question += 1
+            new_base = self.agg.record_rollback()
             self.apology_pending = True
             self.agg.reopen(self.prev_merged, now=self.now)
+            print(
+                f"  [t={self.now:.2f}s barge_in -> ROLLBACK #{self.rollbacks_on_question} "
+                f"base_ms={new_base} (within {self.settings.interview_continuation_window_s:.1f}s)]"
+            )
         else:
-            print(f"  [t={self.now:.1f}s barge_in -> NORMAL (no rollback)]")
+            print(
+                f"  [t={self.now:.2f}s barge_in -> NORMAL (no rollback; "
+                f"rb={self.rollbacks_on_question}/{self.settings.interview_max_rollbacks_per_question})]"
+            )
             self.apology_pending = False
             self.agg.reset()
 
     def handle_fragment(self, text: str, pause_s: float, *, final: bool) -> None:
-        print(f"  You: {text}")
-        self.agg.add_fragment(text, now=self.now)
+        hangover_s = float(self.settings.interview_vad_hangover_ms) / 1000.0
+        eos_ts = self.now + hangover_s
+        print(f"  You (t_end={self.now:.2f}s, eos={eos_ts:.2f}s): {text}")
+        self.now = eos_ts
+        self.agg.add_fragment(text, now=self.now, eos_arrival_ts=eos_ts)
         if self.apology_pending and self.agg.is_reopened:
             new_part = self.agg.new_text
-            if new_part and count_informative_tokens(new_part) <= 4:
-                self.apology_pending = False
-                ap = self.ctrl.apology_decision(now=self.now)
-                self.agg.keep_open_after_apology(now=self.now)
-                _print_decision(
-                    f"turn {self.turn_idx}:apology",
-                    ap,
-                    kind_label="open",
-                    stage="none",
-                )
-                target = self.now + (30.0 if final else pause_s)
+            if new_part and count_informative_tokens(new_part) <= APOLOGY_MAX_INFO_WORDS:
+                self.agg.schedule_delayed_apology(now=self.now, eos_arrival_ts=eos_ts)
+                target = self.now + (5.0 if final else pause_s)
                 self.advance_until(target)
-                self.now = max(self.now, target)
+                if not final:
+                    self.now = max(self.now, target)
                 return
         target = self.now + (30.0 if final else pause_s)
         self.advance_until(target)
@@ -234,7 +276,7 @@ def _run_script(ctrl: InterviewController, settings: Settings, script_path: Path
 
     runner = _SimRunner(ctrl, settings)
     start_dec = ctrl.on_start(now=runner.now)
-    _print_decision("start", start_dec)
+    _print_decision("start", start_dec, base_ms=runner.agg.base_ms)
     runner.agg.note_interviewer_finished(now=runner.now)
 
     for entry in cast(list[object], raw):
@@ -286,13 +328,12 @@ def _run_script(ctrl: InterviewController, settings: Settings, script_path: Path
         gap_s = float(gap_val) if isinstance(gap_val, (int, float)) else 0.0
         runner.now += max(0.0, gap_s)
         say = str(item.get("say", ""))
-        print(f"\n  You (t={runner.now:.1f}s): {say}")
-        runner.agg.add_fragment(say, now=runner.now)
-        runner.advance_until(runner.now + 30.0)
+        print("")
+        runner.handle_fragment(say, 0.0, final=True)
 
     print(
         f"\nsummary: turns={len(ctrl.turns)} nodes_covered={ctrl.nodes_covered} "
-        f"elapsed_s={runner.now:.1f} patience={settings.resolve_patience().name}"
+        f"elapsed_s={runner.now:.2f} base_ms={runner.agg.base_ms}"
     )
     return 0
 

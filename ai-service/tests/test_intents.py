@@ -87,10 +87,13 @@ from app.interview.intents import TurnIntent, classify_turn, is_bare_repeat, is_
         ("let me think", "thinking"),
         ("give me a second", "thinking"),
         ("hold on", "thinking"),
-        ("umm", "thinking"),
-        ("hmm", "thinking"),
-        ("uh", "thinking"),
-        # ack_only (including standalone answer_closed phrases)
+        ("let me recall", "thinking"),
+        ("let me remember", "thinking"),
+        ("just a moment", "thinking"),
+        # ack_only (including fillers and standalone answer_closed phrases)
+        ("umm", "ack_only"),
+        ("hmm", "ack_only"),
+        ("uh", "ack_only"),
         ("", "ack_only"),
         ("yes", "ack_only"),
         ("no", "ack_only"),
