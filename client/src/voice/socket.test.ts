@@ -97,6 +97,7 @@ describe("parseServerMessage", () => {
       fragments_count: null,
       base_ms: null,
       turn_gap_ms: null,
+      turn_kind: null,
     });
     expect(
       parseServerMessage(
@@ -242,6 +243,7 @@ describe("parseServerMessage", () => {
       fragments_count: null,
       base_ms: null,
       turn_gap_ms: null,
+      turn_kind: null,
     });
 
     expect(

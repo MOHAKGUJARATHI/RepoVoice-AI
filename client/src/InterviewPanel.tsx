@@ -196,7 +196,9 @@ export function InterviewPanel({
             </div>
             <div>
               <span className="block text-[10px] uppercase text-slate-500">
-                Hold
+                {state.waiting_for === "continuation"
+                  ? "Waiting so far"
+                  : "Hold applied"}
               </span>
               <span data-testid="interview-hold-ms" className="font-mono">
                 {formatOptionalMs(state.hold_ms)}

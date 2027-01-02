@@ -1,5 +1,8 @@
 export type VoiceStatus = "listening" | "thinking" | "speaking";
 
+export type TurnKind =
+  "answer" | "nudge" | "apology" | "move_on" | "ack" | "repeat" | "confirm";
+
 export interface LatencyPayload {
   type: "latency";
   stt_ms: number | null;
@@ -17,6 +20,7 @@ export interface LatencyPayload {
   total_turn_ms?: number | null;
   fragments_count?: number | null;
   turn_gap_ms?: number | null;
+  turn_kind?: TurnKind | null;
 }
 
 export interface InterviewStateMessage {
@@ -95,6 +99,22 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function asNullableNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+const VALID_TURN_KINDS: ReadonlySet<string> = new Set([
+  "answer",
+  "nudge",
+  "apology",
+  "move_on",
+  "ack",
+  "repeat",
+  "confirm",
+]);
+
+function asNullableTurnKind(value: unknown): TurnKind | null {
+  return typeof value === "string" && VALID_TURN_KINDS.has(value)
+    ? (value as TurnKind)
+    : null;
 }
 
 /**
@@ -190,6 +210,7 @@ export function parseServerMessage(raw: string): ServerMessage | null {
         total_turn_ms: asNullableNumber(parsed["total_turn_ms"]),
         fragments_count: asNullableNumber(parsed["fragments_count"]),
         turn_gap_ms: asNullableNumber(parsed["turn_gap_ms"]),
+        turn_kind: asNullableTurnKind(parsed["turn_kind"]),
       };
     }
     case "latency_question": {

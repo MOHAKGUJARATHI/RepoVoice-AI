@@ -61,6 +61,7 @@ describe("InterviewPanel", () => {
     expect(screen.getByTestId("interview-regime").textContent).toBe("answer");
     expect(screen.getByTestId("interview-base-ms").textContent).toBe("2600 ms");
     expect(screen.getByTestId("interview-hold-ms").textContent).toBe("1500 ms");
+    expect(screen.getByText("Waiting so far")).toBeTruthy();
     expect(screen.getByTestId("interview-total-turn-ms").textContent).toBe(
       "8650 ms",
     );
@@ -113,5 +114,31 @@ describe("InterviewPanel", () => {
     );
     expect(screen.getByText("overview")).toBeTruthy();
     expect(screen.getByText("18")).toBeTruthy();
+
+    render(
+      <InterviewPanel
+        state={{
+          type: "interview_state",
+          node_index: 1,
+          node_total: 2,
+          node_id: "overview",
+          phase: "asking",
+          probe_state: null,
+          probes_used: 0,
+          coverage: 0.5,
+          signals_hit: 1,
+          signals_total: 2,
+          time_left_s: 300,
+          reason: "partial_probe",
+          waiting_for: "answer",
+          hold_ms: 2000,
+        }}
+        endInfo={null}
+        summaryRows={[]}
+        canEnd={true}
+        onEndInterview={onEnd}
+      />,
+    );
+    expect(screen.getByText("Hold applied")).toBeTruthy();
   });
 });

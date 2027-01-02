@@ -166,6 +166,11 @@ export function DevVoicePage({
     count: 0,
     medianMs: null,
     p90Ms: null,
+    processing: { count: 0, medianMs: null, p90Ms: null },
+    turnGap: { count: 0, medianMs: null, p90Ms: null },
+    nudgeCount: 0,
+    moveOnCount: 0,
+    otherCount: 0,
   });
   const [diagnostics, setDiagnostics] = useState<TurnDiagnostics>({
     framesReceived: 0,
@@ -196,6 +201,7 @@ export function DevVoicePage({
   const metricsRef = useRef<MetricsHistory>(new MetricsHistory(50));
   const turnCounterRef = useRef<number>(0);
   const endOfSpeechMsRef = useRef<number | null>(null);
+  const pendingLatencyAnnotateRef = useRef<boolean>(false);
   const currentFirstQuestionMsRef = useRef<number | null>(null);
   const currentGapMsRef = useRef<number | null>(null);
   const activeRef = useRef<boolean>(false);
@@ -274,6 +280,7 @@ export function DevVoicePage({
       gapMs: currentGapMsRef.current,
     };
     metricsRef.current.add(record);
+    pendingLatencyAnnotateRef.current = true;
     setLastTurn(record);
     setSummary(metricsRef.current.summary());
   };
@@ -348,6 +355,33 @@ export function DevVoicePage({
         if (msg.first_question_audio_ms !== null) {
           currentFirstQuestionMsRef.current = msg.first_question_audio_ms;
           setLastQuestionMs(msg.first_question_audio_ms);
+        }
+        if (pendingLatencyAnnotateRef.current) {
+          pendingLatencyAnnotateRef.current = false;
+          metricsRef.current.annotateLast({
+            turnKind: msg.turn_kind ?? null,
+            processingMs: msg.processing_ms ?? null,
+            turnGapMs: msg.turn_gap_ms ?? null,
+          });
+          setSummary(metricsRef.current.summary());
+        } else if (
+          msg.turn_kind === "nudge" ||
+          msg.turn_kind === "move_on" ||
+          msg.turn_kind === "apology" ||
+          msg.turn_kind === "ack" ||
+          msg.turn_kind === "confirm"
+        ) {
+          turnCounterRef.current += 1;
+          metricsRef.current.add({
+            turnIndex: turnCounterRef.current,
+            turnKind: msg.turn_kind,
+            clientTotalMs: null,
+            processingMs: msg.processing_ms ?? null,
+            turnGapMs: msg.turn_gap_ms ?? null,
+            firstQuestionAudioMs: msg.first_question_audio_ms,
+            gapMs: null,
+          });
+          setSummary(metricsRef.current.summary());
         }
         break;
       case "latency_question":
@@ -764,12 +798,43 @@ export function DevVoicePage({
             </thead>
             <tbody className="divide-y divide-slate-800/70 text-slate-200">
               <tr>
-                <td className="py-2 pr-4">client_total_ms</td>
+                <td className="py-2 pr-4">client_total_ms (answer/repeat)</td>
                 <td className="py-2 pr-4">
                   {formatMs(lastTurn?.clientTotalMs)}
                 </td>
-                <td className="py-2 pr-4">{formatMs(summary.medianMs)}</td>
-                <td className="py-2">{formatMs(summary.p90Ms)}</td>
+                <td className="py-2 pr-4">
+                  {formatMs(summary.medianMs)} (n={summary.count})
+                </td>
+                <td className="py-2">
+                  {formatMs(summary.p90Ms)} (n={summary.count})
+                </td>
+              </tr>
+              <tr>
+                <td className="py-2 pr-4">processing_ms (answer/repeat)</td>
+                <td className="py-2 pr-4">
+                  {formatMs(lastLatency?.processing_ms)}
+                </td>
+                <td className="py-2 pr-4">
+                  {formatMs(summary.processing.medianMs)} (n=
+                  {summary.processing.count})
+                </td>
+                <td className="py-2">
+                  {formatMs(summary.processing.p90Ms)} (n=
+                  {summary.processing.count})
+                </td>
+              </tr>
+              <tr>
+                <td className="py-2 pr-4">turn_gap_ms (answer/repeat)</td>
+                <td className="py-2 pr-4">
+                  {formatMs(lastLatency?.turn_gap_ms)}
+                </td>
+                <td className="py-2 pr-4">
+                  {formatMs(summary.turnGap.medianMs)} (n=
+                  {summary.turnGap.count})
+                </td>
+                <td className="py-2">
+                  {formatMs(summary.turnGap.p90Ms)} (n={summary.turnGap.count})
+                </td>
               </tr>
               <tr>
                 <td className="py-2 pr-4">first_question_audio_ms</td>
@@ -788,9 +853,14 @@ export function DevVoicePage({
             </tbody>
           </table>
         </div>
+        <p className="mt-2 text-xs text-slate-400">
+          Excluded from latency stats: nudges={summary.nudgeCount} move_ons=
+          {summary.moveOnCount} other={summary.otherCount}
+        </p>
         {lastLatency && (
           <p className="mt-3 font-mono text-xs text-slate-400">
-            server latency: stt={formatMs(lastLatency.stt_ms)} decision=
+            server latency: kind={lastLatency.turn_kind ?? "—"} stt=
+            {formatMs(lastLatency.stt_ms)} decision=
             {formatMs(lastLatency.decision_ms)} proc=
             {formatMs(lastLatency.processing_ms)} base=
             {formatMs(lastLatency.base_ms)} grace=
