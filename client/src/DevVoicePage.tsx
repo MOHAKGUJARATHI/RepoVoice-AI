@@ -92,6 +92,7 @@ export interface DevVoicePageProps {
   apiBaseUrl?: string;
   wsBaseUrl?: string;
   sessionId?: string;
+  presetAudioMode?: "headphones" | "speakers";
   createSocket?: (options: VoiceSocketOptions) => SocketLike;
   createCapture?: (options: VoiceCaptureOptions) => CaptureLike;
   createPlayer?: (options: PcmPlayerOptions) => PlayerLike;
@@ -123,6 +124,7 @@ export function DevVoicePage({
   apiBaseUrl = DEFAULT_API_BASE,
   wsBaseUrl = DEFAULT_WS_BASE,
   sessionId = DEFAULT_SESSION_ID,
+  presetAudioMode = "headphones",
   createSocket = (opts) => new VoiceSocketClient(opts),
   createCapture = (opts) => new VoiceCapture(opts),
   createPlayer = (opts) => new PcmPlayer(opts),
@@ -146,13 +148,13 @@ export function DevVoicePage({
     DEFAULT_START_BUFFER_MS,
   );
   const [noiseSuppression, setNoiseSuppression] = useState<boolean>(
-    AUDIO_MODE_SETTINGS.headphones.noiseSuppression,
+    AUDIO_MODE_SETTINGS[presetAudioMode].noiseSuppression,
   );
   const [autoGainControl, setAutoGainControl] = useState<boolean>(
-    AUDIO_MODE_SETTINGS.headphones.autoGainControl,
+    AUDIO_MODE_SETTINGS[presetAudioMode].autoGainControl,
   );
   const [echoCancellation, setEchoCancellation] = useState<boolean>(
-    AUDIO_MODE_SETTINGS.headphones.echoCancellation,
+    AUDIO_MODE_SETTINGS[presetAudioMode].echoCancellation,
   );
   const audioSettings = {
     noiseSuppression,
