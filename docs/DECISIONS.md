@@ -174,3 +174,8 @@
 
 
 
+
+- 2027-01-02: T4e follow-up #4 — substantive threshold, last-fragment `hold_ms`, and `stalled_pivot` (live run findings):
+  - **Substantive threshold (`intents.py`, `turn_taking.py`):** Lowered from `>= 5` informative tokens (or tech marker + `>= 3`) to `>= 3` informative tokens (or tech marker + `>= 2`), after stripping thinking cues, fillers, `dont_know` phrases, and standalone ack words (`strip_non_substantive_cues`). Short answers (`< 8` informative tokens) keep `INTERVIEW_SHORT_EXTRA_MS` (`+1000 ms`, so `3000 ms` total from `t_end_est`). Fixes `"It checks the cookie first."` previously entering the `no_answer` ladder and waiting `7.4 s` for a nudge, while keeping `"um so"` and `"the token"`/`"the jwt"` in `no_answer`.
+  - **Metrics accounting (`turn_taking.py`, `turn_timer.py`, `ws_handler.py`, `client/`):** `hold_ms` and `grace_ms` are now measured from the estimated real end of speech of the **last** fragment (`t_end_est`) to decision, so merged turns no longer report cumulative gaps like `22391 ms`. Added `total_turn_ms` (first fragment arrival to decision) and `fragments_count` as separate fields across `TurnPoll`, `TurnTimer`, the `latency` and `interview_state` WS payloads, the local dev turn log, and `InterviewPanel.tsx`.
+  - **Stalled-node rule (`controller.py`, `scripts/sim_scripts/demo_stalled.json`):** Tracked `consecutive_stalled_answers` per node (snapshot-preserved). Two consecutive unhedged substantive answers (`>= 8` informative tokens each) on the same node that add no new signal hit trigger a neutral pivot with `reason="stalled_pivot"` (unless the node is already at strong coverage). Resets on new hits, `dont_know`, `ack_only`, silence non-answers, hedged answers, or `< 8` informative tokens.
