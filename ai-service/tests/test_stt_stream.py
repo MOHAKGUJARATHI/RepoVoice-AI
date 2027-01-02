@@ -128,12 +128,15 @@ class _FakeWs:
     def __init__(self, incoming: list[str | bytes | Exception]) -> None:
         self.sent: list[str | bytes] = []
         self.closed = False
+        self.keepalive_sent = asyncio.Event()
         self._incoming: asyncio.Queue[str | bytes | Exception] = asyncio.Queue()
         for item in incoming:
             self._incoming.put_nowait(item)
 
     async def send(self, message: str | bytes) -> None:
         self.sent.append(message)
+        if message == json.dumps({"type": "KeepAlive"}):
+            self.keepalive_sent.set()
 
     async def recv(self) -> str | bytes:
         item = await self._incoming.get()
@@ -191,7 +194,7 @@ async def test_deepgram_session_parses_events_forwards_audio_and_closes(
         async with DeepgramSttSession(cfg, connector=_connector) as session:
             assert captured_headers == {"Authorization": f"Token {secret_key}"}
             await session.send_audio(b"\x01\x02" * 10)
-            await asyncio.sleep(0.05)  # allow keepalive loop to fire once
+            await asyncio.wait_for(fake_ws.keepalive_sent.wait(), timeout=2.0)
 
             collected = [event async for event in session.events()]
 

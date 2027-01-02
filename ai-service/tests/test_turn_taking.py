@@ -232,3 +232,49 @@ def test_tech_token_plus_one_info_is_not_substantive_but_two_is() -> None:
     assert ok.kind == "answer"
     assert ok.substantive is True
     assert ok.silence_ms == 3000
+
+
+def test_long_20s_speech_then_2s_silence_reports_hold_ms_2000() -> None:
+    s = Settings(interview_vad_hangover_ms=350, interview_silence_after_answer_ms=2000)
+    agg = TurnAggregator(s, clock=lambda: 0.0)
+    agg.note_interviewer_finished(now=0.0)
+
+    # Candidate speaks continuously for 20 seconds (t=1.0 -> t=21.0).
+    agg.on_speech_start(now=1.0)
+    agg.add_fragment(
+        "Requests enter express routes, auth middleware verifies the JWT token, "
+        "checks subscription plan limits, and persists tasks inside MongoDB.",
+        now=21.0,
+        eos_arrival_ts=21.0,
+    )
+    # t_end_est = 20.65, decision at 22.65 -> hold_ms = 2000 ms (NOT 21650 ms).
+    p_hold = agg.poll(now=21.0)
+    assert p_hold.held_ms == pytest.approx(350.0)
+    p_ready = agg.poll(now=22.65)
+    assert p_ready.state == "ready"
+    assert p_ready.held_ms == pytest.approx(2000.0)
+
+    # Prior filler fragment + 20 s speech: hold_ms is still 2000 ms, total_turn_ms tracks full turn.
+    agg2 = TurnAggregator(s, clock=lambda: 0.0)
+    agg2.add_fragment("um", now=1.0, eos_arrival_ts=1.0)
+    agg2.on_speech_start(now=2.0)
+    assert agg2.poll(now=10.0).held_ms == 0.0
+    agg2.add_fragment(
+        "Requests enter express routes, auth middleware verifies the JWT token, "
+        "checks subscription plan limits, and persists tasks inside MongoDB.",
+        now=22.0,
+        eos_arrival_ts=22.0,
+    )
+    p2_ready = agg2.poll(now=23.65)
+    assert p2_ready.state == "ready"
+    assert p2_ready.held_ms == pytest.approx(2000.0)
+    assert p2_ready.total_turn_ms == pytest.approx(22650.0)
+    assert p2_ready.fragments_count == 2
+
+
+def test_attention_check_uses_command_grace() -> None:
+    s = Settings(interview_command_ms=800)
+    res = assess_turn("Hello, are you there?", None, 2000, settings=s)
+    assert res.kind == "closed"
+    assert res.silence_ms == 800
+    assert res.reasons == ["command:attention_check"]

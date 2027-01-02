@@ -1,7 +1,7 @@
 import asyncio
 import logging
-import time
-from collections.abc import AsyncIterator
+import threading
+from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractContextManager
 from typing import Any, Protocol, Self, cast
 
@@ -54,6 +54,7 @@ class _FakeSttSession:
         self._connect_error = connect_error
         self.received_audio: list[bytes] = []
         self.finalize_count = 0
+        self.finalized = threading.Event()
         self.entered = False
         self.exited = False
 
@@ -75,6 +76,7 @@ class _FakeSttSession:
 
     async def finalize(self) -> None:
         self.finalize_count += 1
+        self.finalized.set()
 
     async def events(self) -> AsyncIterator[SttEvent]:
         while True:
@@ -84,7 +86,11 @@ class _FakeSttSession:
             yield item
 
 
-def _make_app(session: _FakeSttSession) -> FastAPI:
+def _make_app(
+    session: _FakeSttSession,
+    *,
+    clock: Callable[[], float] | None = None,
+) -> FastAPI:
     test_app = FastAPI()
     registry = SessionRegistry()
     settings = Settings(service_token=SecretStr(TEST_SECRET), client_origin=VALID_ORIGIN)
@@ -98,6 +104,7 @@ def _make_app(session: _FakeSttSession) -> FastAPI:
             settings=settings,
             registry=registry,
             stt_factory=lambda: session,
+            clock=clock,
         )
 
     return test_app
@@ -197,7 +204,9 @@ def test_ws_stt_end_of_speech_only_marks_timer() -> None:
             self._queue.put_nowait(event)
 
     fake = _ManualSttSession(hold_open=True)
-    client = cast(_WsTestClient, cast(object, TestClient(_make_app(fake))))
+    now_box = [10.0]
+    app = _make_app(fake, clock=lambda: now_box[0])
+    client = cast(_WsTestClient, cast(object, TestClient(app)))
     token = mint_ws_token("sess-stt-eos", TEST_SECRET, 60)
 
     with client.websocket_connect(
@@ -209,7 +218,9 @@ def test_ws_stt_end_of_speech_only_marks_timer() -> None:
 
         ws.send_bytes(b"\x01\x02" * 320)
         ws.send_json({"type": "end_of_speech"})
-        time.sleep(0.05)
+        assert fake.finalized.wait(timeout=2.0)
+        # Advance injectable clock deterministically instead of sleeping.
+        now_box[0] = 10.05
         # Streaming continues cleanly after end_of_speech (e.g. silence padding).
         ws.send_bytes(b"\x00\x00" * 320)
 
@@ -220,7 +231,7 @@ def test_ws_stt_end_of_speech_only_marks_timer() -> None:
         latency = cast(dict[str, Any], ws.receive_json())
         assert latency["type"] == "latency"
         assert isinstance(latency["stt_ms"], float)
-        assert latency["stt_ms"] >= 40.0
+        assert latency["stt_ms"] == 50.0
         assert ws.receive_json() == {"type": "status", "state": "listening"}
         ws.send_json({"type": "end"})
 

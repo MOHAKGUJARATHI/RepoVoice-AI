@@ -478,3 +478,40 @@ def test_stalled_pivot_after_partial_hit_then_two_flat_answers() -> None:
     assert p3.kind == "pivot"
     assert p3.reason == "stalled_pivot"
     assert p3.tone == "neutral"
+
+
+def test_soft_finish_and_attention_check() -> None:
+    from app.interview.phrases import ATTENTION_ACK_POOL
+
+    g = _load_sample()
+    s = Settings(interview_max_minutes=10, interview_max_probes_per_node=3)
+    ctrl = InterviewController(g, s, clock=lambda: 0.0, rng=random.Random(7))
+    start = ctrl.on_start(now=0.0)
+    seed_q = start.caption_chunks[-1]
+
+    # "Hello. I'm done here." -> confirm_end (NOT weak_clarify).
+    cf = ctrl.on_answer("Hello. I'm done here.", now=2.0)
+    assert cf.kind == "confirm_end"
+    assert cf.reason == "confirm_end"
+    assert cf.intent == "finish_request"
+    assert ctrl.pending_confirm_end is True
+
+    # Decline ending -> resumes the same question.
+    dec = ctrl.on_answer("No, continue.", now=4.0)
+    assert dec.reason == "confirm_end_declined"
+
+    # attention_check -> pool ack (no immediate repeat) + repeat last question, 0 probes used.
+    ac1 = ctrl.on_answer("Hello?", now=6.0)
+    assert ac1.kind == "repeat"
+    assert ac1.reason == "attention_check"
+    assert ac1.probes_used == 0
+    assert ac1.caption_chunks[0] in ATTENTION_ACK_POOL
+    assert ac1.caption_chunks[1] == seed_q
+
+    ac2 = ctrl.on_answer("Can you hear me?", now=8.0)
+    assert ac2.kind == "repeat"
+    assert ac2.reason == "attention_check"
+    assert ac2.probes_used == 0
+    assert ac2.caption_chunks[0] in ATTENTION_ACK_POOL
+    assert ac2.caption_chunks[0] != ac1.caption_chunks[0]
+    assert ac2.caption_chunks[1] == seed_q

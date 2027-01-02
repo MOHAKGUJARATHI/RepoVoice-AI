@@ -36,6 +36,7 @@ def test_turn_timer_computes_all_stages_in_ms() -> None:
         "fragments_count": None,
         "base_ms": None,
         "turn_gap_ms": 1125.0,
+        "turn_kind": None,
     }
 
 
@@ -66,6 +67,7 @@ def test_turn_timer_missing_marks_return_none() -> None:
         "fragments_count": None,
         "base_ms": None,
         "turn_gap_ms": None,
+        "turn_kind": None,
     }
 
     loopback_timer = TurnTimer()

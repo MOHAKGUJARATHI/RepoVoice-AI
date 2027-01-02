@@ -1,0 +1,14 @@
+[
+  {
+    "say": "Hello?"
+  },
+  {
+    "say": "Are you there?"
+  },
+  {
+    "say": "Hello, can you hear me?"
+  },
+  {
+    "say": "The frontend logs in, the Express backend verifies the JWT token, checks subscription limits, and calls the OpenAI API."
+  }
+]
