@@ -7,7 +7,7 @@
 | T0.3 | client scaffold | done | |
 | T0.4 | provider latency probe | done | |
 | T1.1 | resume link scanner | done | |
-| T1.2 | Express auth + upload | todo | |
+| T1.2 | Express auth + upload (will call T3.4 endpoints with X-Service-Token and move Lobby UI to real app) | todo | |
 | T1.3 | upload UI + RepoConfirmCard | todo | |
 | T2.1 | voice WS skeleton | done | |
 | T2.2 | streaming STT integration | done | |
@@ -28,13 +28,13 @@
 | T3.3b | question node generation, grounding validators, graph assembly, build orchestrator (Groq-first with pacing) | done | |
 | T3.3c | core-flow coverage, headline claim synthesis, per-claim diversity, limit enforcement, allowed_identifiers, signals_low, visible drop reasons | done | |
 | T3.3d | question quality pass: obvious seeds, templated probes, long identifiers in speech, route_chain identifier cap, second repair for high-value plans | todo | |
-| T3.4 | lobby API: POST build job, GET status with progress stages, in-memory graph store with TTL, service-token auth | todo | |
+| T3.4 | lobby API: POST build job, GET status with progress stages, in-memory graph store with TTL, service-token auth | done | |
 | T3.5 | Docker sandbox for the clone step in deployment | todo | |
 | T3.6 | pre-synthesized audio for seed questions and probes | todo | |
 | T3.7 | investigate Gemini builder latency (`gemini-3.8-flash` took 13-15 s on tiny requests, `gemini-3.5-flash` timed out at 20 s; test flash-lite models and minimal thinking) | todo | |
 | T4a | interview engine: deterministic Probe Controller over the Question Graph, prepared questions, no LLM in the live loop | done | |
 | T4b | LLM turn judge: labels only, speculative during the grace window, strict enum/index outputs, lexical fallback, never speaks LLM text | todo | |
-| T4c | pre-synthesized audio cache for greetings, seeds, probes, transitions, nudges | todo | |
+| T4c | pre-synthesized audio cache for greetings, seeds, probes, transitions, nudges (plugs into `preparing_voice` stage from T3.4) | todo | |
 | T4d | session transcript export for the grader | todo | |
 | T4e | turn-taking (hold logic, grace windows, silence handling) and intent understanding v2 (no LLM) | done | |
 
@@ -68,3 +68,4 @@
 - 2026-12-29: T3.3c core-flow coverage, headline claim synthesis, per-claim diversity, limit enforcement, `allowed_identifiers`, `signals_low`, and visible drop reasons done (`334` pytest tests, `1` skipped). Live GitHub build v3 (`CONTENT-GENERATOR-V2`, `claims-json` reused): `6/6` nodes (`overview`, `code-core-handler` `openAIController.js:352`, `code-generatewithopenaicompatible` `openAIController.js:61`, `code-checkapirequestlimit` `checkApiRequestLimit.js:4` w/ `signals_low=True`, `code-isauthenticated` `isAuthenticated.js:6`, `discovery-error-handling-middleware` `errormiddleware.js:1`); `2` dropped with offending names (`p2`: `['req.user', 'isAuthenticated', 'checkApiRequestLimit']`; `p7`: `['updateMany']`); `h1` (headline), `c8`, `c9` covered, `c10` (MVC) cleanly uncovered; `12` LLM calls (`openai/gpt-oss-120b`, `prompt=17973`, `completion=5324`), `total_s=186.3` (`llm_latency_ms=12843.0`, `pace_wait_ms=170158.0`), `remaining_daily_requests=55`. Replay (`--drafts-json`): identical `6/6` graph in `0` LLM calls (`7.7 s`).
 - 2026-12-30: T4a deterministic interview engine done (`app/interview/{signal_match,intents,phrases,controller}.py`, `ws_handler.py` engine path gated by `INTERVIEW_GRAPH_PATH`, `decision_ms` latency mark, `scripts/interview_sim.py` + 5 demo scripts + `tests/fixtures/graph_sample.json`, `scripts/interview_audit.py` + `tests/fixtures/calibration_answers.json`, `build_session_keyterms()`, `INTERVIEW_TURN_LOG`, `client/src/InterviewPanel.tsx` + WS parsing, `399` pytest tests, `1` skipped, `31` vitest tests). Calibration: tune `5/6 (83.3%)`, hold-out `6/6 (100.0%)`, overall `11/12 (91.7%)`. Added `T3.3d`, `T4b`, `T4c`, `T4d` to backlog. Zero live LLM/STT/TTS calls.
 - 2027-01-01: T4e turn-taking and intent understanding v2 done (`app/interview/turn_taking.py` two-regime policy: `answer` adaptive silence from `t_end_est` with `base_ms=2000` / `no_answer` `8/14/20s` ladder / thinking-with-content ack+`20s` / delayed apology `1.2s` / rollback cap `2` / `INTERVIEW_VAD_HANGOVER_MS=350`, `intents.py` v2 with 8 intents + 20 ASR repeat variants + 6 s bare-repeat + pragmatic flags, `phrases.py` neutral pools, `controller.py` `snapshot`/`restore` + `confirm_end`/`dont_know` ladder/thin generic follow-up/`answer_closed`, `ws_handler.py` injectable clock+scheduler + rollback/apology + `processing_ms`/`base_ms`/`regime`/`next_action_in_ms`/`rollbacks`, `client/` events + `InterviewPanel` live countdown `"deciding in X.Xs"`, `scripts/interview_sim.py` + 10 Follow-up #3 demos, `scripts/interview_audit.py --intents` + 144-sample `intents.json`). Updated `T4b` and `T4c` descriptions. Zero live LLM/STT/TTS calls.
+- 2027-01-02: T3.4 lobby build jobs, in-memory session graphs, and dev Lobby page done (`app/jobs/{store,runner}.py`, service-token `/build-jobs` + `/interview-sessions`, dev-only loopback `/dev/*` router with `replay=true`, WS session-graph lookup + keyterms, `client/src/LobbyPage.tsx` + `client/src/lobby/api.ts` + `App.tsx` switch, `scripts/job_probe.py`, `scripts/README.md`). Follow-ups noted: `T1.2` (Express proxy with `X-Service-Token`), `T4c` (`preparing_voice` audio pre-synth hook), `T5` (webcam lobby preview). Zero live LLM/STT/TTS calls.
