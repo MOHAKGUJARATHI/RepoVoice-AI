@@ -46,7 +46,10 @@ class TurnTimer:
     tts_first_byte: float | None = None
     first_audio_sent: float | None = None
     question_audio_started: float | None = None
+    hold_ms: float | None = None
     grace_ms: float | None = None
+    total_turn_ms: float | None = None
+    fragments_count: int | None = None
     base_ms: int | None = None
 
     def mark_end_of_speech(self, ts: float | None = None) -> None:
@@ -150,7 +153,10 @@ class TurnTimer:
             "opener_ms": self.opener_ms,
             "first_question_audio_ms": self.first_question_audio_ms,
             "total_ms": self.total_ms,
+            "hold_ms": self.hold_ms,
             "grace_ms": self.grace_ms,
+            "total_turn_ms": self.total_turn_ms,
+            "fragments_count": self.fragments_count,
             "base_ms": self.base_ms,
             "turn_gap_ms": self.turn_gap_ms,
         }

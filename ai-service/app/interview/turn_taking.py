@@ -136,6 +136,7 @@ class TurnPoll(BaseModel):
     new_text: str = ""
     assessment: TurnAssessment | None = None
     held_ms: float = 0.0
+    total_turn_ms: float = 0.0
     silence_ms: int | None = None
     fragments_count: int = 0
     ack_thinking: bool = False
@@ -223,12 +224,17 @@ def compute_t_end_est(
     return est
 
 
-def _is_substantive(cleaned_text: str) -> tuple[bool, int, bool]:
-    from app.interview.intents import count_informative_tokens, has_technical_marker
+def _is_substantive(text: str) -> tuple[bool, int, bool]:
+    from app.interview.intents import (
+        count_informative_tokens,
+        has_technical_marker,
+        strip_non_substantive_cues,
+    )
 
-    info_count = count_informative_tokens(cleaned_text)
-    has_tech = has_technical_marker(cleaned_text)
-    substantive = info_count >= 5 or (has_tech and info_count >= 3)
+    cleaned = strip_non_substantive_cues(strip_thinking_cues(text))
+    info_count = count_informative_tokens(cleaned)
+    has_tech = has_technical_marker(cleaned)
+    substantive = info_count >= 3 or (has_tech and info_count >= 2)
     return substantive, info_count, has_tech
 
 
@@ -762,10 +768,15 @@ class TurnAggregator:
         merged = " ".join(self._fragments)
         new_part = self.new_text
         assessment = self._assessment
-        held_ms = round(max(0.0, (ts - self._first_fragment_ts) * 1000.0), 2)
+        total_turn_ms = round(max(0.0, (ts - self._first_fragment_ts) * 1000.0), 2)
+        t_end_est = self._last_t_end_est
+        held_ms = (
+            round(max(0.0, (ts - t_end_est) * 1000.0), 2)
+            if t_end_est is not None
+            else total_turn_ms
+        )
         frag_count = len(self._fragments)
         last_frag_ts = self._last_fragment_ts
-        t_end_est = self._last_t_end_est
         reopened = self._reopened
         regime = self.regime
 
@@ -789,6 +800,7 @@ class TurnAggregator:
                     new_text=new_part,
                     assessment=assessment,
                     held_ms=held_ms,
+                    total_turn_ms=total_turn_ms,
                     silence_ms=assessment.silence_ms,
                     fragments_count=frag_count,
                     ack_thinking=ack,
@@ -807,6 +819,7 @@ class TurnAggregator:
                 new_text=new_part,
                 assessment=assessment,
                 held_ms=held_ms,
+                total_turn_ms=total_turn_ms,
                 silence_ms=assessment.silence_ms,
                 fragments_count=frag_count,
                 ack_thinking=ack,
@@ -830,6 +843,7 @@ class TurnAggregator:
                     new_text=new_part,
                     assessment=assessment,
                     held_ms=held_ms,
+                    total_turn_ms=total_turn_ms,
                     silence_ms=assessment.silence_ms,
                     fragments_count=frag_count,
                     ack_thinking=ack,
@@ -849,6 +863,7 @@ class TurnAggregator:
                 new_text=new_part,
                 assessment=assessment,
                 held_ms=held_ms,
+                total_turn_ms=total_turn_ms,
                 silence_ms=assessment.silence_ms,
                 fragments_count=frag_count,
                 ack_thinking=ack,
@@ -875,6 +890,7 @@ class TurnAggregator:
                 new_text=new_part,
                 assessment=assessment,
                 held_ms=held_ms,
+                total_turn_ms=total_turn_ms,
                 silence_ms=None,
                 fragments_count=frag_count,
                 ack_thinking=ack,
@@ -899,6 +915,7 @@ class TurnAggregator:
                     new_text=new_part,
                     assessment=assessment,
                     held_ms=held_ms,
+                    total_turn_ms=total_turn_ms,
                     silence_ms=None,
                     fragments_count=frag_count,
                     ack_thinking=ack,
@@ -919,6 +936,7 @@ class TurnAggregator:
                 new_text=new_part,
                 assessment=assessment,
                 held_ms=held_ms,
+                total_turn_ms=total_turn_ms,
                 silence_ms=None,
                 fragments_count=frag_count,
                 ack_thinking=ack,
@@ -939,6 +957,7 @@ class TurnAggregator:
             new_text=new_part,
             assessment=assessment,
             held_ms=held_ms,
+            total_turn_ms=total_turn_ms,
             silence_ms=None,
             fragments_count=frag_count,
             ack_thinking=ack,

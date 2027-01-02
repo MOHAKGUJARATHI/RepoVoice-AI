@@ -129,6 +129,7 @@ class _NodeState:
     generic_followup_used: bool = False
     shortened: bool = False
     turns: int = 0
+    consecutive_stalled_answers: int = 0
     probe_type_counts: dict[ProbeType, int] = field(
         default_factory=lambda: {"clarify": 0, "edge_case": 0, "trade_off": 0, "scale": 0}
     )
@@ -390,6 +391,7 @@ class InterviewController:
         state = self._state(node)
         state.turns += 1
         state.dont_know_count += 1
+        state.consecutive_stalled_answers = 0
         self._consecutive_weak_or_non += 1
         if self._consecutive_weak_or_non >= 2:
             self._shorten_next_node = True
@@ -785,6 +787,7 @@ class InterviewController:
         # give_up: counts as a silence non-answer per the dont_know ladder.
         state.turns += 1
         state.dont_know_count += 1
+        state.consecutive_stalled_answers = 0
         self._consecutive_weak_or_non += 1
         if self._consecutive_weak_or_non >= 2:
             self._shorten_next_node = True
@@ -1100,9 +1103,16 @@ class InterviewController:
             )
 
         # Match signals on answers (and update cumulative hits).
+        prev_hit_count = len(state.hit_indexes)
         if intent == "answer":
             sm = match_signals(text, node.expected_signals)
             state.hit_indexes.update(sm.hit_indexes)
+        added_new_hit = len(state.hit_indexes) > prev_hit_count
+        info_count = count_informative_tokens(text)
+        if intent == "answer" and not cls.hedged and info_count >= 8 and not added_new_hit:
+            state.consecutive_stalled_answers += 1
+        else:
+            state.consecutive_stalled_answers = 0
 
         coverage, _hit, _total = self._coverage_stats(node, state)
         weak_t = self._settings.interview_weak_coverage
@@ -1245,6 +1255,15 @@ class InterviewController:
                 ts,
                 reason="strong_coverage_pivot",
                 positive=True,
+                intent=intent,
+                flags=flags,
+            )
+
+        if state.consecutive_stalled_answers >= 2:
+            return self._pivot_decision(
+                ts,
+                reason="stalled_pivot",
+                positive=False,
                 intent=intent,
                 flags=flags,
             )

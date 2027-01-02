@@ -863,6 +863,8 @@ def _decision_state_payload(
     *,
     waiting_for: Literal["continuation", "answer"] | None = None,
     hold_ms: float | None = None,
+    total_turn_ms: float | None = None,
+    fragments_count: int | None = None,
     completeness: str | None = None,
     patience_stage: PatienceStage = "none",
     regime: Regime = "no_answer",
@@ -887,6 +889,8 @@ def _decision_state_payload(
         "tone": decision.tone,
         "waiting_for": waiting_for,
         "hold_ms": hold_ms,
+        "total_turn_ms": total_turn_ms,
+        "fragments_count": fragments_count,
         "completeness": completeness,
         "patience_stage": patience_stage,
         "regime": regime,
@@ -1033,7 +1037,9 @@ class _EngineTurnCoordinator:
         decision: Decision,
         *,
         completeness: str | None = None,
+        hold_ms: float | None = None,
         grace_ms: float | None = None,
+        total_turn_ms: float | None = None,
         fragments_count: int = 1,
         turn_gap_ms: float | None = None,
     ) -> None:
@@ -1049,7 +1055,9 @@ class _EngineTurnCoordinator:
             decision=decision,
             expected_signals=self.controller.expected_signals_for(last_turn.node_id),
             completeness=completeness,
+            hold_ms=hold_ms,
             grace_ms=grace_ms,
+            total_turn_ms=total_turn_ms,
             base_ms=self.aggregator.base_ms,
             fragments_count=fragments_count,
             turn_gap_ms=turn_gap_ms,
@@ -1063,6 +1071,7 @@ class _EngineTurnCoordinator:
         rearm_silence: bool,
         waiting_for: Literal["continuation", "answer"] | None,
         hold_ms: float | None = None,
+        total_turn_ms: float | None = None,
         completeness: str | None = None,
         patience_stage: PatienceStage = "none",
         regime: Regime = "no_answer",
@@ -1085,7 +1094,9 @@ class _EngineTurnCoordinator:
                 self._record_dev_log(
                     decision,
                     completeness=completeness,
+                    hold_ms=timer.hold_ms,
                     grace_ms=timer.grace_ms,
+                    total_turn_ms=timer.total_turn_ms,
                     fragments_count=fragments_count,
                     turn_gap_ms=gap_ms,
                 )
@@ -1113,6 +1124,8 @@ class _EngineTurnCoordinator:
                 tts_pipelining=self.settings.tts_pipelining,
                 waiting_for=waiting_for,
                 hold_ms=hold_ms,
+                total_turn_ms=total_turn_ms,
+                fragments_count=fragments_count,
                 completeness=completeness,
                 patience_stage=patience_stage,
                 regime=regime,
@@ -1149,6 +1162,8 @@ class _EngineTurnCoordinator:
                 dec,
                 waiting_for="continuation",
                 hold_ms=poll.held_ms,
+                total_turn_ms=poll.total_turn_ms,
+                fragments_count=poll.fragments_count,
                 completeness=comp_kind,
                 patience_stage=poll.patience_stage,
                 regime=poll.regime,
@@ -1260,6 +1275,8 @@ class _EngineTurnCoordinator:
                 rearm_silence=False,
                 waiting_for="continuation",
                 hold_ms=after_poll.held_ms,
+                total_turn_ms=after_poll.total_turn_ms,
+                fragments_count=after_poll.fragments_count,
                 completeness=(
                     after_poll.assessment.kind if after_poll.assessment is not None else "empty"
                 ),
@@ -1279,6 +1296,8 @@ class _EngineTurnCoordinator:
                 rearm_silence=False,
                 waiting_for="continuation",
                 hold_ms=poll.held_ms,
+                total_turn_ms=poll.total_turn_ms,
+                fragments_count=poll.fragments_count,
                 completeness="thinking",
                 patience_stage=poll.patience_stage,
                 regime=poll.regime,
@@ -1297,6 +1316,8 @@ class _EngineTurnCoordinator:
                     rearm_silence=False,
                     waiting_for="continuation",
                     hold_ms=poll.held_ms,
+                    total_turn_ms=poll.total_turn_ms,
+                    fragments_count=poll.fragments_count,
                     completeness=(
                         poll.assessment.kind if poll.assessment is not None else "empty"
                     ),
@@ -1324,7 +1345,10 @@ class _EngineTurnCoordinator:
         elif self.last_eos_ts is not None:
             timer.mark_end_of_speech(self.last_eos_ts)
         timer.mark_stt_final(poll.last_fragment_ts if poll.last_fragment_ts is not None else now)
-        timer.grace_ms = float(poll.silence_ms) if poll.silence_ms is not None else poll.held_ms
+        timer.hold_ms = poll.held_ms
+        timer.grace_ms = poll.held_ms
+        timer.total_turn_ms = poll.total_turn_ms
+        timer.fragments_count = poll.fragments_count
         self.last_eos_ts = None
 
         await _send_json_locked(
@@ -1348,6 +1372,7 @@ class _EngineTurnCoordinator:
                 rearm_silence=rearm,
                 waiting_for="answer" if rearm else None,
                 hold_ms=poll.held_ms,
+                total_turn_ms=poll.total_turn_ms,
                 completeness=(poll.assessment.kind if poll.assessment is not None else "empty"),
                 patience_stage="move_on",
                 regime="no_answer",
@@ -1401,6 +1426,7 @@ class _EngineTurnCoordinator:
             rearm_silence=rearm,
             waiting_for="answer" if rearm else None,
             hold_ms=poll.held_ms,
+            total_turn_ms=poll.total_turn_ms,
             completeness=comp_kind,
             patience_stage=poll.patience_stage,
             regime=poll.regime,
@@ -1422,7 +1448,9 @@ def _append_dev_turn_log(
     decision: Decision,
     expected_signals: list[str],
     completeness: str | None = None,
+    hold_ms: float | None = None,
     grace_ms: float | None = None,
+    total_turn_ms: float | None = None,
     base_ms: int | None = None,
     fragments_count: int = 1,
     turn_gap_ms: float | None = None,
@@ -1446,7 +1474,9 @@ def _append_dev_turn_log(
         "tone": decision.tone,
         "flags": decision.flags,
         "completeness": completeness,
+        "hold_ms": hold_ms,
         "grace_ms": grace_ms,
+        "total_turn_ms": total_turn_ms,
         "base_ms": base_ms,
         "fragments_count": fragments_count,
         "turn_gap_ms": turn_gap_ms,
@@ -1473,6 +1503,8 @@ async def _run_engine_turn(
     *,
     waiting_for: Literal["continuation", "answer"] | None = None,
     hold_ms: float | None = None,
+    total_turn_ms: float | None = None,
+    fragments_count: int | None = None,
     completeness: str | None = None,
     patience_stage: PatienceStage = "none",
     regime: Regime = "no_answer",
@@ -1505,6 +1537,8 @@ async def _run_engine_turn(
             decision,
             waiting_for=waiting_for,
             hold_ms=hold_ms,
+            total_turn_ms=total_turn_ms,
+            fragments_count=fragments_count,
             completeness=completeness,
             patience_stage=patience_stage,
             regime=regime,

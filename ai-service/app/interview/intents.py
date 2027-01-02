@@ -369,6 +369,24 @@ def has_technical_marker(text: str) -> bool:
     return _has_tech_marker(text)
 
 
+_NON_SUB_FILLER_RE = re.compile(
+    r"\b(?:um+|uh+|hmm+|hm+|mm+|er+|ah+|you\s+know|i\s+mean|basically|actually)\b",
+    re.IGNORECASE,
+)
+_NON_SUB_ACK_RE = re.compile(
+    r"\b(?:yes|no|yeah|yup|yep|nope|okay|ok|alright|sure|not\s+really|got\s+it|nah)\b",
+    re.IGNORECASE,
+)
+
+
+def strip_non_substantive_cues(text: str) -> str:
+    """Remove fillers, dont_know phrases, and standalone ack words before scoring substance."""
+    cleaned = _DONT_KNOW_RE.sub(" ", text)
+    cleaned = _NON_SUB_FILLER_RE.sub(" ", cleaned)
+    cleaned = _NON_SUB_ACK_RE.sub(" ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip(" ,.;:!?")
+
+
 def count_informative_tokens(text: str) -> int:
     """Count non-stopword informative tokens in text."""
     return len(_informative_tokens(text))
