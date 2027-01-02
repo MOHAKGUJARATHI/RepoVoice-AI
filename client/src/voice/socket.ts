@@ -1,15 +1,26 @@
 export type VoiceStatus = "listening" | "thinking" | "speaking";
 
+export type TurnKind =
+  "answer" | "nudge" | "apology" | "move_on" | "ack" | "repeat" | "confirm";
+
 export interface LatencyPayload {
   type: "latency";
   stt_ms: number | null;
   decision_ms?: number | null;
+  processing_ms?: number | null;
+  base_ms?: number | null;
   llm_ms: number | null;
   llm_first_chunk_ms: number | null;
   tts_ms: number | null;
   opener_ms: number | null;
   first_question_audio_ms: number | null;
   total_ms: number | null;
+  hold_ms?: number | null;
+  grace_ms?: number | null;
+  total_turn_ms?: number | null;
+  fragments_count?: number | null;
+  turn_gap_ms?: number | null;
+  turn_kind?: TurnKind | null;
 }
 
 export interface InterviewStateMessage {
@@ -25,6 +36,18 @@ export interface InterviewStateMessage {
   signals_total: number;
   time_left_s: number;
   reason: string;
+  tone?: string | null;
+  waiting_for?: "continuation" | "answer" | null;
+  hold_ms?: number | null;
+  total_turn_ms?: number | null;
+  fragments_count?: number | null;
+  completeness?: string | null;
+  patience_stage?: string | null;
+  regime?: "answer" | "no_answer" | null;
+  silence_ms?: number | null;
+  next_action_in_ms?: number | null;
+  rollbacks?: number | null;
+  base_ms?: number | null;
 }
 
 export interface InterviewEndMessage {
@@ -76,6 +99,22 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function asNullableNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+const VALID_TURN_KINDS: ReadonlySet<string> = new Set([
+  "answer",
+  "nudge",
+  "apology",
+  "move_on",
+  "ack",
+  "repeat",
+  "confirm",
+]);
+
+function asNullableTurnKind(value: unknown): TurnKind | null {
+  return typeof value === "string" && VALID_TURN_KINDS.has(value)
+    ? (value as TurnKind)
+    : null;
 }
 
 /**
@@ -156,6 +195,8 @@ export function parseServerMessage(raw: string): ServerMessage | null {
         type: "latency",
         stt_ms: asNullableNumber(parsed["stt_ms"]),
         decision_ms: asNullableNumber(parsed["decision_ms"]),
+        processing_ms: asNullableNumber(parsed["processing_ms"]),
+        base_ms: asNullableNumber(parsed["base_ms"]),
         llm_ms: asNullableNumber(parsed["llm_ms"]),
         llm_first_chunk_ms: asNullableNumber(parsed["llm_first_chunk_ms"]),
         tts_ms: asNullableNumber(parsed["tts_ms"]),
@@ -164,6 +205,12 @@ export function parseServerMessage(raw: string): ServerMessage | null {
           parsed["first_question_audio_ms"],
         ),
         total_ms: asNullableNumber(parsed["total_ms"]),
+        hold_ms: asNullableNumber(parsed["hold_ms"]),
+        grace_ms: asNullableNumber(parsed["grace_ms"]),
+        total_turn_ms: asNullableNumber(parsed["total_turn_ms"]),
+        fragments_count: asNullableNumber(parsed["fragments_count"]),
+        turn_gap_ms: asNullableNumber(parsed["turn_gap_ms"]),
+        turn_kind: asNullableTurnKind(parsed["turn_kind"]),
       };
     }
     case "latency_question": {
@@ -261,6 +308,25 @@ export function parseServerMessage(raw: string): ServerMessage | null {
         timeLeftS !== null &&
         typeof parsed["reason"] === "string"
       ) {
+        const rawWaiting = parsed["waiting_for"];
+        const waitingFor: "continuation" | "answer" | null =
+          rawWaiting === "continuation" || rawWaiting === "answer"
+            ? rawWaiting
+            : null;
+        const completeness =
+          typeof parsed["completeness"] === "string"
+            ? parsed["completeness"]
+            : null;
+        const tone = typeof parsed["tone"] === "string" ? parsed["tone"] : null;
+        const patienceStage =
+          typeof parsed["patience_stage"] === "string"
+            ? parsed["patience_stage"]
+            : null;
+        const rawRegime = parsed["regime"];
+        const regime: "answer" | "no_answer" | null =
+          rawRegime === "answer" || rawRegime === "no_answer"
+            ? rawRegime
+            : null;
         return {
           type: "interview_state",
           node_index: nodeIndex,
@@ -274,6 +340,18 @@ export function parseServerMessage(raw: string): ServerMessage | null {
           signals_total: signalsTotal,
           time_left_s: timeLeftS,
           reason: parsed["reason"],
+          tone,
+          waiting_for: waitingFor,
+          hold_ms: asNullableNumber(parsed["hold_ms"]),
+          total_turn_ms: asNullableNumber(parsed["total_turn_ms"]),
+          fragments_count: asNullableNumber(parsed["fragments_count"]),
+          completeness,
+          patience_stage: patienceStage,
+          regime,
+          silence_ms: asNullableNumber(parsed["silence_ms"]),
+          next_action_in_ms: asNullableNumber(parsed["next_action_in_ms"]),
+          rollbacks: asNullableNumber(parsed["rollbacks"]),
+          base_ms: asNullableNumber(parsed["base_ms"]),
         };
       }
       return null;
@@ -439,6 +517,14 @@ export class VoiceSocketClient {
 
   sendEndOfSpeech(): void {
     this.sendJson({ type: "end_of_speech" });
+  }
+
+  sendSpeechStart(): void {
+    this.sendJson({ type: "speech_start" });
+  }
+
+  sendPlaybackEnded(): void {
+    this.sendJson({ type: "playback_ended" });
   }
 
   sendBargeIn(): void {

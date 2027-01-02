@@ -1,0 +1,6 @@
+[
+  { "say": "Requests enter express routes, auth middleware verifies the JWT token, and tasks are stored inside MongoDB database." },
+  { "barge_in_after_s": 1.5, "say": "sorry wait I wasn't done", "pause_s": 2.0, "final": false },
+  { "say": "It also checks token expiry and attaches the user record to the request before calling the handler." },
+  { "barge_in_after_s": 1.5, "say": "and logs audit metrics for every protected route before returning the task payload to the frontend.", "final": true }
+]

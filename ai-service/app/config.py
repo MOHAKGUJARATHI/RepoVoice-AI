@@ -71,6 +71,24 @@ class Settings(BaseSettings):
     interview_strong_coverage: float = 0.7
     interview_weak_coverage: float = 0.35
     interview_turn_log: bool = False
+    interview_silence_after_answer_ms: int = 2000
+    interview_tail_extra_ms: int = 1500
+    interview_short_extra_ms: int = 1000
+    interview_long_reduce_ms: int = 500
+    interview_silence_max_ms: int = 4500
+    interview_silence_min_ms: int = 800
+    interview_closed_ms: int = 900
+    interview_command_ms: int = 800
+    interview_no_answer_nudge1_s: float = 8.0
+    interview_no_answer_nudge2_s: float = 14.0
+    interview_no_answer_move_on_s: float = 20.0
+    interview_thinking_move_on_s: float = 20.0
+    interview_continuation_window_s: float = 3.5
+    interview_max_rollbacks_per_question: int = 2
+    interview_adapt_step_ms: int = 600
+    interview_adapt_max_ms: int = 4000
+    interview_apology_after_ms: int = 1200
+    interview_vad_hangover_ms: int = 350
 
     mongodb_uri: SecretStr | None = None
     jwt_secret: SecretStr | None = None

@@ -1,3 +1,5 @@
+import { useEffect, useState } from "react";
+
 import type {
   InterviewEndMessage,
   InterviewStateMessage,
@@ -15,6 +17,7 @@ export interface InterviewPanelProps {
   state: InterviewStateMessage | null;
   endInfo: InterviewEndMessage | null;
   summaryRows: InterviewSummaryRow[];
+  turnGapMs?: number | null;
   canEnd: boolean;
   onEndInterview: () => void;
 }
@@ -26,13 +29,61 @@ function formatTimeLeft(seconds: number): string {
   return `${mins}:${String(secs).padStart(2, "0")}`;
 }
 
+function formatOptionalMs(value: number | null | undefined): string {
+  if (value === null || value === undefined) {
+    return "—";
+  }
+  return `${Math.round(value * 10) / 10} ms`;
+}
+
 export function InterviewPanel({
   state,
   endInfo,
   summaryRows,
+  turnGapMs = null,
   canEnd,
   onEndInterview,
 }: InterviewPanelProps) {
+  const hasCountdown =
+    state !== null &&
+    state.waiting_for === "continuation" &&
+    state.next_action_in_ms !== null &&
+    state.next_action_in_ms !== undefined;
+  const [tick, setTick] = useState<{ key: object; elapsedMs: number } | null>(
+    null,
+  );
+
+  useEffect(() => {
+    if (!hasCountdown || state === null) {
+      return;
+    }
+    const startedAt = Date.now();
+    const key = state;
+    const id = setInterval(() => {
+      const elapsedMs = Date.now() - startedAt;
+      setTick({ key, elapsedMs });
+      if (
+        state.next_action_in_ms !== null &&
+        state.next_action_in_ms !== undefined &&
+        elapsedMs >= state.next_action_in_ms
+      ) {
+        clearInterval(id);
+      }
+    }, 100);
+    return () => clearInterval(id);
+  }, [hasCountdown, state]);
+
+  const countdownMs =
+    hasCountdown &&
+    state !== null &&
+    typeof state.next_action_in_ms === "number"
+      ? Math.max(
+          0,
+          state.next_action_in_ms -
+            (tick !== null && tick.key === state ? tick.elapsedMs : 0),
+        )
+      : null;
+
   if (state === null && endInfo === null) {
     return null;
   }
@@ -40,6 +91,10 @@ export function InterviewPanel({
   const coveragePct = state
     ? Math.max(0, Math.min(100, Math.round(state.coverage * 100)))
     : 0;
+  const isAnswerRegime = state?.regime === "answer";
+  const indicatorText = isAnswerRegime
+    ? "Waiting a moment in case you continue"
+    : "Listening... take your time";
 
   return (
     <div
@@ -62,6 +117,23 @@ export function InterviewPanel({
 
       {state && (
         <div className="space-y-3">
+          {state.waiting_for === "continuation" && (
+            <div
+              data-testid="interview-waiting-indicator"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-700 bg-amber-950/60 px-3 py-1.5 text-xs font-medium text-amber-200"
+            >
+              <span>{indicatorText}</span>
+              {countdownMs !== null && (
+                <span
+                  data-testid="interview-countdown"
+                  className="font-mono text-amber-100"
+                >
+                  deciding in {(countdownMs / 1000).toFixed(1)}s
+                </span>
+              )}
+            </div>
+          )}
+
           <div className="grid grid-cols-2 gap-3 text-xs text-slate-300 sm:grid-cols-5">
             <div>
               <span className="block text-[10px] uppercase text-slate-500">
@@ -101,6 +173,81 @@ export function InterviewPanel({
               </span>
               <span data-testid="interview-reason" className="font-mono">
                 {state.reason}
+              </span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 text-xs text-slate-300 sm:grid-cols-8">
+            <div>
+              <span className="block text-[10px] uppercase text-slate-500">
+                Regime
+              </span>
+              <span data-testid="interview-regime" className="font-mono">
+                {state.regime ?? "—"}
+              </span>
+            </div>
+            <div>
+              <span className="block text-[10px] uppercase text-slate-500">
+                Base
+              </span>
+              <span data-testid="interview-base-ms" className="font-mono">
+                {formatOptionalMs(state.base_ms)}
+              </span>
+            </div>
+            <div>
+              <span className="block text-[10px] uppercase text-slate-500">
+                {state.waiting_for === "continuation"
+                  ? "Waiting so far"
+                  : "Hold applied"}
+              </span>
+              <span data-testid="interview-hold-ms" className="font-mono">
+                {formatOptionalMs(state.hold_ms)}
+              </span>
+            </div>
+            <div>
+              <span className="block text-[10px] uppercase text-slate-500">
+                Total turn
+              </span>
+              <span data-testid="interview-total-turn-ms" className="font-mono">
+                {formatOptionalMs(state.total_turn_ms)}
+              </span>
+            </div>
+            <div>
+              <span className="block text-[10px] uppercase text-slate-500">
+                Fragments
+              </span>
+              <span
+                data-testid="interview-fragments-count"
+                className="font-mono"
+              >
+                {state.fragments_count ?? "—"}
+              </span>
+            </div>
+            <div>
+              <span className="block text-[10px] uppercase text-slate-500">
+                Assessment
+              </span>
+              <span data-testid="interview-completeness" className="font-mono">
+                {state.completeness ?? "—"}
+              </span>
+            </div>
+            <div>
+              <span className="block text-[10px] uppercase text-slate-500">
+                Patience
+              </span>
+              <span
+                data-testid="interview-patience-stage"
+                className="font-mono"
+              >
+                {state.patience_stage ?? "none"}
+              </span>
+            </div>
+            <div>
+              <span className="block text-[10px] uppercase text-slate-500">
+                Turn gap
+              </span>
+              <span data-testid="interview-turn-gap-ms" className="font-mono">
+                {formatOptionalMs(turnGapMs)}
               </span>
             </div>
           </div>

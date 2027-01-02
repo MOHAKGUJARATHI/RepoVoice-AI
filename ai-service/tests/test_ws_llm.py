@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import threading
 from collections.abc import AsyncIterator
 from contextlib import AbstractContextManager
 from typing import Any, Protocol, Self, cast
@@ -33,6 +34,7 @@ class _WsTestClient(Protocol):
 class _FakeSttSession:
     def __init__(self) -> None:
         self._queue: asyncio.Queue[SttEvent | None] = asyncio.Queue()
+        self.finalized = threading.Event()
 
     async def __aenter__(self) -> Self:
         return self
@@ -44,7 +46,7 @@ class _FakeSttSession:
         _ = pcm
 
     async def finalize(self) -> None:
-        pass
+        self.finalized.set()
 
     def emit(self, event: SttEvent) -> None:
         self._queue.put_nowait(event)
@@ -62,6 +64,7 @@ class _FakeLlmStream:
         self._model = model
         self._tokens = tokens
         self.closed = False
+        self.closed_event = threading.Event()
 
     @property
     def model(self) -> str:
@@ -75,6 +78,7 @@ class _FakeLlmStream:
 
     async def aclose(self) -> None:
         self.closed = True
+        self.closed_event.set()
 
 
 class _FakeLlmChain:
@@ -148,6 +152,7 @@ def test_ws_llm_emits_reply_chunks_done_latency_and_logs_no_content(
         assert ws.receive_json() == {"type": "status", "state": "listening"}
         ws.send_bytes(b"\x01\x02" * 320)
         ws.send_json({"type": "end_of_speech"})
+        assert stt.finalized.wait(timeout=2.0)
         stt.emit(UtteranceComplete(text=candidate_phrase, source="finalize"))
 
         assert ws.receive_json() == {"type": "utterance", "text": candidate_phrase}
@@ -178,6 +183,7 @@ def test_ws_llm_emits_reply_chunks_done_latency_and_logs_no_content(
     assert isinstance(latency["llm_first_chunk_ms"], float)
     assert latency["llm_first_chunk_ms"] >= latency["llm_ms"]
     assert latency["total_ms"] is None
+    assert llm.streams[0].closed_event.wait(timeout=2.0)
     assert llm.streams[0].closed is True
 
     for record in caplog.records:

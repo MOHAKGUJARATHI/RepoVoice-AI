@@ -34,12 +34,48 @@ describe("InterviewPanel", () => {
           signals_total: 3,
           time_left_s: 125,
           reason: "strong_deepen",
+          waiting_for: "continuation",
+          hold_ms: 1500,
+          total_turn_ms: 8650,
+          fragments_count: 2,
+          completeness: "answer",
+          patience_stage: "none",
+          regime: "answer",
+          base_ms: 2600,
+          next_action_in_ms: 1400,
         }}
         endInfo={null}
         summaryRows={[]}
+        turnGapMs={940}
         canEnd={true}
         onEndInterview={onEnd}
       />,
+    );
+
+    expect(
+      screen.getByTestId("interview-waiting-indicator").textContent,
+    ).toContain("Waiting a moment in case you continue");
+    expect(screen.getByTestId("interview-countdown").textContent).toBe(
+      "deciding in 1.4s",
+    );
+    expect(screen.getByTestId("interview-regime").textContent).toBe("answer");
+    expect(screen.getByTestId("interview-base-ms").textContent).toBe("2600 ms");
+    expect(screen.getByTestId("interview-hold-ms").textContent).toBe("1500 ms");
+    expect(screen.getByText("Waiting so far")).toBeTruthy();
+    expect(screen.getByTestId("interview-total-turn-ms").textContent).toBe(
+      "8650 ms",
+    );
+    expect(screen.getByTestId("interview-fragments-count").textContent).toBe(
+      "2",
+    );
+    expect(screen.getByTestId("interview-completeness").textContent).toBe(
+      "answer",
+    );
+    expect(screen.getByTestId("interview-patience-stage").textContent).toBe(
+      "none",
+    );
+    expect(screen.getByTestId("interview-turn-gap-ms").textContent).toBe(
+      "940 ms",
     );
 
     expect(screen.getByTestId("interview-node").textContent).toBe("2/3");
@@ -78,5 +114,31 @@ describe("InterviewPanel", () => {
     );
     expect(screen.getByText("overview")).toBeTruthy();
     expect(screen.getByText("18")).toBeTruthy();
+
+    render(
+      <InterviewPanel
+        state={{
+          type: "interview_state",
+          node_index: 1,
+          node_total: 2,
+          node_id: "overview",
+          phase: "asking",
+          probe_state: null,
+          probes_used: 0,
+          coverage: 0.5,
+          signals_hit: 1,
+          signals_total: 2,
+          time_left_s: 300,
+          reason: "partial_probe",
+          waiting_for: "answer",
+          hold_ms: 2000,
+        }}
+        endInfo={null}
+        summaryRows={[]}
+        canEnd={true}
+        onEndInterview={onEnd}
+      />,
+    );
+    expect(screen.getByText("Hold applied")).toBeTruthy();
   });
 });

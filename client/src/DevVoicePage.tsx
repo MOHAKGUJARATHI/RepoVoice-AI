@@ -58,6 +58,8 @@ export type UiStatus =
 export interface SocketLike {
   connect(): Promise<void>;
   sendAudio(frame: Uint8Array): void;
+  sendSpeechStart?(): void;
+  sendPlaybackEnded?(): void;
   sendEndOfSpeech(): void;
   sendBargeIn(): void;
   sendEnd?(): void;
@@ -164,6 +166,11 @@ export function DevVoicePage({
     count: 0,
     medianMs: null,
     p90Ms: null,
+    processing: { count: 0, medianMs: null, p90Ms: null },
+    turnGap: { count: 0, medianMs: null, p90Ms: null },
+    nudgeCount: 0,
+    moveOnCount: 0,
+    otherCount: 0,
   });
   const [diagnostics, setDiagnostics] = useState<TurnDiagnostics>({
     framesReceived: 0,
@@ -194,9 +201,11 @@ export function DevVoicePage({
   const metricsRef = useRef<MetricsHistory>(new MetricsHistory(50));
   const turnCounterRef = useRef<number>(0);
   const endOfSpeechMsRef = useRef<number | null>(null);
+  const pendingLatencyAnnotateRef = useRef<boolean>(false);
   const currentFirstQuestionMsRef = useRef<number | null>(null);
   const currentGapMsRef = useRef<number | null>(null);
   const activeRef = useRef<boolean>(false);
+  const audioEndedRef = useRef<boolean>(false);
   const startBufferMsRef = useRef<number>(DEFAULT_START_BUFFER_MS);
   const turnAudioChunksRef = useRef<Uint8Array[]>([]);
   const lastReplyPcmRef = useRef<Uint8Array | null>(null);
@@ -271,6 +280,7 @@ export function DevVoicePage({
       gapMs: currentGapMsRef.current,
     };
     metricsRef.current.add(record);
+    pendingLatencyAnnotateRef.current = true;
     setLastTurn(record);
     setSummary(metricsRef.current.summary());
   };
@@ -312,6 +322,7 @@ export function DevVoicePage({
         setUtteranceText(msg.text);
         setInterimText("");
         setCaptionText("");
+        audioEndedRef.current = false;
         currentFirstQuestionMsRef.current = null;
         currentGapMsRef.current = null;
         pendingAnswerWordsRef.current = msg.text.trim()
@@ -325,18 +336,52 @@ export function DevVoicePage({
       case "reply_done":
         break;
       case "audio_start":
+        audioEndedRef.current = false;
         lastReplySampleRateRef.current = msg.sample_rate;
         resetTurnAudioStats();
         playerRef.current?.configure(msg.sample_rate, startBufferMsRef.current);
         break;
       case "audio_end":
         commitTurnMetrics();
+        if (playerRef.current && !playerRef.current.isPlaying()) {
+          audioEndedRef.current = false;
+          socketRef.current?.sendPlaybackEnded?.();
+        } else {
+          audioEndedRef.current = true;
+        }
         break;
       case "latency":
         setLastLatency(msg);
         if (msg.first_question_audio_ms !== null) {
           currentFirstQuestionMsRef.current = msg.first_question_audio_ms;
           setLastQuestionMs(msg.first_question_audio_ms);
+        }
+        if (pendingLatencyAnnotateRef.current) {
+          pendingLatencyAnnotateRef.current = false;
+          metricsRef.current.annotateLast({
+            turnKind: msg.turn_kind ?? null,
+            processingMs: msg.processing_ms ?? null,
+            turnGapMs: msg.turn_gap_ms ?? null,
+          });
+          setSummary(metricsRef.current.summary());
+        } else if (
+          msg.turn_kind === "nudge" ||
+          msg.turn_kind === "move_on" ||
+          msg.turn_kind === "apology" ||
+          msg.turn_kind === "ack" ||
+          msg.turn_kind === "confirm"
+        ) {
+          turnCounterRef.current += 1;
+          metricsRef.current.add({
+            turnIndex: turnCounterRef.current,
+            turnKind: msg.turn_kind,
+            clientTotalMs: null,
+            processingMs: msg.processing_ms ?? null,
+            turnGapMs: msg.turn_gap_ms ?? null,
+            firstQuestionAudioMs: msg.first_question_audio_ms,
+            gapMs: null,
+          });
+          setSummary(metricsRef.current.summary());
         }
         break;
       case "latency_question":
@@ -409,6 +454,12 @@ export function DevVoicePage({
           currentGapMsRef.current = gap;
         }
       },
+      onQueueDrained: () => {
+        if (audioEndedRef.current) {
+          audioEndedRef.current = false;
+          socketRef.current?.sendPlaybackEnded?.();
+        }
+      },
     });
     playerRef.current = player;
 
@@ -467,11 +518,16 @@ export function DevVoicePage({
       onAudioFrame: (frame) => {
         socket.sendAudio(frame);
       },
+      onSpeechStart: () => {
+        audioEndedRef.current = false;
+        socket.sendSpeechStart?.();
+      },
       onEndOfSpeech: (sentAtMs) => {
         endOfSpeechMsRef.current = sentAtMs;
         socket.sendEndOfSpeech();
       },
       onBargeIn: () => {
+        audioEndedRef.current = false;
         player.stop();
         socket.sendBargeIn();
         setCaptionText("");
@@ -742,12 +798,43 @@ export function DevVoicePage({
             </thead>
             <tbody className="divide-y divide-slate-800/70 text-slate-200">
               <tr>
-                <td className="py-2 pr-4">client_total_ms</td>
+                <td className="py-2 pr-4">client_total_ms (answer/repeat)</td>
                 <td className="py-2 pr-4">
                   {formatMs(lastTurn?.clientTotalMs)}
                 </td>
-                <td className="py-2 pr-4">{formatMs(summary.medianMs)}</td>
-                <td className="py-2">{formatMs(summary.p90Ms)}</td>
+                <td className="py-2 pr-4">
+                  {formatMs(summary.medianMs)} (n={summary.count})
+                </td>
+                <td className="py-2">
+                  {formatMs(summary.p90Ms)} (n={summary.count})
+                </td>
+              </tr>
+              <tr>
+                <td className="py-2 pr-4">processing_ms (answer/repeat)</td>
+                <td className="py-2 pr-4">
+                  {formatMs(lastLatency?.processing_ms)}
+                </td>
+                <td className="py-2 pr-4">
+                  {formatMs(summary.processing.medianMs)} (n=
+                  {summary.processing.count})
+                </td>
+                <td className="py-2">
+                  {formatMs(summary.processing.p90Ms)} (n=
+                  {summary.processing.count})
+                </td>
+              </tr>
+              <tr>
+                <td className="py-2 pr-4">turn_gap_ms (answer/repeat)</td>
+                <td className="py-2 pr-4">
+                  {formatMs(lastLatency?.turn_gap_ms)}
+                </td>
+                <td className="py-2 pr-4">
+                  {formatMs(summary.turnGap.medianMs)} (n=
+                  {summary.turnGap.count})
+                </td>
+                <td className="py-2">
+                  {formatMs(summary.turnGap.p90Ms)} (n={summary.turnGap.count})
+                </td>
               </tr>
               <tr>
                 <td className="py-2 pr-4">first_question_audio_ms</td>
@@ -766,10 +853,19 @@ export function DevVoicePage({
             </tbody>
           </table>
         </div>
+        <p className="mt-2 text-xs text-slate-400">
+          Excluded from latency stats: nudges={summary.nudgeCount} move_ons=
+          {summary.moveOnCount} other={summary.otherCount}
+        </p>
         {lastLatency && (
           <p className="mt-3 font-mono text-xs text-slate-400">
-            server latency: stt={formatMs(lastLatency.stt_ms)} decision=
-            {formatMs(lastLatency.decision_ms)} llm=
+            server latency: kind={lastLatency.turn_kind ?? "—"} stt=
+            {formatMs(lastLatency.stt_ms)} decision=
+            {formatMs(lastLatency.decision_ms)} proc=
+            {formatMs(lastLatency.processing_ms)} base=
+            {formatMs(lastLatency.base_ms)} grace=
+            {formatMs(lastLatency.grace_ms)} gap=
+            {formatMs(lastLatency.turn_gap_ms)} llm=
             {formatMs(lastLatency.llm_ms)} chunk=
             {formatMs(lastLatency.llm_first_chunk_ms)} tts=
             {formatMs(lastLatency.tts_ms)} opener=
@@ -791,6 +887,7 @@ export function DevVoicePage({
         state={interviewState}
         endInfo={interviewEnd}
         summaryRows={summaryRows}
+        turnGapMs={lastLatency?.turn_gap_ms ?? null}
         canEnd={isActive}
         onEndInterview={handleEndInterview}
       />

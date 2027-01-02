@@ -23,12 +23,20 @@ def test_turn_timer_computes_all_stages_in_ms() -> None:
         "type": "latency",
         "stt_ms": 350.0,
         "decision_ms": 5.0,
+        "processing_ms": 770.0,
         "llm_ms": 450.0,
         "llm_first_chunk_ms": 550.0,
         "tts_ms": 325.0,
         "opener_ms": 775.0,
         "first_question_audio_ms": None,
         "total_ms": 1125.0,
+        "hold_ms": None,
+        "grace_ms": None,
+        "total_turn_ms": None,
+        "fragments_count": None,
+        "base_ms": None,
+        "turn_gap_ms": 1125.0,
+        "turn_kind": None,
     }
 
 
@@ -46,12 +54,20 @@ def test_turn_timer_missing_marks_return_none() -> None:
         "type": "latency",
         "stt_ms": None,
         "decision_ms": None,
+        "processing_ms": None,
         "llm_ms": None,
         "llm_first_chunk_ms": None,
         "tts_ms": None,
         "opener_ms": None,
         "first_question_audio_ms": None,
         "total_ms": None,
+        "hold_ms": None,
+        "grace_ms": None,
+        "total_turn_ms": None,
+        "fragments_count": None,
+        "base_ms": None,
+        "turn_gap_ms": None,
+        "turn_kind": None,
     }
 
     loopback_timer = TurnTimer()

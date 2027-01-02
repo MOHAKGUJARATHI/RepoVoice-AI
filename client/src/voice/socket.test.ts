@@ -84,12 +84,20 @@ describe("parseServerMessage", () => {
       type: "latency",
       stt_ms: 300,
       decision_ms: null,
+      processing_ms: null,
       llm_ms: 500,
       llm_first_chunk_ms: 550,
       tts_ms: 320,
       opener_ms: 600,
       first_question_audio_ms: null,
       total_ms: 900,
+      hold_ms: null,
+      grace_ms: null,
+      total_turn_ms: null,
+      fragments_count: null,
+      base_ms: null,
+      turn_gap_ms: null,
+      turn_kind: null,
     });
     expect(
       parseServerMessage(
@@ -222,12 +230,20 @@ describe("parseServerMessage", () => {
       type: "latency",
       stt_ms: 300,
       decision_ms: 1.5,
+      processing_ms: null,
       llm_ms: null,
       llm_first_chunk_ms: null,
       tts_ms: 320,
       opener_ms: 321,
       first_question_audio_ms: 900,
       total_ms: 621,
+      hold_ms: null,
+      grace_ms: null,
+      total_turn_ms: null,
+      fragments_count: null,
+      base_ms: null,
+      turn_gap_ms: null,
+      turn_kind: null,
     });
 
     expect(
@@ -245,6 +261,18 @@ describe("parseServerMessage", () => {
           signals_total: 3,
           time_left_s: 425.2,
           reason: "partial_probe",
+          tone: "neutral",
+          waiting_for: "continuation",
+          hold_ms: 1450,
+          total_turn_ms: 8650,
+          fragments_count: 2,
+          completeness: "answer",
+          patience_stage: "none",
+          regime: "answer",
+          silence_ms: 2000,
+          next_action_in_ms: 1500,
+          rollbacks: 1,
+          base_ms: 2600,
         }),
       ),
     ).toEqual({
@@ -260,6 +288,18 @@ describe("parseServerMessage", () => {
       signals_total: 3,
       time_left_s: 425.2,
       reason: "partial_probe",
+      tone: "neutral",
+      waiting_for: "continuation",
+      hold_ms: 1450,
+      total_turn_ms: 8650,
+      fragments_count: 2,
+      completeness: "answer",
+      patience_stage: "none",
+      regime: "answer",
+      silence_ms: 2000,
+      next_action_in_ms: 1500,
+      rollbacks: 1,
+      base_ms: 2600,
     });
 
     expect(
@@ -317,12 +357,20 @@ describe("VoiceSocketClient", () => {
     expect(sockets[0]?.ws.sent[0]).toBe(JSON.stringify({ type: "start" }));
 
     client.sendAudio(new Uint8Array([1, 2, 3, 4]));
+    client.sendSpeechStart();
+    client.sendPlaybackEnded();
     client.sendEndOfSpeech();
     client.sendBargeIn();
     expect(sockets[0]?.ws.sent[2]).toBe(
+      JSON.stringify({ type: "speech_start" }),
+    );
+    expect(sockets[0]?.ws.sent[3]).toBe(
+      JSON.stringify({ type: "playback_ended" }),
+    );
+    expect(sockets[0]?.ws.sent[4]).toBe(
       JSON.stringify({ type: "end_of_speech" }),
     );
-    expect(sockets[0]?.ws.sent[3]).toBe(JSON.stringify({ type: "barge_in" }));
+    expect(sockets[0]?.ws.sent[5]).toBe(JSON.stringify({ type: "barge_in" }));
 
     sockets[0]?.ws.onmessage?.({
       data: JSON.stringify({ type: "status", state: "speaking" }),

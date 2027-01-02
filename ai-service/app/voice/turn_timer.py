@@ -1,5 +1,8 @@
 import time
 from dataclasses import dataclass
+from typing import Literal
+
+TurnKind = Literal["answer", "nudge", "apology", "move_on", "ack", "repeat", "confirm"]
 
 
 def _diff_ms(start: float | None, end: float | None) -> float | None:
@@ -46,6 +49,12 @@ class TurnTimer:
     tts_first_byte: float | None = None
     first_audio_sent: float | None = None
     question_audio_started: float | None = None
+    hold_ms: float | None = None
+    grace_ms: float | None = None
+    total_turn_ms: float | None = None
+    fragments_count: int | None = None
+    base_ms: int | None = None
+    turn_kind: TurnKind | None = None
 
     def mark_end_of_speech(self, ts: float | None = None) -> None:
         """Record monotonic timestamp when end_of_speech is received."""
@@ -125,18 +134,36 @@ class TurnTimer:
         """Return signed end-of-speech to first-audio-sent latency in ms, or None."""
         return _signed_diff_ms(self.end_of_speech, self.first_audio_sent)
 
+    @property
+    def processing_ms(self) -> float | None:
+        """Return decision made to first audio frame sent duration in ms, or None."""
+        return _diff_ms(self.decision_done, self.first_audio_sent)
+
+    @property
+    def turn_gap_ms(self) -> float | None:
+        """Return last speech end to first audio sent duration in ms, or None."""
+        return _signed_diff_ms(self.end_of_speech, self.first_audio_sent)
+
     def to_latency_payload(self) -> dict[str, str | float | None]:
         """Build the JSON-serializable server latency message."""
         return {
             "type": "latency",
             "stt_ms": self.stt_ms,
             "decision_ms": self.decision_ms,
+            "processing_ms": self.processing_ms,
             "llm_ms": self.llm_ms,
             "llm_first_chunk_ms": self.llm_first_chunk_ms,
             "tts_ms": self.tts_ms,
             "opener_ms": self.opener_ms,
             "first_question_audio_ms": self.first_question_audio_ms,
             "total_ms": self.total_ms,
+            "hold_ms": self.hold_ms,
+            "grace_ms": self.grace_ms,
+            "total_turn_ms": self.total_turn_ms,
+            "fragments_count": self.fragments_count,
+            "base_ms": self.base_ms,
+            "turn_gap_ms": self.turn_gap_ms,
+            "turn_kind": self.turn_kind,
         }
 
     def ms_since_stt_final(self, ts: float | None = None) -> float | None:

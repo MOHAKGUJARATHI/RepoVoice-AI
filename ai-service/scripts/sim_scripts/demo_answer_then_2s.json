@@ -1,0 +1,5 @@
+[
+  {
+    "say": "Requests enter express routes, auth middleware verifies the JWT token, and tasks are stored inside MongoDB database."
+  }
+]

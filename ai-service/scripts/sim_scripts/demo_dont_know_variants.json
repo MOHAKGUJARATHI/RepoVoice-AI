@@ -1,0 +1,9 @@
+[
+  { "say": "I think it checks the JWT token but I'm not sure about the rest.", "gap_s": 1.0 },
+  { "say": "I don't know.", "gap_s": 1.0 },
+  { "say": "Not aware.", "gap_s": 1.0 },
+  { "say": "My teammate did that.", "gap_s": 1.0 },
+  { "say": "I haven't worked on that.", "gap_s": 1.0 },
+  { "say": "Can't say.", "gap_s": 1.0 },
+  { "say": "No clue.", "gap_s": 1.0 }
+]

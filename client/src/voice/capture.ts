@@ -31,6 +31,7 @@ export interface VoiceCaptureOptions {
   autoGainControl?: boolean;
   isAiPlaying: () => boolean;
   onAudioFrame: (frame: Uint8Array) => void;
+  onSpeechStart?: () => void;
   onEndOfSpeech: (sentAtMs: number) => void;
   onBargeIn: () => void;
   getUserMedia?: (constraints: MediaStreamConstraints) => Promise<MediaStream>;
@@ -182,6 +183,7 @@ export class VoiceCapture {
           return;
         }
         this.speechActive = true;
+        this.options.onSpeechStart?.();
         this.flushPreRoll();
       },
       onSpeechEnd: () => {
