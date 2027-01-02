@@ -1023,6 +1023,22 @@ class InterviewController:
         if intent == "thinking":
             return self.ack_thinking(now=ts)
 
+        if intent == "attention_check":
+            question = self._last_question_text or node.seed_question
+            self._last_question_ts = ts
+            self._reset_silence()
+            return self._decision(
+                "repeat",
+                [self._phrases.attention_ack(), question],
+                node=node,
+                probe_type=self._last_probe_type,
+                reason="attention_check",
+                now=ts,
+                tone="neutral",
+                intent=intent,
+                flags=flags,
+            )
+
         if intent == "repeat_request":
             _record(self._last_probe_type)
             question = self._last_question_text or node.seed_question

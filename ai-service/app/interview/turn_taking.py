@@ -23,7 +23,7 @@ ADAPT_DOWN_CONSECUTIVE_TURNS = 4
 APOLOGY_MAX_INFO_WORDS = 4
 
 _COMMAND_INTENTS: frozenset[str] = frozenset(
-    {"repeat_request", "clarify_request", "skip_request", "finish_request"}
+    {"repeat_request", "attention_check", "clarify_request", "skip_request", "finish_request"}
 )
 _NON_ANSWER_INTENTS: frozenset[str] = frozenset({"dont_know", "ack_only"})
 
@@ -771,9 +771,13 @@ class TurnAggregator:
         total_turn_ms = round(max(0.0, (ts - self._first_fragment_ts) * 1000.0), 2)
         t_end_est = self._last_t_end_est
         held_ms = (
-            round(max(0.0, (ts - t_end_est) * 1000.0), 2)
-            if t_end_est is not None
-            else total_turn_ms
+            0.0
+            if self._speech_active
+            else (
+                round(max(0.0, (ts - t_end_est) * 1000.0), 2)
+                if t_end_est is not None
+                else total_turn_ms
+            )
         )
         frag_count = len(self._fragments)
         last_frag_ts = self._last_fragment_ts

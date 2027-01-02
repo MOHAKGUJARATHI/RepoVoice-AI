@@ -1,5 +1,8 @@
 import time
 from dataclasses import dataclass
+from typing import Literal
+
+TurnKind = Literal["answer", "nudge", "apology", "move_on", "ack", "repeat", "confirm"]
 
 
 def _diff_ms(start: float | None, end: float | None) -> float | None:
@@ -51,6 +54,7 @@ class TurnTimer:
     total_turn_ms: float | None = None
     fragments_count: int | None = None
     base_ms: int | None = None
+    turn_kind: TurnKind | None = None
 
     def mark_end_of_speech(self, ts: float | None = None) -> None:
         """Record monotonic timestamp when end_of_speech is received."""
@@ -159,6 +163,7 @@ class TurnTimer:
             "fragments_count": self.fragments_count,
             "base_ms": self.base_ms,
             "turn_gap_ms": self.turn_gap_ms,
+            "turn_kind": self.turn_kind,
         }
 
     def ms_since_stt_final(self, ts: float | None = None) -> float | None:

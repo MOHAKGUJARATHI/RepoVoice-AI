@@ -23,6 +23,10 @@ REPEAT_PREFIX_POOL: tuple[str, ...] = (
     "Sure.",
     "Of course.",
 )
+ATTENTION_ACK_POOL: tuple[str, ...] = (
+    "Yes, I can hear you.",
+    "I'm here.",
+)
 SKIP_ACK_POOL: tuple[str, ...] = (
     "Okay, no problem.",
     "Got it, let's move ahead.",
@@ -121,6 +125,9 @@ class PhrasePicker:
 
     def repeat_prefix(self) -> str:
         return self._pick("repeat_prefix", REPEAT_PREFIX_POOL)
+
+    def attention_ack(self) -> str:
+        return self._pick("attention_ack", ATTENTION_ACK_POOL)
 
     def skip_ack(self) -> str:
         return self._pick("skip_ack", SKIP_ACK_POOL)

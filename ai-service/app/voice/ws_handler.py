@@ -53,7 +53,7 @@ from app.voice.tts_base import (
     TtsSession,
     TtsSessionFactory,
 )
-from app.voice.turn_timer import ChunkTiming, TurnTimer
+from app.voice.turn_timer import ChunkTiming, TurnKind, TurnTimer
 from app.voice.ws_auth import UsedTokenStore, default_used_tokens, verify_ws_token
 
 logger = logging.getLogger(__name__)
@@ -858,6 +858,22 @@ async def _run_llm_turn(
             del history[: len(history) - MAX_HISTORY_TURNS]
 
 
+def _decision_turn_kind(decision: Decision) -> TurnKind:
+    if decision.reason in ("patience_nudge1", "patience_nudge2", "silence_nudge"):
+        return "nudge"
+    if decision.kind == "apology":
+        return "apology"
+    if decision.reason.startswith(("patience_move_on", "silence_give_up")):
+        return "move_on"
+    if decision.kind == "ack_thinking":
+        return "ack"
+    if decision.kind == "repeat":
+        return "repeat"
+    if decision.kind == "confirm_end":
+        return "confirm"
+    return "answer"
+
+
 def _decision_state_payload(
     decision: Decision,
     *,
@@ -1084,6 +1100,7 @@ class _EngineTurnCoordinator:
         if decision.kind not in ("ack_thinking", "nudge", "apology"):
             self.last_decision = decision
         timer.base_ms = self.aggregator.base_ms
+        timer.turn_kind = _decision_turn_kind(decision)
         await _cancel_active_turn(self.active_turn)
         self.active_turn.reset_for_new_turn()
         coordinator = self if rearm_silence else None
@@ -1666,7 +1683,9 @@ async def _read_stt_events(
     controller: InterviewController | None = None,
     turn_log_path: Path | None = None,
     coordinator: _EngineTurnCoordinator | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> None:
+    now_fn = clock if clock is not None else time.monotonic
     interim_count = 0
     try:
         async for event in stt_session.events():
@@ -1704,9 +1723,10 @@ async def _read_stt_events(
                     continue
 
                 timer = TurnTimer()
+                timer.turn_kind = "answer"
                 if eos_ts is not None:
                     timer.mark_end_of_speech(eos_ts)
-                timer.mark_stt_final()
+                timer.mark_stt_final(now_fn())
                 logger.info(
                     "ws_utterance session_id=%s source=%s interims=%d stt_ms=%s",
                     session_id,
@@ -2118,6 +2138,7 @@ async def handle_interview_ws(
                                 controller=controller,
                                 turn_log_path=turn_log_path,
                                 coordinator=coordinator,
+                                clock=clock_fn,
                             )
                         )
                     if controller is not None and coordinator is not None:
@@ -2138,6 +2159,7 @@ async def handle_interview_ws(
                             {"type": "status", "state": "listening"},
                         )
                 elif client_msg.type == "speech_start":
+                    marks.end_of_speech = None
                     if coordinator is not None:
                         rb = await coordinator.on_speech_start()
                         if rb:

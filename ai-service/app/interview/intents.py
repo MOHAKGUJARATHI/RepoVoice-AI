@@ -14,6 +14,7 @@ TurnIntent = Literal[
     "answer",
     "dont_know",
     "repeat_request",
+    "attention_check",
     "clarify_request",
     "skip_request",
     "finish_request",
@@ -164,6 +165,35 @@ _STOPWORDS: frozenset[str] = frozenset(
         "bit",
         "little",
     }
+)
+
+_LEADING_GREETING_RE = re.compile(
+    r"^(?:(?:hello|hi|hey)[,.!?\s]+)+",
+    re.IGNORECASE,
+)
+
+_SOFT_FINISH_RE = re.compile(
+    r"(?:^|[,.;!\s]+)(?:please\s+|okay,?\s*|ok,?\s*|alright,?\s*|actually,?\s*)?"
+    r"(?:i(?:'m|\s+am)\s+(?:done|finished)\s+(?:here|with\s+this|for\s+today|with\s+the\s+interview)"
+    r"|that(?:'s|\s+is)\s+enough\s+for\s+today"
+    r"|i(?:'d|\s+would)\s+like\s+to\s+finish(?:\s+(?:here|now|for\s+today))?"
+    r"|let'?s\s+(?:wrap\s+up|call\s+it\s+a\s+day|wind\s+up)(?:\s+(?:here|now))?"
+    r"|(?:can|could|shall)\s+we\s+(?:stop|end|wrap\s+up|wind\s+up)(?:\s+(?:here|now|for\s+today))?"
+    r"|i\s+think\s+we\s+can\s+(?:stop|end|wrap\s+up)(?:\s+(?:here|now))?"
+    r"|we\s+can\s+(?:wrap\s+up|stop|wind\s+up)\s+here)"
+    r"[\s,.!?]*$",
+    re.IGNORECASE,
+)
+
+_ATTENTION_CHECK_RE = re.compile(
+    r"^\s*(?:(?:hello|hi|hey)(?:[\s,.!?]+|$))*"
+    r"(?:are\s+you\s+(?:still\s+)?there"
+    r"|can\s+you\s+hear\s+me(?:\s+(?:now|clearly|okay|ok))?"
+    r"|is\s+anyone\s+there"
+    r"|are\s+you\s+audible|am\s+i\s+audible"
+    r"|you\s+there)?"
+    r"[\s,.!?]*$",
+    re.IGNORECASE,
 )
 
 _FINISH_RE = re.compile(
@@ -418,9 +448,30 @@ def classify_turn(text: str) -> TurnClassification:
 
     effective = strip_leading_thinking(raw)
     hedged = _HEDGE_RE.search(effective) is not None
+    # Strip optional leading greeting ("Hello. I'm done here.", "Hi, can we stop here?").
+    without_greeting = _LEADING_GREETING_RE.sub("", effective).strip()
+    core = without_greeting if without_greeting else effective
 
     # Explicit interview-ending request (strict: excludes "i am done", "that's all").
-    if _FINISH_RE.match(effective):
+    if _FINISH_RE.match(core):
+        return TurnClassification(intent="finish_request", hedged=hedged)
+
+    # Whole-utterance attention check ("hello?", "are you there", "can you hear me", etc.).
+    if _ATTENTION_CHECK_RE.match(effective) and not is_thinking_only(raw):
+        return TurnClassification(intent="attention_check", hedged=False)
+
+    # Soft finish requests -> confirm_end unless >= 5 informative tokens precede the cue.
+    soft_match = _SOFT_FINISH_RE.search(core)
+    if soft_match is not None:
+        before = core[: soft_match.start()].strip()
+        if len(_informative_tokens(before)) >= 5:
+            return TurnClassification(
+                intent="answer",
+                hedged=hedged,
+                answer_closed=True,
+                thin=len(_informative_tokens(before)) <= THIN_ANSWER_MAX_INFORMATIVE,
+                technical=_has_tech_marker(before) or len(_informative_tokens(before)) >= 3,
+            )
         return TurnClassification(intent="finish_request", hedged=hedged)
 
     # Standalone thinking cue (must check before ack_only for "hmm"/"uh"/"um").
