@@ -8,10 +8,12 @@ from fastapi import (
     Depends,
     FastAPI,
     File,
+    Form,
     Header,
     HTTPException,
     Query,
     Request,
+    Response,
     UploadFile,
     WebSocket,
     status,
@@ -19,6 +21,7 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+from app.builder.schemas import QuestionGraph
 from app.config import Settings, get_settings
 from app.ingest.resume_parser import (
     MAX_PDF_BYTES,
@@ -28,6 +31,8 @@ from app.ingest.resume_parser import (
     scan_resume,
 )
 from app.interview.controller import load_interview_graph
+from app.jobs.runner import BuildSubmitError, JobRunner
+from app.jobs.store import BuildJobView, GraphStore, JobStore
 from app.log_filters import install_access_log_redaction
 from app.voice.llm_client import LlmChain, build_llm_chain_entries
 from app.voice.sample_node import SAMPLE_WEBHOOK_NODE
@@ -66,6 +71,73 @@ class DevWsTokenResponse(BaseModel):
     token: str
 
 
+class CreateBuildJobResponse(BaseModel):
+    """HTTP 202 response payload for POST /build-jobs."""
+
+    job_id: str
+
+
+class CreateInterviewSessionRequest(BaseModel):
+    """Request body for POST /interview-sessions."""
+
+    job_id: str
+
+
+class CreateInterviewSessionResponse(BaseModel):
+    """Response payload for POST /interview-sessions."""
+
+    session_id: str
+    expires_in_s: int
+
+
+class JobRuntime:
+    """In-memory runtime bundle holding job store, graph store, and runner."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.job_store = JobStore(ttl_s=settings.build_job_ttl_s)
+        self.graph_store = GraphStore(ttl_s=settings.session_graph_ttl_s)
+        self.runner = JobRunner(settings, self.job_store, self.graph_store)
+
+
+def get_job_runtime(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> JobRuntime:
+    """Return the app-scoped in-memory JobRuntime (lazily initialized for tests)."""
+    existing: JobRuntime | None = getattr(request.app.state, "job_runtime", None)
+    if existing is None:
+        existing = JobRuntime(settings)
+        request.app.state.job_runtime = existing
+    return existing
+
+
+def get_ws_job_runtime(
+    websocket: WebSocket,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> JobRuntime:
+    """Return the app-scoped JobRuntime inside WebSocket endpoints."""
+    existing: JobRuntime | None = getattr(websocket.app.state, "job_runtime", None)
+    if existing is None:
+        existing = JobRuntime(settings)
+        websocket.app.state.job_runtime = existing
+    return existing
+
+
+def require_dev_loopback(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> None:
+    """Allow /dev/* endpoints only when DEV_TOKEN_ENDPOINT=true and client is loopback."""
+    if not settings.dev_token_endpoint:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    client_host = request.client.host if request.client is not None else ""
+    if client_host not in _LOCALHOST_HOSTS:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Dev endpoints are restricted to localhost",
+        )
+
+
 def verify_service_token(
     settings: Annotated[Settings, Depends(get_settings)],
     x_service_token: Annotated[str | None, Header()] = None,
@@ -92,8 +164,12 @@ def verify_service_token(
 async def _lifespan(target_app: FastAPI) -> AsyncGenerator[None]:
     install_access_log_redaction()
     # Fail fast at startup if TTS_ENGINE / TTS_VOICE / TTS_FALLBACK_VOICE / TTS_SPEED are invalid.
-    get_settings()
+    settings = get_settings()
+    runtime = JobRuntime(settings)
+    target_app.state.job_runtime = runtime
+    runtime.runner.start()
     yield
+    await runtime.runner.stop()
     llm_chain: LlmChain | None = getattr(target_app.state, "llm_chain", None)
     if llm_chain is not None:
         await llm_chain.aclose()
@@ -105,7 +181,7 @@ app = FastAPI(title="RepoVoice AI Service", lifespan=_lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[get_settings().client_origin],
-    allow_methods=["GET"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -121,23 +197,97 @@ async def health(
     return HealthResponse(status="ok", service="ai-service", voice_mode=voice_mode)
 
 
-@app.get("/dev/ws-token", response_model=DevWsTokenResponse)
+async def _handle_scan_resume(file: UploadFile) -> ScanResumeResponse:
+    pdf_bytes = await file.read(MAX_PDF_BYTES + 1)
+    try:
+        result = scan_resume(pdf_bytes)
+    except ResumeValidationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return ScanResumeResponse(
+        repo_candidates=result.repo_candidates,
+        filtered_out=result.filtered_out,
+        page_count=result.page_count,
+        char_count=result.char_count,
+    )
+
+
+async def _handle_create_build_job(
+    *,
+    file: UploadFile,
+    repo_url: str | None,
+    project: str | None,
+    consent: bool,
+    replay: bool,
+    allow_replay: bool,
+    runtime: JobRuntime,
+) -> CreateBuildJobResponse:
+    pdf_bytes = await file.read(MAX_PDF_BYTES + 1)
+    try:
+        job = runtime.runner.submit(
+            resume_bytes=pdf_bytes,
+            repo_url=repo_url,
+            project=project,
+            consent=consent,
+            replay=replay,
+            allow_replay=allow_replay,
+        )
+    except BuildSubmitError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.error_code) from exc
+    return CreateBuildJobResponse(job_id=job.id)
+
+
+def _handle_get_build_job(job_id: str, runtime: JobRuntime) -> BuildJobView:
+    view = runtime.job_store.view(job_id)
+    if view is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="job_not_found")
+    return view
+
+
+def _handle_delete_build_job(job_id: str, runtime: JobRuntime) -> Response:
+    existed = runtime.runner.cancel(job_id)
+    runtime.graph_store.purge_job(job_id, job_store=runtime.job_store)
+    if not existed:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="job_not_found")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+def _handle_create_interview_session(
+    body: CreateInterviewSessionRequest,
+    runtime: JobRuntime,
+) -> CreateInterviewSessionResponse:
+    job = runtime.job_store.get(body.job_id)
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="job_not_found")
+    if job.status != "done":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="job_not_ready",
+        )
+    entry = runtime.graph_store.create_session(body.job_id)
+    if entry is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="graph_not_found")
+    return CreateInterviewSessionResponse(
+        session_id=entry.session_id,
+        expires_in_s=int(runtime.graph_store.ttl_s),
+    )
+
+
+def _handle_delete_interview_session(session_id: str, runtime: JobRuntime) -> Response:
+    if not runtime.graph_store.delete_session(session_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="session_not_found")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@app.get(
+    "/dev/ws-token",
+    response_model=DevWsTokenResponse,
+    dependencies=[Depends(require_dev_loopback)],
+)
 async def dev_ws_token(
-    request: Request,
     settings: Annotated[Settings, Depends(get_settings)],
     session_id: Annotated[str, Query(min_length=1, max_length=64)],
 ) -> DevWsTokenResponse:
     """Mint a single-use WS token for local dev voice testing (removed in T1.2)."""
-    if not settings.dev_token_endpoint:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
-
-    client_host = request.client.host if request.client is not None else ""
-    if client_host not in _LOCALHOST_HOSTS:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Dev token endpoint is restricted to localhost",
-        )
-
     if not _DEV_SESSION_ID_RE.match(session_id):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -172,24 +322,183 @@ async def scan_resume_endpoint(
     file: Annotated[UploadFile, File(...)],
 ) -> ScanResumeResponse:
     """Scan an uploaded resume PDF for normalized GitHub repository candidates."""
-    pdf_bytes = await file.read(MAX_PDF_BYTES + 1)
-    try:
-        result = scan_resume(pdf_bytes)
-    except ResumeValidationError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return await _handle_scan_resume(file)
 
-    return ScanResumeResponse(
-        repo_candidates=result.repo_candidates,
-        filtered_out=result.filtered_out,
-        page_count=result.page_count,
-        char_count=result.char_count,
+
+@app.post(
+    "/build-jobs",
+    response_model=CreateBuildJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(verify_service_token)],
+)
+async def create_build_job_endpoint(
+    runtime: Annotated[JobRuntime, Depends(get_job_runtime)],
+    file: Annotated[UploadFile, File(...)],
+    repo_url: Annotated[str | None, Form()] = None,
+    project: Annotated[str | None, Form()] = None,
+    consent: Annotated[bool, Form()] = False,
+) -> CreateBuildJobResponse:
+    """Queue an in-memory Question Graph build job (service-token protected)."""
+    return await _handle_create_build_job(
+        file=file,
+        repo_url=repo_url,
+        project=project,
+        consent=consent,
+        replay=False,
+        allow_replay=False,
+        runtime=runtime,
     )
 
 
-def get_stt_factory(
-    settings: Annotated[Settings, Depends(get_settings)],
+@app.get(
+    "/build-jobs/{job_id}",
+    response_model=BuildJobView,
+    dependencies=[Depends(verify_service_token)],
+)
+async def get_build_job_endpoint(
+    job_id: str,
+    runtime: Annotated[JobRuntime, Depends(get_job_runtime)],
+) -> BuildJobView:
+    """Return safe status/progress/summary for a build job (no questions/snippets)."""
+    return _handle_get_build_job(job_id, runtime)
+
+
+@app.delete(
+    "/build-jobs/{job_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(verify_service_token)],
+)
+async def delete_build_job_endpoint(
+    job_id: str,
+    runtime: Annotated[JobRuntime, Depends(get_job_runtime)],
+) -> Response:
+    """Cancel and purge a build job, its graph, and any attached resume bytes."""
+    return _handle_delete_build_job(job_id, runtime)
+
+
+@app.post(
+    "/interview-sessions",
+    response_model=CreateInterviewSessionResponse,
+    dependencies=[Depends(verify_service_token)],
+)
+async def create_interview_session_endpoint(
+    body: CreateInterviewSessionRequest,
+    runtime: Annotated[JobRuntime, Depends(get_job_runtime)],
+) -> CreateInterviewSessionResponse:
+    """Create an in-memory interview session bound to a completed build job."""
+    return _handle_create_interview_session(body, runtime)
+
+
+@app.delete(
+    "/interview-sessions/{session_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(verify_service_token)],
+)
+async def delete_interview_session_endpoint(
+    session_id: str,
+    runtime: Annotated[JobRuntime, Depends(get_job_runtime)],
+) -> Response:
+    """Purge an in-memory session graph."""
+    return _handle_delete_interview_session(session_id, runtime)
+
+
+# Dev-only lobby endpoints (gated by DEV_TOKEN_ENDPOINT=true and loopback client check).
+@app.post(
+    "/dev/scan-resume",
+    response_model=ScanResumeResponse,
+    dependencies=[Depends(require_dev_loopback)],
+)
+async def dev_scan_resume_endpoint(
+    file: Annotated[UploadFile, File(...)],
+) -> ScanResumeResponse:
+    """Dev-only resume scan endpoint without X-Service-Token."""
+    return await _handle_scan_resume(file)
+
+
+@app.post(
+    "/dev/build-jobs",
+    response_model=CreateBuildJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_dev_loopback)],
+)
+async def dev_create_build_job_endpoint(
+    runtime: Annotated[JobRuntime, Depends(get_job_runtime)],
+    file: Annotated[UploadFile, File(...)],
+    repo_url: Annotated[str | None, Form()] = None,
+    project: Annotated[str | None, Form()] = None,
+    consent: Annotated[bool, Form()] = False,
+    replay: Annotated[bool, Form()] = False,
+) -> CreateBuildJobResponse:
+    """Dev-only build job submit endpoint supporting optional replay=true."""
+    return await _handle_create_build_job(
+        file=file,
+        repo_url=repo_url,
+        project=project,
+        consent=consent,
+        replay=replay,
+        allow_replay=True,
+        runtime=runtime,
+    )
+
+
+@app.get(
+    "/dev/build-jobs/{job_id}",
+    response_model=BuildJobView,
+    dependencies=[Depends(require_dev_loopback)],
+)
+async def dev_get_build_job_endpoint(
+    job_id: str,
+    runtime: Annotated[JobRuntime, Depends(get_job_runtime)],
+) -> BuildJobView:
+    """Dev-only build job status endpoint."""
+    return _handle_get_build_job(job_id, runtime)
+
+
+@app.delete(
+    "/dev/build-jobs/{job_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_dev_loopback)],
+)
+async def dev_delete_build_job_endpoint(
+    job_id: str,
+    runtime: Annotated[JobRuntime, Depends(get_job_runtime)],
+) -> Response:
+    """Dev-only cancel/purge endpoint for a build job."""
+    return _handle_delete_build_job(job_id, runtime)
+
+
+@app.post(
+    "/dev/interview-sessions",
+    response_model=CreateInterviewSessionResponse,
+    dependencies=[Depends(require_dev_loopback)],
+)
+async def dev_create_interview_session_endpoint(
+    body: CreateInterviewSessionRequest,
+    runtime: Annotated[JobRuntime, Depends(get_job_runtime)],
+) -> CreateInterviewSessionResponse:
+    """Dev-only session creation endpoint."""
+    return _handle_create_interview_session(body, runtime)
+
+
+@app.delete(
+    "/dev/interview-sessions/{session_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_dev_loopback)],
+)
+async def dev_delete_interview_session_endpoint(
+    session_id: str,
+    runtime: Annotated[JobRuntime, Depends(get_job_runtime)],
+) -> Response:
+    """Dev-only session purge endpoint."""
+    return _handle_delete_interview_session(session_id, runtime)
+
+
+def build_stt_factory(
+    settings: Settings,
+    *,
+    session_graph: QuestionGraph | None = None,
 ) -> SttSessionFactory | None:
-    """Return Deepgram STT factory when DEEPGRAM_API_KEY and STT_MODEL are configured."""
+    """Build Deepgram STT factory using session_graph keyterms when provided."""
     api_key = (
         settings.deepgram_api_key.get_secret_value().strip()
         if settings.deepgram_api_key is not None
@@ -201,7 +510,9 @@ def get_stt_factory(
     language = settings.stt_language.strip() if settings.stt_language is not None else ""
     keyterms: tuple[str, ...] = ()
     if settings.stt_keyterms_enabled:
-        active_graph, _err = load_interview_graph(settings.interview_graph_path)
+        active_graph = session_graph
+        if active_graph is None:
+            active_graph, _err = load_interview_graph(settings.interview_graph_path)
         if active_graph is not None:
             keyterms = tuple(build_session_keyterms(active_graph))
         else:
@@ -216,6 +527,13 @@ def get_stt_factory(
         smart_format=settings.stt_smart_format,
     )
     return lambda: DeepgramSttSession(config)
+
+
+def get_stt_factory(
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> SttSessionFactory | None:
+    """Return Deepgram STT factory when DEEPGRAM_API_KEY and STT_MODEL are configured."""
+    return build_stt_factory(settings)
 
 
 def get_llm_chain(
@@ -298,7 +616,7 @@ async def interview_ws_endpoint(
     websocket: WebSocket,
     session_id: str,
     settings: Annotated[Settings, Depends(get_settings)],
-    stt_factory: Annotated[SttSessionFactory | None, Depends(get_stt_factory)],
+    runtime: Annotated[JobRuntime, Depends(get_ws_job_runtime)],
     llm_chain: Annotated[LlmChainProtocol | None, Depends(get_llm_chain)],
     tts_factory: Annotated[TtsSessionFactory | None, Depends(get_tts_factory)],
     tts_fallback_factory: Annotated[
@@ -306,6 +624,8 @@ async def interview_ws_endpoint(
     ],
 ) -> None:
     """Handle live voice WebSocket session for a given interview session_id."""
+    session_graph = runtime.graph_store.get_session_graph(session_id)
+    stt_factory = build_stt_factory(settings, session_graph=session_graph)
     await handle_interview_ws(
         websocket=websocket,
         session_id=session_id,
@@ -314,4 +634,5 @@ async def interview_ws_endpoint(
         llm_chain=llm_chain,
         tts_factory=tts_factory,
         tts_fallback_factory=tts_fallback_factory,
+        interview_graph=session_graph,
     )
