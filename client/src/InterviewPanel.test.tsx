@@ -36,6 +36,8 @@ describe("InterviewPanel", () => {
           reason: "strong_deepen",
           waiting_for: "continuation",
           hold_ms: 1500,
+          total_turn_ms: 8650,
+          fragments_count: 2,
           completeness: "answer",
           patience_stage: "none",
           regime: "answer",
@@ -59,6 +61,12 @@ describe("InterviewPanel", () => {
     expect(screen.getByTestId("interview-regime").textContent).toBe("answer");
     expect(screen.getByTestId("interview-base-ms").textContent).toBe("2600 ms");
     expect(screen.getByTestId("interview-hold-ms").textContent).toBe("1500 ms");
+    expect(screen.getByTestId("interview-total-turn-ms").textContent).toBe(
+      "8650 ms",
+    );
+    expect(screen.getByTestId("interview-fragments-count").textContent).toBe(
+      "2",
+    );
     expect(screen.getByTestId("interview-completeness").textContent).toBe(
       "answer",
     );

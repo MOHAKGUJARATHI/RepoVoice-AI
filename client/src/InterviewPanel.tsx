@@ -177,7 +177,7 @@ export function InterviewPanel({
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-3 text-xs text-slate-300 sm:grid-cols-6">
+          <div className="grid grid-cols-2 gap-3 text-xs text-slate-300 sm:grid-cols-8">
             <div>
               <span className="block text-[10px] uppercase text-slate-500">
                 Regime
@@ -200,6 +200,25 @@ export function InterviewPanel({
               </span>
               <span data-testid="interview-hold-ms" className="font-mono">
                 {formatOptionalMs(state.hold_ms)}
+              </span>
+            </div>
+            <div>
+              <span className="block text-[10px] uppercase text-slate-500">
+                Total turn
+              </span>
+              <span data-testid="interview-total-turn-ms" className="font-mono">
+                {formatOptionalMs(state.total_turn_ms)}
+              </span>
+            </div>
+            <div>
+              <span className="block text-[10px] uppercase text-slate-500">
+                Fragments
+              </span>
+              <span
+                data-testid="interview-fragments-count"
+                className="font-mono"
+              >
+                {state.fragments_count ?? "—"}
               </span>
             </div>
             <div>

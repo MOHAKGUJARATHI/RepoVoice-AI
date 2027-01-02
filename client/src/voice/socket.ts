@@ -12,7 +12,10 @@ export interface LatencyPayload {
   opener_ms: number | null;
   first_question_audio_ms: number | null;
   total_ms: number | null;
+  hold_ms?: number | null;
   grace_ms?: number | null;
+  total_turn_ms?: number | null;
+  fragments_count?: number | null;
   turn_gap_ms?: number | null;
 }
 
@@ -32,6 +35,8 @@ export interface InterviewStateMessage {
   tone?: string | null;
   waiting_for?: "continuation" | "answer" | null;
   hold_ms?: number | null;
+  total_turn_ms?: number | null;
+  fragments_count?: number | null;
   completeness?: string | null;
   patience_stage?: string | null;
   regime?: "answer" | "no_answer" | null;
@@ -180,7 +185,10 @@ export function parseServerMessage(raw: string): ServerMessage | null {
           parsed["first_question_audio_ms"],
         ),
         total_ms: asNullableNumber(parsed["total_ms"]),
+        hold_ms: asNullableNumber(parsed["hold_ms"]),
         grace_ms: asNullableNumber(parsed["grace_ms"]),
+        total_turn_ms: asNullableNumber(parsed["total_turn_ms"]),
+        fragments_count: asNullableNumber(parsed["fragments_count"]),
         turn_gap_ms: asNullableNumber(parsed["turn_gap_ms"]),
       };
     }
@@ -314,6 +322,8 @@ export function parseServerMessage(raw: string): ServerMessage | null {
           tone,
           waiting_for: waitingFor,
           hold_ms: asNullableNumber(parsed["hold_ms"]),
+          total_turn_ms: asNullableNumber(parsed["total_turn_ms"]),
+          fragments_count: asNullableNumber(parsed["fragments_count"]),
           completeness,
           patience_stage: patienceStage,
           regime,
