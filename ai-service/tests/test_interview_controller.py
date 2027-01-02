@@ -369,3 +369,112 @@ def test_snapshot_restore_preserves_phrase_picker_and_rolls_back_turn() -> None:
     assert mo.kind == "pivot"
     assert mo.answered_cov == 1.0
     assert mo.caption_chunks[0] in MOVE_ON_POOL
+
+
+def test_stalled_pivot_after_two_consecutive_substantive_no_new_hit() -> None:
+    g = _load_sample()
+    s = Settings(interview_max_minutes=10, interview_max_probes_per_node=3)
+    ctrl = InterviewController(g, s, clock=lambda: 0.0, rng=random.Random(3))
+    ctrl.on_start(now=0.0)
+
+    stall_1 = (
+        "The dashboard uses clean cards with responsive spacing, pleasant typography, "
+        "clear headings, dark borders, and readable colors across every screen."
+    )
+    stall_2 = (
+        "We arranged components inside tidy folders, picked consistent icons, "
+        "aligned buttons properly, added subtle shadows, and kept the palette minimal."
+    )
+    d1 = ctrl.on_answer(stall_1, now=5.0)
+    assert d1.kind == "ask_probe"
+    assert d1.reason == "weak_clarify"
+
+    d2 = ctrl.on_answer(stall_2, now=10.0)
+    assert d2.kind == "pivot"
+    assert d2.reason == "stalled_pivot"
+    assert d2.tone == "neutral"
+
+
+def test_stalled_pivot_skips_when_previous_hedged_or_dont_know() -> None:
+    g = _load_sample()
+    s = Settings(interview_max_minutes=10, interview_max_probes_per_node=3)
+
+    # Hedged first answer must NOT arm stalled_pivot on the next answer.
+    ctrl_h = InterviewController(g, s, clock=lambda: 0.0, rng=random.Random(3))
+    ctrl_h.on_start(now=0.0)
+    hedged = (
+        "I think maybe the screen displays friendly labels with neat alignment, "
+        "balanced margins, subtle hover accents, and comfortable padding."
+    )
+    unhedged = (
+        "The interface shows crisp icons alongside tidy spacing, structured columns, "
+        "clear contrast, smooth transitions, and compact cards."
+    )
+    d1 = ctrl_h.on_answer(hedged, now=5.0)
+    assert d1.reason == "hedged_weak_clarify"
+    d2 = ctrl_h.on_answer(unhedged, now=10.0)
+    assert d2.reason != "stalled_pivot"
+
+    # dont_know first answer must NOT arm stalled_pivot on the next answer.
+    ctrl_dk = InterviewController(g, s, clock=lambda: 0.0, rng=random.Random(3))
+    ctrl_dk.on_start(now=0.0)
+    dk1 = ctrl_dk.on_answer("I don't know", now=5.0)
+    assert dk1.reason == "dont_know_support"
+    dk2 = ctrl_dk.on_answer(unhedged, now=10.0)
+    assert dk2.reason != "stalled_pivot"
+
+
+def test_stalled_pivot_after_partial_hit_then_two_flat_answers() -> None:
+    g = _load_sample()
+    # Mirror live node 6: 5 signals so hitting 3/5 stays partial (0.6) across 3 distinct probes.
+    node = g.nodes[0].model_copy(
+        update={
+            "expected_signals": [
+                "express routes handle requests",
+                "auth middleware verifies jwt",
+                "mongodb stores user tasks",
+                "error handler returns json",
+                "rate limiter blocks bursts",
+            ],
+            "probes": g.nodes[0].probes.model_copy(
+                update={
+                    "clarify": ["Can you clarify the error path?"],
+                    "edge_case": ["What happens on an invalid payload?"],
+                    "trade_off": ["What trade-off did you accept here?"],
+                }
+            ),
+        }
+    )
+    g5 = g.model_copy(update={"nodes": [node, *g.nodes[1:]]})
+    s = Settings(interview_max_minutes=10, interview_max_probes_per_node=3)
+    ctrl = InterviewController(g5, s, clock=lambda: 0.0, rng=random.Random(3))
+    ctrl.on_start(now=0.0)
+
+    # First answer hits 3/5 signals (0.6, partial) -> edge_case probe, stall counter = 0.
+    p1 = ctrl.on_answer(
+        "Express routes handle requests, auth middleware verifies jwt, "
+        "and mongodb stores user tasks.",
+        now=5.0,
+    )
+    assert p1.kind == "ask_probe"
+    assert p1.probe_type == "edge_case"
+    assert p1.signals_hit == 3
+
+    # Two consecutive substantive (8+ info tokens) answers with 0 new hits -> stalled_pivot.
+    flat_1 = (
+        "The dashboard uses clean cards with responsive spacing, pleasant typography, "
+        "clear headings, dark borders, and readable colors across every screen."
+    )
+    flat_2 = (
+        "We arranged components inside tidy folders, picked consistent icons, "
+        "aligned buttons properly, added subtle shadows, and kept the palette minimal."
+    )
+    p2 = ctrl.on_answer(flat_1, now=10.0)
+    assert p2.kind == "ask_probe"
+    assert p2.reason == "partial_probe"
+    assert p2.signals_hit == 3
+
+    p3 = ctrl.on_answer(flat_2, now=15.0)
+    assert p3.kind == "pivot"
+    assert p3.reason == "stalled_pivot"
+    assert p3.tone == "neutral"

@@ -18,6 +18,12 @@ def test_t_end_est_subtracts_hangover_and_clamps_to_last_activity() -> None:
         ("um", None, 2000, "empty", False, None),
         ("so...", None, 2000, "empty", False, None),
         ("the token", None, 2000, "empty", False, None),
+        ("um so", None, 2000, "empty", False, None),
+        ("I don't know um JWT", None, 2000, "empty", False, None),
+        ("yes", None, 2000, "closed", False, 900),
+        ("I don't know", None, 2000, "closed", False, 900),
+        ("It checks the cookie first.", None, 2000, "answer", True, 3000),
+        ("I use jwt dot verify", None, 2000, "answer", True, 3000),
         # thinking without content -> no-answer ladder
         ("let me think", None, 2000, "thinking", False, None),
         ("give me a second", None, 2000, "thinking", False, None),
@@ -189,3 +195,40 @@ def test_aggregator_hangover_math_and_delayed_apology() -> None:
     assert agg.poll(now=7.19).next_event is None
     ap = agg.poll(now=7.2)
     assert ap.next_event == "apology"
+
+
+def test_aggregator_merged_turn_hold_ms_vs_total_turn_ms() -> None:
+    s = Settings(interview_vad_hangover_ms=350, interview_silence_after_answer_ms=2000)
+    agg = TurnAggregator(s, clock=lambda: 0.0)
+    # Fragment 1 arrives at t=1.35 (empty/no_answer, waits 6 s before fragment 2).
+    agg.add_fragment("um", now=1.35, eos_arrival_ts=1.35)
+    # Fragment 2 arrives at t=7.35 (6 s gap); t_end_est = 7.0.
+    agg.add_fragment("It checks the cookie first.", now=7.35, eos_arrival_ts=7.35)
+    p_hold = agg.poll(now=7.35)
+    assert p_hold.regime == "answer"
+    assert p_hold.fragments_count == 2
+    assert p_hold.silence_ms == 3000
+    assert p_hold.t_end_est == pytest.approx(7.0)
+    assert p_hold.deadline == pytest.approx(10.0)
+
+    p_ready = agg.poll(now=10.0)
+    assert p_ready.state == "ready"
+    # held_ms is measured from t_end_est of the LAST fragment (10.0 - 7.0 = 3000 ms), NOT 6000+.
+    assert p_ready.held_ms == pytest.approx(3000.0)
+    # total_turn_ms tracks from first fragment arrival (10.0 - 1.35 = 8650 ms).
+    assert p_ready.total_turn_ms == pytest.approx(8650.0)
+    assert p_ready.fragments_count == 2
+
+
+def test_tech_token_plus_one_info_is_not_substantive_but_two_is() -> None:
+    s = Settings()
+    # "the jwt" -> tech marker present, only 1 informative token -> empty (no_answer)
+    low = assess_turn("the jwt", None, 2000, settings=s)
+    assert low.kind == "empty"
+    assert low.substantive is False
+    assert low.silence_ms is None
+    # "uses jwt" -> tech marker present + 2 informative tokens -> substantive, short (3000 ms)
+    ok = assess_turn("uses jwt", None, 2000, settings=s)
+    assert ok.kind == "answer"
+    assert ok.substantive is True
+    assert ok.silence_ms == 3000

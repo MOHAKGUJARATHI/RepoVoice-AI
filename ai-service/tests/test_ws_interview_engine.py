@@ -534,6 +534,62 @@ def test_ws_engine_turn_log_includes_base_ms(
     rec = cast(dict[str, Any], json.loads(logs[0].read_text(encoding="utf-8").strip()))
     assert rec["base_ms"] == 2000
     assert rec["grace_ms"] == 1500.0
+    assert rec["hold_ms"] == 1500.0
+    assert rec["total_turn_ms"] == 1150.0
+    assert rec["fragments_count"] == 1
     assert rec["completeness"] == "answer"
     assert rec["answered_cov"] == 1.0
     assert secret_ans not in caplog.text
+
+
+def test_ws_merged_fragments_six_second_gap_reports_last_fragment_hold(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """2-fragment merge with a 6 s gap reports hold_ms from fragment 2, total_turn_ms > 6000."""
+    monkeypatch.chdir(tmp_path)
+    settings = _default_settings(interview_turn_log=True)
+    stt = _FakeStt()
+    tts = _FakeTts()
+    sched = _FakeClockScheduler(start=10.0)
+    client = cast(_WsTestClient, cast(object, TestClient(_make_app(settings, stt, tts, sched))))
+    with client.websocket_connect(
+        f"/ws/interview/merge-gap?token={mint_ws_token('merge-gap', TEST_SECRET, 60)}",
+        headers={"Origin": VALID_ORIGIN},
+    ) as ws:
+        ws.send_json({"type": "start"})
+        _collect_until(ws, "status", stop_state="listening")
+
+        # Fragment 1 at t=10.0 (empty/no_answer).
+        stt.emit(UtteranceComplete(text="um", source="finalize"))
+        _collect_until(ws, "interview_state")
+
+        # 6 s gap before fragment 2 at t=16.0 (t_end_est = 15.65; short -> 3000 ms).
+        sched.advance(6.0)
+        stt.emit(UtteranceComplete(text="It checks the cookie first.", source="finalize"))
+        hold_ev = _collect_until(ws, "interview_state")
+        st_hold = next(e for e in hold_ev if e.get("type") == "interview_state")
+        assert st_hold["fragments_count"] == 2
+        assert st_hold["next_action_in_ms"] == 2650
+
+        sched.wait_for_pending(2.65)
+        sched.advance(2.65)
+        done_ev = _collect_until(ws, "status", stop_state="listening")
+        lat = next(e for e in done_ev if e.get("type") == "latency")
+        st_done = next(e for e in done_ev if e.get("type") == "interview_state")
+
+        assert lat["hold_ms"] == 3000.0
+        assert lat["grace_ms"] == 3000.0
+        assert lat["total_turn_ms"] == 8650.0
+        assert lat["fragments_count"] == 2
+        assert st_done["hold_ms"] == 3000.0
+        assert st_done["total_turn_ms"] == 8650.0
+        assert st_done["fragments_count"] == 2
+
+    logs = list((tmp_path / "probe_results").glob("interview_log_*.jsonl"))
+    assert len(logs) == 1
+    rec = cast(dict[str, Any], json.loads(logs[0].read_text(encoding="utf-8").strip()))
+    assert rec["hold_ms"] == 3000.0
+    assert rec["grace_ms"] == 3000.0
+    assert rec["total_turn_ms"] == 8650.0
+    assert rec["fragments_count"] == 2

@@ -30,7 +30,10 @@ def test_turn_timer_computes_all_stages_in_ms() -> None:
         "opener_ms": 775.0,
         "first_question_audio_ms": None,
         "total_ms": 1125.0,
+        "hold_ms": None,
         "grace_ms": None,
+        "total_turn_ms": None,
+        "fragments_count": None,
         "base_ms": None,
         "turn_gap_ms": 1125.0,
     }
@@ -57,7 +60,10 @@ def test_turn_timer_missing_marks_return_none() -> None:
         "opener_ms": None,
         "first_question_audio_ms": None,
         "total_ms": None,
+        "hold_ms": None,
         "grace_ms": None,
+        "total_turn_ms": None,
+        "fragments_count": None,
         "base_ms": None,
         "turn_gap_ms": None,
     }
