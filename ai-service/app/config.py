@@ -109,6 +109,12 @@ class Settings(BaseSettings):
     repo_max_total_read_mb: int = 20
     clone_tmp_dir: str = "tmp_clones"
 
+    build_max_concurrent: int = 1
+    build_max_queued: int = 3
+    build_job_ttl_s: int = 7200
+    session_graph_ttl_s: int = 7200
+    dev_build_replay_dir: str | None = None
+
     @field_validator("tts_speed", mode="before")
     @classmethod
     def _empty_speed_is_none(cls, value: object) -> object:
@@ -124,6 +130,7 @@ class Settings(BaseSettings):
         "graph_builder_fallback_model",
         "graph_thinking_level",
         "interview_graph_path",
+        "dev_build_replay_dir",
         mode="before",
     )
     @classmethod

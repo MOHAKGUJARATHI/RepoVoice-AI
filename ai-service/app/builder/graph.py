@@ -7,8 +7,10 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import TypeVar
 
 import httpx
+from pydantic import BaseModel
 
 from app.builder.claims import (
     ClaimExtractionError,
@@ -23,6 +25,7 @@ from app.builder.llm import (
     BuildBudget,
     BuilderLlm,
     BuilderLlmChain,
+    BuilderResult,
     QuotaLowError,
     build_llm_chain,
 )
@@ -58,6 +61,40 @@ from app.ingest.resume_parser import scan_resume
 logger = logging.getLogger(__name__)
 
 ProgressFn = Callable[[str, int, int], None]
+
+
+class BuildCancelledError(RuntimeError):
+    """Raised when a build job is cancelled between stages or before an LLM call."""
+
+
+_TModel = TypeVar("_TModel", bound=BaseModel)
+
+
+class _CancellableBuilderLlm:
+    """Wrapper that checks cancellation before every LLM call."""
+
+    def __init__(self, inner: BuilderLlm, is_cancelled: Callable[[], bool]) -> None:
+        self._inner = inner
+        self._is_cancelled = is_cancelled
+
+    async def generate_json(
+        self,
+        system: str,
+        user: str,
+        schema_model: type[_TModel],
+    ) -> BuilderResult[_TModel]:
+        if self._is_cancelled():
+            raise BuildCancelledError("cancelled")
+        return await self._inner.generate_json(
+            system,
+            user,
+            schema_model,
+        )
+
+
+def _check_cancelled(is_cancelled: Callable[[], bool] | None) -> None:
+    if is_cancelled is not None and is_cancelled():
+        raise BuildCancelledError("cancelled")
 
 
 class BuildFailedError(RuntimeError):
@@ -181,6 +218,7 @@ async def build_question_graph_with_drafts(
     project_name: str | None = None,
     max_nodes: int | None = None,
     allow_multi: bool = False,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> GraphBuildOutcome:
     """Run the full in-memory build pipeline with backfill and return graph + replay data."""
     effective_settings = (
@@ -190,6 +228,7 @@ async def build_question_graph_with_drafts(
     )
 
     # 1. Scanning resume
+    _check_cancelled(is_cancelled)
     _emit(on_progress, "scanning_resume", 0, 1)
     scan = scan_resume(resume_pdf_bytes)
     redacted = redact_resume_pii_with_stats(scan.extracted_text)
@@ -206,10 +245,12 @@ async def build_question_graph_with_drafts(
     secret_warnings: list[SecretWarningSummary] = []
 
     if repo_url:
+        _check_cancelled(is_cancelled)
         _emit(on_progress, "cloning", 0, 1)
         try:
             snapshot = build_snapshot(repo_url, effective_settings)
             _emit(on_progress, "cloning", 1, 1)
+            _check_cancelled(is_cancelled)
             _emit(on_progress, "indexing", 0, 1)
             index = build_code_index(snapshot)
             repo_ref = snapshot.repo
@@ -263,20 +304,30 @@ async def build_question_graph_with_drafts(
             active_llm = None
 
     try:
+        raw_llm = active_llm
+        wrapped_llm: BuilderLlm | None = (
+            _CancellableBuilderLlm(raw_llm, is_cancelled)
+            if raw_llm is not None and is_cancelled is not None
+            else raw_llm
+        )
+
         # 4. Extracting claims
+        _check_cancelled(is_cancelled)
         _emit(on_progress, "extracting_claims", 0, 1)
         if replay is not None and replay.claims is not None:
             resume_claims, _st = validate_and_filter_claims(replay.claims, redacted.text)
         else:
-            if active_llm is None:
+            if wrapped_llm is None:
                 raise BuildFailedError("claims_unavailable")
             try:
                 extracted = await extract_claims_with_stats(
-                    redacted.text, active_llm, effective_settings
+                    redacted.text, wrapped_llm, effective_settings
                 )
                 resume_claims = extracted.resume_claims
-                if isinstance(active_llm, BuilderLlmChain):
-                    active_llm.check_quota()
+                if isinstance(raw_llm, BuilderLlmChain):
+                    raw_llm.check_quota()
+            except BuildCancelledError:
+                raise
             except QuotaLowError:
                 raise
             except ClaimExtractionError as exc:
@@ -284,6 +335,7 @@ async def build_question_graph_with_drafts(
         _emit(on_progress, "extracting_claims", 1, 1)
 
         # 5. Project matching & deterministic planning
+        _check_cancelled(is_cancelled)
         _emit(on_progress, "planning", 0, 1)
         selection = select_project(
             resume_claims,
@@ -344,11 +396,12 @@ async def build_question_graph_with_drafts(
         def _gen_progress(done: int, total: int) -> None:
             _emit(on_progress, "generating_nodes", done, total)
 
+        _check_cancelled(is_cancelled)
         replay_drafts = replay.drafts if replay is not None else None
         node_results = await generate_nodes(
             primary_plans,
             ctx,
-            active_llm,
+            wrapped_llm,
             concurrency=effective_settings.graph_llm_concurrency,
             budget=budget,
             on_progress=_gen_progress,
@@ -356,6 +409,7 @@ async def build_question_graph_with_drafts(
         )
 
         # 7. Validating, deduplicating, backfilling dropped slots from unused plans
+        _check_cancelled(is_cancelled)
         _emit(on_progress, "validating", 0, 1)
         drops: Counter[str] = Counter()
         retries: Counter[str] = Counter()
@@ -387,18 +441,21 @@ async def build_question_graph_with_drafts(
         for bf_plan in backfill_plans:
             if len(deduped_nodes) >= target_nodes:
                 break
+            _check_cancelled(is_cancelled)
             replay_d = replay_drafts.get(bf_plan.plan_id) if replay_drafts is not None else None
-            if replay_d is None and active_llm is None:
+            if replay_d is None and wrapped_llm is None:
                 continue
             try:
                 bf_res = await generate_node(
                     bf_plan,
                     ctx,
-                    active_llm,
+                    wrapped_llm,
                     budget,
                     replay_draft=replay_d,
                     avoid_openings=list(used_openings),
                 )
+            except BuildCancelledError:
+                raise
             except (BudgetExceededError, QuotaLowError):
                 logger.warning("backfill_stopped_budget_or_quota plan_id=%s", bf_plan.plan_id)
                 break
@@ -524,6 +581,7 @@ async def build_question_graph(
     project_name: str | None = None,
     max_nodes: int | None = None,
     allow_multi: bool = False,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> QuestionGraph:
     """Build and return an in-memory QuestionGraph."""
     outcome = await build_question_graph_with_drafts(
@@ -537,5 +595,6 @@ async def build_question_graph(
         project_name=project_name,
         max_nodes=max_nodes,
         allow_multi=allow_multi,
+        is_cancelled=is_cancelled,
     )
     return outcome.graph
